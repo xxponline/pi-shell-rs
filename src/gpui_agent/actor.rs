@@ -12,6 +12,8 @@
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -38,6 +40,100 @@ pub struct CommandRequest {
 pub struct Subscribe {
     /// 订阅方的事件接收端；actor 扇出时发送失败即视为失效并剔除。
     pub tx: Sender<ClientEvent>,
+}
+
+/// 会话存活观察口（spec: 会话存活观察口；design D3）。
+///
+/// 三个原子位的共享句柄：`Clone` + `Send` + `Sync`——[`RpcSession::liveness`]
+/// 取得后可在任意线程同步读取（spec「任意线程同步调用」），不产生事件
+/// 订阅、不改变事件流向。位由事件泵线程维护：
+/// - `process_alive`：spawn 成功置真，事件泵退出置假；
+/// - `saw_event`：泵首见会话输出（`Event`/`ParseError`）置真；
+/// - `closed`：`Closed` 转发或通道断开置真——**先于** `process_alive` 清位，
+///   故三态推导先判 `closed || !process_alive` 再判 `saw_event` 不会误判
+///   （中间态只有“已关但尚未清存活”一种，映射同为 exited）。
+#[derive(Clone, Debug)]
+pub struct Liveness(Arc<LivenessBits>);
+
+/// 存活三原子位存储（[`Liveness`] 内部；事件泵线程写、任意线程读）。
+#[derive(Debug)]
+struct LivenessBits {
+    /// 进程存活（事件泵在跑、事件通道未断）。
+    process_alive: AtomicBool,
+    /// 已见会话事件（`Event`/`ParseError` 首见置位）。
+    saw_event: AtomicBool,
+    /// 已关闭（`Closed` 转发或通道断开置位）。
+    closed: AtomicBool,
+}
+
+impl Liveness {
+    /// 创建初始观察口：spawn 成功即“存活、未见事件、未关闭”。
+    ///
+    /// 功能: 构造三原子位的初始值（design D3 初态）；
+    /// 输入: 无；
+    /// 输出: 新观察口（process_alive=true，其余两位置假）。
+    fn new_running() -> Self {
+        Self(Arc::new(LivenessBits {
+            process_alive: AtomicBool::new(true),
+            saw_event: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        }))
+    }
+
+    /// 进程存活位（纯原子读，任意线程可调）。
+    ///
+    /// 功能: 读取“事件泵在跑”位；
+    /// 输入: 无；
+    /// 输出: true=进程存活（或尚未观察到断开），false=事件泵已退出。
+    pub fn process_alive(&self) -> bool {
+        self.0.process_alive.load(Ordering::Acquire)
+    }
+
+    /// 已见会话事件位（纯原子读，任意线程可调）。
+    ///
+    /// 功能: 读取“首见会话输出”位；
+    /// 输入: 无；
+    /// 输出: true=已收到过 `Event`/`ParseError`。
+    pub fn saw_event(&self) -> bool {
+        self.0.saw_event.load(Ordering::Acquire)
+    }
+
+    /// 已关闭位（纯原子读，任意线程可调）。
+    ///
+    /// 功能: 读取“`Closed` 转发或通道断开”位；
+    /// 输入: 无；
+    /// 输出: true=会话已关闭。
+    pub fn closed(&self) -> bool {
+        self.0.closed.load(Ordering::Acquire)
+    }
+
+    /// 置“已见会话事件”（事件泵线程；首见 `Event`/`ParseError`）。
+    ///
+    /// 功能: 翻转 saw_event 位；
+    /// 输入: 无；
+    /// 输出: 无副作用为位置真（幂等，重复调用无害）。
+    fn mark_saw_event(&self) {
+        self.0.saw_event.store(true, Ordering::Release);
+    }
+
+    /// 置“已关闭”（事件泵线程；`Closed` 转发前/通道断开时——须先于清
+    /// process_alive，保证三态推导中间态不误判）。
+    ///
+    /// 功能: 翻转 closed 位；
+    /// 输入: 无；
+    /// 输出: 无副作用为位置真（幂等）。
+    fn mark_closed(&self) {
+        self.0.closed.store(true, Ordering::Release);
+    }
+
+    /// 清“进程存活”（事件泵线程退出时）。
+    ///
+    /// 功能: 翻转 process_alive 位为假；
+    /// 输入: 无；
+    /// 输出: 无副作用为位置假（幂等）。
+    fn mark_pump_exit(&self) {
+        self.0.process_alive.store(false, Ordering::Release);
+    }
 }
 
 /// kameo 薄层路由 actor：命令交 `RpcClient` 泵线程按 id 路由，
@@ -89,6 +185,24 @@ impl Message<Subscribe> for RpcActor {
     }
 }
 
+/// 测试观测口：查询当前扇出订阅方数量（tasks 1.2/2.5 前置——`subscribers`
+/// 字段私有，断言“观察口不增订阅/死订阅方已剔除”需经 actor 查询）。
+#[cfg(test)]
+pub struct SubscriberCount;
+
+#[cfg(test)]
+impl Message<SubscriberCount> for RpcActor {
+    type Reply = usize;
+
+    /// 返回订阅方列表当前长度。
+    ///
+    /// 输入: 无（观测消息）；
+    /// 输出: 扇出列表项数（含主订阅；失效项下次扇出时才剔除）。
+    async fn handle(&mut self, _: SubscriberCount, _: &mut Context<Self, Self::Reply>) -> usize {
+        self.subscribers.len()
+    }
+}
+
 impl Message<ClientEvent> for RpcActor {
     type Reply = ();
 
@@ -121,25 +235,37 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 /// 事件泵：把 `RpcClient` 的事件流逐条 tell 进 actor 扇出。
 ///
 /// 输入: events — `RpcClient::take_events()` 的接收端（泵线程独占）；
-///       actor — 路由 actor 引用（持有其强引用直至泵退出）。
-/// 输出: 无返回值；副作用为事件逐条转发；`Closed` 转发后退出，
+///       actor — 路由 actor 引用（持有其强引用直至泵退出）；
+///       liveness — 存活观察口（design D3：首见会话输出置 saw_event，
+///       `Closed` 转发/通道断开置 closed，泵退出清 process_alive）。
+/// 输出: 无返回值；副作用为事件逐条转发 + 观察位翻转；`Closed` 转发后退出，
 ///       通道断开（显式 shutdown 路径未发 `Closed`）则补发一次 `Closed`
 ///       让订阅方感知会话结束；actor 已停则直接退出。
-fn pump_events(events: Receiver<ClientEvent>, actor: ActorRef<RpcActor>) {
+fn pump_events(events: Receiver<ClientEvent>, actor: ActorRef<RpcActor>, liveness: Liveness) {
     let mut closed_forwarded = false;
     while let Ok(event) = events.recv() {
+        // 会话输出（含解析错误）证明进程在产出 → 置“已见事件”。
+        if matches!(event, ClientEvent::Event(_) | ClientEvent::ParseError { .. }) {
+            liveness.mark_saw_event();
+        }
         if matches!(event, ClientEvent::Closed) {
+            // 先置 closed 再转发/清存活：三态推导中间态不误判（design D3）。
+            liveness.mark_closed();
             closed_forwarded = true;
         }
         if actor.tell(event).blocking_send().is_err() {
+            liveness.mark_pump_exit();
             return;
         }
         if closed_forwarded {
+            liveness.mark_pump_exit();
             return;
         }
     }
     // 通道断开且未转发过 Closed：补发一次（spec: 事件扇出/关闭感知）。
+    liveness.mark_closed();
     let _ = actor.tell(ClientEvent::Closed).blocking_send();
+    liveness.mark_pump_exit();
 }
 
 /// 会话句柄：拥有 `RpcClient`（关闭权与子进程回收）+ 路由 actor + 主事件订阅。
@@ -155,6 +281,8 @@ pub struct RpcSession {
     events: Option<Receiver<ClientEvent>>,
     /// `get_state` 探活的原始返回（核心不做归约，交前端 apply）。
     pub probe: Value,
+    /// 存活观察口（design D3：三原子位，事件泵线程维护、任意线程同步读）。
+    liveness: Liveness,
 }
 
 impl RpcSession {
@@ -212,13 +340,16 @@ impl RpcSession {
             })
         };
         let pump_actor = actor.clone();
-        thread::spawn(move || pump_events(events, pump_actor));
+        let liveness = Liveness::new_running();
+        let pump_liveness = liveness.clone();
+        thread::spawn(move || pump_events(events, pump_actor, pump_liveness));
 
         Ok(RpcSession {
             actor,
             client,
             events: Some(primary_rx),
             probe,
+            liveness,
         })
     }
 
@@ -279,6 +410,38 @@ impl RpcSession {
         let (tx, rx) = mpsc::channel();
         let _ = self.actor.tell(Subscribe { tx }).await;
         rx
+    }
+
+    /// 存活观察口（spec: 会话存活观察口；design D3）。
+    ///
+    /// 功能: 返回三原子位的共享句柄——任意线程同步读取进程存活/已见事件/
+    ///       已关闭三位（宿主据此推导 starting→running→exited 三态徽章），
+    ///       不产生事件订阅、不改变事件流向；
+    /// 输入: 无；
+    /// 输出: [`Liveness`] 句柄（Clone + Send + Sync，读取见其方法）。
+    pub fn liveness(&self) -> Liveness {
+        self.liveness.clone()
+    }
+
+    /// 路由 actor 引用的只读访问（宿主形态构造 `from_parts` 自订阅用）。
+    ///
+    /// 功能: 克隆返回路由 actor 引用（廉价，不转移所有权）；
+    /// 输入: 无；
+    /// 输出: `ActorRef<RpcActor>` 克隆——两次取用为同一 actor，原会话句柄
+    ///       功能不变（仍可 ask/shutdown）。
+    pub fn actor_ref(&self) -> ActorRef<RpcActor> {
+        self.actor.clone()
+    }
+
+    /// 废弃主订阅（design D6：宿主形态构造前调用，防无界积压）。
+    ///
+    /// 功能: take 主订阅接收端并立即丢弃——接收端已死，扇出下次 send 即
+    ///       失败、死订阅方被自动剔除，缓冲不再积压；
+    /// 输入: 无（`&mut self`）；
+    /// 输出: 无返回值；副作用为主订阅槽位置空。与 [`Self::take_events`]
+    ///       互斥、二次调用 panic（同口径）；此后 `events()` 同样 panic。
+    pub fn discard_events(&mut self) {
+        drop(self.events.take().expect("events already taken"));
     }
 
     /// 命令发送端克隆（组件 `handle_key` 的提交/中止通道；廉价克隆，
@@ -495,6 +658,247 @@ done
             Ok(ClientEvent::Closed) => {}
             other => panic!("订阅方应收到补发的 Closed，得到 {other:?}"),
         }
+    }
+
+    /// 查询当前扇出订阅方数量（tasks 1.2/2.5 观测口；ask 排在既有消息后，FIFO 保证读到最新）。
+    ///
+    /// 功能: 经 actor 观测消息取 `subscribers.len()`；
+    /// 输入: session — 被观察的会话；
+    /// 输出: 扇出列表项数（含主订阅；失效项下次扇出时才剔除）。
+    async fn subscriber_count(session: &RpcSession) -> usize {
+        session
+            .actor
+            .ask(SubscriberCount)
+            .await
+            .expect("观测口查询应成功")
+    }
+
+    /// 存活位三阶段翻转（task 1.1；spec: 会话存活观察口）。
+    ///
+    /// 功能: 验证 启动→首事件→关闭 三阶段 process_alive/saw_event/closed
+    ///       各位翻转正确（design D3：closed 先于 process_alive 清位）；
+    /// 输入: 无（OK_SCRIPT fake pi）；
+    /// 输出: 断言通过（三阶段位序与预期一致）。
+    #[tokio::test]
+    async fn liveness_bits_flip_across_lifecycle() {
+        let path = write_script("liveness", OK_SCRIPT);
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let lv = session.liveness();
+
+        // 阶段 1：启动成功——存活、未见事件、未关闭。
+        assert!(lv.process_alive(), "spawn 后进程应存活");
+        assert!(!lv.saw_event(), "spawn 后不应已见事件");
+        assert!(!lv.closed(), "spawn 后不应已关闭");
+
+        // 阶段 2：首会话事件——saw_event 置位，其余不变。
+        session
+            .ask(
+                serde_json::json!({"type": "first"}),
+                Duration::from_secs(5),
+                ResponsePolicy::RequireSuccess,
+            )
+            .await
+            .expect("ask 应成功");
+        // 主订阅收到事件 ⇒ 泵已先置 saw_event 再扇出（happens-before）。
+        match session.events().recv_timeout(Duration::from_secs(2)) {
+            Ok(ClientEvent::Event(_)) => {}
+            other => panic!("主订阅应收到事件，得到 {other:?}"),
+        }
+        assert!(lv.saw_event(), "首事件后 saw_event 应置位");
+        assert!(lv.process_alive(), "首事件后进程仍应存活");
+        assert!(!lv.closed(), "首事件后不应已关闭");
+
+        // 阶段 3：shutdown——泵退出后 closed 置位、process_alive 清位。
+        session.shutdown();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !(lv.closed() && !lv.process_alive()) {
+            assert!(
+                Instant::now() < deadline,
+                "shutdown 后 2s 内应 closed=true 且 process_alive=false"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(lv.closed(), "关闭后 closed 应置位");
+        assert!(!lv.process_alive(), "关闭后 process_alive 应清位");
+    }
+
+    /// 三态推导语义序列（task 1.3；spec: 三态推导 scenario）。
+    ///
+    /// 功能: 验证 存活未见事件=starting→已见事件=running→已关闭/进程终止
+    ///       =exited 的推导口径与状态序列；
+    /// 输入: 无（OK_SCRIPT fake pi）；
+    /// 输出: 断言通过（三态序列恰为 starting→running→exited）。
+    #[tokio::test]
+    async fn liveness_derives_three_state_sequence() {
+        /// 宿主侧三态推导口径（spec: 已创建未见事件/已见事件且存活/已关闭或进程终止）。
+        fn derive(lv: &Liveness) -> &'static str {
+            if lv.closed() || !lv.process_alive() {
+                "exited"
+            } else if lv.saw_event() {
+                "running"
+            } else {
+                "starting"
+            }
+        }
+
+        let path = write_script("threestate", OK_SCRIPT);
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let lv = session.liveness();
+        assert_eq!(derive(&lv), "starting", "存活未见事件应推导为 starting");
+
+        session
+            .ask(
+                serde_json::json!({"type": "first"}),
+                Duration::from_secs(5),
+                ResponsePolicy::RequireSuccess,
+            )
+            .await
+            .expect("ask 应成功");
+        match session.events().recv_timeout(Duration::from_secs(2)) {
+            Ok(ClientEvent::Event(_)) => {}
+            other => panic!("主订阅应收到事件，得到 {other:?}"),
+        }
+        assert_eq!(derive(&lv), "running", "已见事件且存活应推导为 running");
+
+        session.shutdown();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while derive(&lv) != "exited" {
+            assert!(
+                Instant::now() < deadline,
+                "shutdown 后 2s 内应推导为 exited"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(derive(&lv), "exited", "已关闭/进程终止应推导为 exited");
+    }
+
+    /// 观察口不介入数据面 + 多线程并发读（task 1.2；spec: 观察口不介入数据面）。
+    ///
+    /// 功能: 验证 liveness() 调用不改变扇出订阅方数量，且观察句柄
+    ///       （Clone+Send+Sync）可多线程并发读无数据竞争；
+    /// 输入: 无（OK_SCRIPT fake pi）；
+    /// 输出: 断言通过（订阅数前后一致、并发读不 panic）。
+    #[tokio::test]
+    async fn liveness_read_keeps_subscriber_count_and_is_thread_safe() {
+        let path = write_script("livobs", OK_SCRIPT);
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let before = subscriber_count(&session).await;
+        assert_eq!(before, 1, "spawn 后应仅主订阅一个订阅方");
+
+        // 多次观察调用不增不减订阅方。
+        for _ in 0..10 {
+            let lv = session.liveness();
+            let _ = (lv.process_alive(), lv.saw_event(), lv.closed());
+        }
+        assert_eq!(
+            subscriber_count(&session).await,
+            before,
+            "观察口调用不应改变扇出订阅方数量"
+        );
+
+        // 观察句柄多线程并发读（Send+Sync，任意线程可调）。
+        let lv = session.liveness();
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let lv = lv.clone();
+                thread::spawn(move || {
+                    for _ in 0..1_000 {
+                        let _ = (lv.process_alive(), lv.saw_event(), lv.closed());
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().expect("并发读不应 panic");
+        }
+        assert_eq!(
+            subscriber_count(&session).await,
+            before,
+            "并发读后订阅方数量仍应不变"
+        );
+
+        // 额外订阅后观察仍不干扰。
+        let _extra = session.subscribe().await;
+        assert_eq!(
+            subscriber_count(&session).await,
+            before + 1,
+            "新订阅应可登记"
+        );
+        let _ = session.liveness().process_alive();
+        assert_eq!(
+            subscriber_count(&session).await,
+            before + 1,
+            "观察口不应剔除或新增订阅方"
+        );
+    }
+
+    /// actor 引用只读访问（task 2.1；spec: 宿主形态构造前置）。
+    ///
+    /// 功能: 验证两次 actor_ref() 得到同一 actor、且原会话句柄仍可
+    ///       shutdown（只读访问不转移所有权）；
+    /// 输入: 无（OK_SCRIPT fake pi）；
+    /// 输出: 断言通过（id 相同、shutdown 生效）。
+    #[tokio::test]
+    async fn actor_ref_is_stable_and_session_stays_usable() {
+        let path = write_script("actorref", OK_SCRIPT);
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+
+        let a1 = session.actor_ref();
+        let a2 = session.actor_ref();
+        assert_eq!(a1.id(), a2.id(), "两次取用应为同一 actor");
+        assert!(a1.is_alive(), "取用时 actor 应存活");
+
+        // 原句柄仍可 shutdown（actor_ref 不转移所有权）。
+        session.shutdown();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !session.liveness().closed() {
+            assert!(Instant::now() < deadline, "shutdown 后 closed 应置位");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// 废弃主订阅后死订阅方被剔除、无积压（task 2.5；design D6）。
+    ///
+    /// 功能: 验证 discard_events() 后扇出 N 条事件，观测口计数不含主订阅
+    ///       （死订阅方在下次扇出时被剔除——接收端已丢弃，缓冲随之释放，
+    ///       不可能积压）；
+    /// 输入: 无（OK_SCRIPT fake pi）；
+    /// 输出: 断言通过（废弃前 1、扇出后 0）。
+    #[tokio::test]
+    async fn discard_events_prunes_primary_subscriber_on_next_fanout() {
+        let path = write_script("discard", OK_SCRIPT);
+        let mut session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        assert_eq!(subscriber_count(&session).await, 1, "spawn 后应仅主订阅");
+
+        session.discard_events();
+        // 接收端已丢弃（积压缓冲随 drop 释放）；剔除发生在下次扇出 send 失败。
+        for i in 0..3 {
+            session
+                .actor
+                .tell(ClientEvent::Event(serde_json::json!({"i": i})))
+                .await
+                .expect("扇出应成功");
+        }
+        // ask 排在 3 条 tell 之后（FIFO）：应答时死订阅方已被 retain 剔除。
+        assert_eq!(
+            subscriber_count(&session).await,
+            0,
+            "扇出后主订阅死订阅方应被剔除、无积压"
+        );
+    }
+
+    /// discard_events 二次调用 panic——与 take_events 同口径（task 2.5）。
+    ///
+    /// 功能: 验证 discard/take 互斥、二次废弃 panic 文案与 take_events 一致；
+    /// 输入: 无（OK_SCRIPT fake pi）；
+    /// 输出: should_panic（"events already taken"）。
+    #[tokio::test]
+    #[should_panic(expected = "events already taken")]
+    async fn discard_events_twice_panics_like_take_events() {
+        let path = write_script("discard2", OK_SCRIPT);
+        let mut session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        session.discard_events();
+        session.discard_events();
     }
 
     /// 查询本 pid 是否存活（`ps -p <pid> -o pid=`；unix 测试口径）。

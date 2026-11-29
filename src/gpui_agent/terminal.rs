@@ -7,14 +7,17 @@
 //! （4.2/4.3）、三分区布局与网格度量（3.2）；消息区/状态行/输入区的
 //! 绘制面仍为占位（5.x 接入）。
 
+use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
-#[cfg(test)]
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use gpui_kit::base::{Collapsible, TestTextExt};
+use kameo::actor::ActorRef;
+use gpui_kit::base::{
+    Collapsible, TextSelection, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun,
+    TestTextExt, Theme,
+};
 use gpui_kit::component::input::{InputEvent, Position, Textarea, TextareaState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::status_bar::StatusBar;
@@ -28,7 +31,7 @@ use crate::app::{
     App as AppState, GridLine, Seg, SegRole, UiEvent, bash_entry_model, notice_model,
     thinking_seqs, thinking_visible, tool_card_model_ctx,
 };
-use crate::gpui_agent::actor::RpcSession;
+use crate::gpui_agent::actor::{RpcActor, RpcSession, Subscribe};
 use crate::gpui_agent::scroll::{ScrollMetrics, jump_target, page_down_target, page_up_target};
 use crate::gpui_agent::input::keystroke_to_keyevents;
 use crate::rpc::{ClientEvent, CommandSender};
@@ -324,11 +327,13 @@ const GRID_FONT_FALLBACKS: &[&str] = &[
 
 /// GPUIAgentTerminal：独立窗口/宿主内嵌的 Agent 终端组件。
 ///
-/// 持有会话句柄（关闭窗口或 app 退出时回收 pi 子进程，双保险：
-/// 实体 Drop 与 `on_app_quit` 钩子均调用幂等 shutdown）。
+/// 两条构造路径（design D4）：`new()` 按值接管会话（关窗或 app 退出时
+/// 回收 pi——实体 Drop 与 `on_app_quit` 钩子双保险）；`from_parts()` 宿主
+/// 形态（会话外持、不注册关闭钩子，会话生死归宿主）。
 pub struct GPUIAgentTerminal {
-    /// 会话句柄（RPC 路由 + 主事件订阅；主订阅已被归约泵接管）。
-    session: RpcSession,
+    /// 会话句柄（接管形态 Some——实体 Drop 即回收 pi；宿主形态 None，
+    /// 会话生死归宿主，design D4）。
+    session: Option<RpcSession>,
     /// 组件侧归约状态（事件泵写入，渲染面读取）。
     state: TerminalState,
     /// 输入焦点句柄（= 内建 Textarea 的焦点句柄克隆；开窗后聚焦、拦截层判定）。
@@ -355,12 +360,17 @@ pub struct GPUIAgentTerminal {
     /// 输入框焦点进出订阅（边框加粗重绘，spec: 输入区简约边框；RAII 反注册）。
     _focus_in_sub: Subscription,
     _focus_out_sub: Subscription,
-    /// app 退出钩子订阅（RAII：实体销毁即反注册，防悬垂）。
-    _quit: Subscription,
+    /// app 退出钩子订阅（仅接管形态 Some；RAII：实体销毁即反注册，防悬垂；
+    /// 宿主形态 None——不注册关闭钩子，design D4）。
+    _quit: Option<Subscription>,
     /// 归约泵任务（持有至实体销毁；实体释放后泵自动退出）。
     /// 归约泵任务（仅生产态；测试态不装——见归约泵处注释）。
     #[cfg(not(test))]
     _reduce_task: Task<()>,
+    /// 自订阅事件接收端（仅测试：`cfg(test)` 不装归约泵，from_parts 的
+    /// 订阅层断言由此留存；`new()` 测试态不接管主订阅故为 None）。
+    #[cfg(test)]
+    sub_rx: Option<Receiver<ClientEvent>>,
     /// 计时走字任务（task 4.2）：存在运行中工具期间每 1s notify 重绘
     /// （`Elapsed …` 走字）；渲染点按 `has_running_tool` 对账起停（Drop
     /// 即取消），weak 实体升级失败自行退出。
@@ -437,24 +447,94 @@ impl GPUIAgentTerminal {
     ///
     /// 功能: 接管 `RpcSession` 主订阅 → 阻塞接收线程转投 tokio 通道 →
     ///       gpui 任务逐条 `reduce` 进组件状态并 `notify` 重绘；
-    ///       退出时显式回收 pi（与实体 Drop 幂等叠加）；
+    ///       注册退出钩子 + 实体 Drop 双路回收 pi（幂等叠加）；
     /// 输入: session — 已探活的会话句柄（组件接管其生命周期与事件流）；
-    ///       cx — gpui 实体上下文（注册钩子/拉起归约泵）；
+    ///       window/cx — gpui 窗口与实体上下文（注册钩子/拉起归约泵）；
     /// 输出: 组件实例（供 `cx.new` 挂到窗口）。
     pub fn new(
         #[cfg_attr(test, allow(unused_mut))] mut session: RpcSession,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // 接管形态：app 退出钩子回收 pi（实体 Drop 路径靠 session 字段的
+        // RpcSession::Drop；design D4——宿主形态两路皆无）。
         let quit = cx.on_app_quit(|this, _cx| {
-            this.session.shutdown();
+            if let Some(session) = &this.session {
+                session.shutdown();
+            }
             async {}
         });
+        let probe = session.probe.clone();
+        let commander = session.command_sender();
+        // 事件源：接管主订阅；测试态不接管（见归约泵处注释）。
+        #[cfg(not(test))]
+        let events = Some(session.take_events());
+        #[cfg(test)]
+        let events = None;
+        Self::build(
+            Some(session),
+            Some(quit),
+            &probe,
+            commander,
+            events,
+            window,
+            cx,
+        )
+    }
 
+    /// 宿主形态构造：外部持有会话，组件自订阅事件、不接管生死（design D1/D2/D4）。
+    ///
+    /// 功能: 经路由 actor 自订阅取得事件接收端（阻塞入队——FIFO 保证订阅
+    ///       先于后续事件扇出），复用 [`GPUIAgentTerminal::build`] 起归约泵
+    ///       与探活注入；不持有会话、不注册关闭钩子——会话生死归宿主；
+    /// 输入: actor — 路由 actor 引用（自订阅用，克隆廉价）；
+    ///       commander — 命令句柄（会话侧 `command_sender()` 克隆）；
+    ///       probe — 探活快照（get_state 原始返回，缺字段按空值）；
+    ///       window/cx — 同 `new()`；
+    /// 输出: 组件实例。副作用：向 actor 入队一条 `Subscribe`；actor 已停
+    ///       （会话已关闭）时向接收端补发 `Closed`，组件呈现断开态。
+    pub fn from_parts(
+        actor: ActorRef<RpcActor>,
+        commander: CommandSender,
+        probe: serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // 自订阅（design D2）：阻塞入队即返回——tell 不等回复，但 FIFO
+        // 邮箱保证本订阅先于构造返回后的任何事件被处理。
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fallback = tx.clone();
+        if actor.tell(Subscribe { tx }).blocking_send().is_err() {
+            // 路由 actor 已停（会话已关闭）：补发 Closed 让组件显示断开态，
+            // 而非静默无事件。
+            let _ = fallback.send(ClientEvent::Closed);
+        }
+        Self::build(None, None, &probe, commander, Some(rx), window, cx)
+    }
+
+    /// 两条构造路径共享的组件体（design D4：渲染/输入/归约行为一致）。
+    ///
+    /// 功能: 探活注入 → 控件/订阅/键位拦截 → 归约泵（事件源由入参提供）；
+    /// 输入: session — 接管形态的会话句柄（宿主形态 None，实体 Drop 即
+    ///       回收）；quit — 退出钩子（宿主形态 None，不注册关闭钩子）；
+    ///       probe — 探活快照（apply_get_state 同源注入）；
+    ///       commander — 命令句柄；events — 事件接收端（生产态必有、起
+    ///       归约泵；测试态 new() 为 None、from_parts 留存 `sub_rx` 供
+    ///       订阅层断言）；window/cx — 同 `new()`；
+    /// 输出: 组件实例。
+    fn build(
+        session: Option<RpcSession>,
+        quit: Option<Subscription>,
+        probe: &serde_json::Value,
+        commander: CommandSender,
+        events: Option<Receiver<ClientEvent>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // 探活数据应用（与 ratatui 启动同源：model/thinkingLevel/
         // sessionName——状态行 model 显示依赖，task 5.3）。
         let mut state = TerminalState::new();
-        state.app.state.apply_get_state(&session.probe);
+        state.app.state.apply_get_state(probe);
         // 内建虚拟滚动（task 5.2）：初始行数 = 打开时条目数（fresh 会话为 0，
         // 随后由渲染点对账 append/reset 追平）。
         let scroller = cx.new(|cx| {
@@ -490,7 +570,6 @@ impl GPUIAgentTerminal {
             }
         });
 
-        let commander = session.command_sender();
         let (ui_tx, ui_rx) = std::sync::mpsc::channel::<UiEvent>();
 
         // 回报泵（task 6.2）：异步命令应答/排队回填不依赖下一次按键。
@@ -538,6 +617,27 @@ impl GPUIAgentTerminal {
                 return;
             }
             let keystroke = ev.keystroke.clone();
+            // Cmd+C 窗口选区复制（spec: Cmd+C 与消息文本同一套键位语义；
+            // task 2.1 实测定夺）：Input 上下文的 cmd-c Copy 会以空输入
+            // 选区覆写剪贴板、Root 的 Copy 又因 Input 焦点先行而不达——
+            // 此处在拦截层直接取窗口选区复制并吞键（与 Root Copy 同 trim
+            // 口径）；选区为空则放行（维持既有键位行为不变）。
+            if keystroke.key == "c"
+                && keystroke.modifiers == (Modifiers {
+                    platform: true,
+                    ..Modifiers::default()
+                })
+            {
+                let selected = TextSelection::selected_text(window, cx);
+                let selected = selected.trim();
+                if !selected.is_empty() {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                        selected.to_string(),
+                    ));
+                    cx.stop_propagation();
+                    return;
+                }
+            }
             if let Some(entity) = intercept_entity.upgrade() {
                 entity.update(cx, |term, cx| {
                     let route = route_keystroke(
@@ -588,11 +688,11 @@ impl GPUIAgentTerminal {
         // cfg(test) 不装泵：测试对事件的接收走直接注入（`state.reduce` 直调）
         // 与 ui_rx 手动泵；后台线程 wake gpui 前台任务会被 test scheduler 判为
         // 非确定性并 panic（ext 对话 send_raw 回执走事件流时实测触发，
-        // add-gpui-overlays task 5.5）。不 take_events：会话内接收端继续排队，
+        // add-gpui-overlays task 5.5）。不接管主订阅：会话内接收端继续排队，
         // 测试结束随实体 Drop 回收。
         #[cfg(not(test))]
         let reduce_task = {
-            let events = session.take_events();
+            let events = events.expect("生产态构造必提供事件接收端");
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             std::thread::spawn(move || {
                 while let Ok(event) = events.recv() {
@@ -627,6 +727,11 @@ impl GPUIAgentTerminal {
             })
         };
 
+        // 测试态不装归约泵（见上）：接收端留存组件内——from_parts 的
+        // 订阅层断言由此观测；new() 测试态不接管主订阅故为 None。
+        #[cfg(test)]
+        let sub_rx = events;
+
         Self {
             session,
             state,
@@ -646,17 +751,19 @@ impl GPUIAgentTerminal {
             _focus_out_sub: focus_out_sub,
             #[cfg(not(test))]
             _reduce_task: reduce_task,
+            #[cfg(test)]
+            sub_rx,
             timer_task: None,
         }
     }
 
-    /// 会话句柄只读访问（后续任务接命令发送用）。
+    /// 会话句柄只读访问（接管形态 Some；宿主形态 None——会话外持）。
     ///
-    /// 功能: 暴露内部 `RpcSession`；
+    /// 功能: 暴露内部 `RpcSession` 归属；
     /// 输入: 无；
-    /// 输出: 会话句柄引用（生命周期与组件一致）。
-    pub fn session(&self) -> &RpcSession {
-        &self.session
+    /// 输出: 会话句柄引用（接管形态与组件同寿命；宿主形态 None）。
+    pub fn session(&self) -> Option<&RpcSession> {
+        self.session.as_ref()
     }
 
     /// 组件侧归约状态只读访问（渲染面/宿主查询用）。
@@ -1711,7 +1818,14 @@ fn assistant_block(
         ),
         Block::Text { .. } => div(),
         Block::Thinking { text } => {
-            thinking_block(text, ctx, thinking_seq.expect("Thinking 块必有序号"), pal)
+            thinking_block(
+                text,
+                ctx,
+                index,
+                bi,
+                thinking_seq.expect("Thinking 块必有序号"),
+                pal,
+            )
         }
         Block::ToolCall {
             id,
@@ -1725,12 +1839,20 @@ fn assistant_block(
 /// thinking 块 → 元素（空块零占位、占位/正文经共享模型、点击单块切换；
 /// design D1/D3，spec「thinking 块语义对齐」）。
 ///
-/// 输入: text — thinking 正文；ctx — 条目渲染上下文；seq — 全局渲染序号
+/// 输入: text — thinking 正文；ctx — 条目渲染上下文；index/bi — 条目与
+///       块序号（行 id 与文档序推导，task 1.1）；seq — 全局渲染序号
 ///       （`thinking_seqs` 分配，空块也占号）；pal — 当前 mode 调色板；
 /// 输出: 块元素——空块给零高 `div()`（不占行，折叠态也不显占位）；非空块
 ///       经共享 [`thinking_visible`] 得占位/正文行，带 id 与点击监听
 ///       （仅非空块可点；点击翻转该块覆盖表，不碰全局与它块）。
-fn thinking_block(text: &str, ctx: &EntryCtx, seq: usize, pal: &'static palette::Palette) -> Div {
+fn thinking_block(
+    text: &str,
+    ctx: &EntryCtx,
+    index: usize,
+    bi: usize,
+    seq: usize,
+    pal: &'static palette::Palette,
+) -> Div {
     // 生效值：单块覆盖优先、否则全局（与 chat.rs append_blocks 同构）。
     let expanded = ctx.app.thinking_expanded_effective(seq);
     // 语义在 thinking_visible（空块 → None 不占行，design D1）。
@@ -1741,7 +1863,12 @@ fn thinking_block(text: &str, ctx: &EntryCtx, seq: usize, pal: &'static palette:
     let block = div()
         .id(format!("thinking-{seq}"))
         .w_full()
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, window, cx| {
+            // 同 tool_card：拖选收尾不切折叠（选区手势），普通点击
+            // has_selection=false 正常切换。
+            if TextSelection::has_selection(window, cx) {
+                return;
+            }
             let Some(entity) = this.upgrade() else {
                 return;
             };
@@ -1751,8 +1878,14 @@ fn thinking_block(text: &str, ctx: &EntryCtx, seq: usize, pal: &'static palette:
             });
         });
     let mut block = block.test_support();
-    for row in &rows {
-        block = block.child(segs_row(row, pal, pal.chat_bg));
+    for (ri, row) in rows.iter().enumerate() {
+        block = block.child(segs_row(
+            row,
+            pal,
+            pal.chat_bg,
+            format!("row-thinking-{seq}-{ri}"),
+            row_document_order(index, bi, ri),
+        ));
     }
     // 观测/点击壳外套一层普通容器保持 Div 返回类型（同 tool_card）。
     div().flex().flex_col().child(block)
@@ -1791,7 +1924,6 @@ fn tool_card(
     bi: usize,
     pal: &'static palette::Palette,
 ) -> Div {
-    let _ = (index, bi);
     // 单卡生效展开态来自共享覆盖表（task 2.2：与 ratatui 同一事实源）。
     let expanded = ctx.app.tool_expanded_effective(id);
     // read/write 正文预览的语法主题走共享 TuiTheme 默认（syntax 不在本
@@ -1820,7 +1952,14 @@ fn tool_card(
     if tool.result.is_some() {
         let this = ctx.this.clone();
         let tool_id = id.to_string();
-        card = card.on_click(move |_, _, cx| {
+        card = card.on_click(move |_, window, cx| {
+            // 拖选收尾的 MouseUp 落在卡内会命中此监听：选区手势不切折叠
+            // （spec: 工具卡拖选复制）。普通点击在 MouseDown 的
+            // `prepare_for_mouse_down` 已清旧选区、新按下 anchor==cursor
+            // → has_selection=false → 正常切换。
+            if TextSelection::has_selection(window, cx) {
+                return;
+            }
             let Some(entity) = this.upgrade() else {
                 return;
             };
@@ -1831,38 +1970,355 @@ fn tool_card(
         });
     }
     let mut card = card.test_support();
-    // 头行（状态相关，恒显）。
-    card = card.child(segs_row(&model.head, pal, panel));
+    // 头行（状态相关，恒显）：行 id / 文档序接回条目与块序号（task 1.1）。
+    card = card.child(segs_row(
+        &model.head,
+        pal,
+        panel,
+        format!("row-{index}-{bi}-head"),
+        row_document_order(index, bi, 0),
+    ));
+    // 行序槽位：head=0、body=1..、hint=1+body.len()、tail=2+body.len()+i
+    // ——随视觉序单调（design D2 行序号取值约束，task 1.1/1.2）。
     // 折叠面（预览 + 提示行）仅折叠态作为常显子节点；展开面正文经内建
     // Collapsible 挂载（open=生效态：不打开即不挂载、不占位，design D2）。
     card = card.when(!expanded, |c| {
-        let mut c = c.child(segs_col(&model.body, pal, panel));
+        let mut c = c.child(segs_col(
+            &model.body,
+            pal,
+            panel,
+            &format!("row-{index}-{bi}-body"),
+            row_document_order(index, bi, 1),
+        ));
         if let Some(hint) = &model.hint {
-            c = c.child(segs_row(std::slice::from_ref(hint), pal, panel));
+            c = c.child(segs_row(
+                std::slice::from_ref(hint),
+                pal,
+                panel,
+                format!("row-{index}-{bi}-hint"),
+                row_document_order(index, bi, 1 + model.body.len()),
+            ));
         }
         c
     });
-    card = card.child(
-        Collapsible::new()
-            .open(expanded)
-            .content(segs_col(&model.body, pal, panel)),
-    );
+    card = card.child(Collapsible::new().open(expanded).content(segs_col(
+        &model.body,
+        pal,
+        panel,
+        &format!("row-{index}-{bi}-body"),
+        row_document_order(index, bi, 1),
+    )));
     // 受保护尾部（exit 状态行/截断警告）恒显。
-    for row in &model.tail {
-        card = card.child(segs_row(row, pal, panel));
+    for (ti, row) in model.tail.iter().enumerate() {
+        card = card.child(segs_row(
+            row,
+            pal,
+            panel,
+            format!("row-{index}-{bi}-tail-{ti}"),
+            row_document_order(index, bi, 2 + model.body.len() + ti),
+        ));
     }
     // 观测/点击壳外再套一层普通容器以保持 Div 返回类型；flex_col 维持
     // 卡片整行拉伸（与直接挂在条目列同宽，布局无损）。
     div().flex().flex_col().child(card)
 }
 
-/// 中性段行 → 内建文本行（GPUI 侧适配：逐段 runs 着色/字重，design D1）。
+/// 可选段行元素（task 1.1）：`segs_row` 非空行的承载壳，把多 run 文本
+/// 接入窗口级文本选区的**完整参与者协议**（design D1）。
+///
+/// 功能: 三段协议——`request_layout` 以稳定 element id 经
+///       `with_element_state` 跨帧保留 [`TextSelectionHandle`]；`prepaint`
+///       插入 hitbox 并注册几何/文本边界/显式文档序
+///       （[`TextSelectionRegistration`]，scope 经 `register` 取当前
+///       作用域——与消息文本 TextView 同路径）；`paint` 经 `update_runs`
+///       提供 [`TextSelectionRun`]（命中/行内子区间投影/复制文本）后
+///       自绘选区高亮（design D4——反视频行高亮画在文字**之上**、其余
+///       行画在文字之下，次序按行定夺，task 1.3 实测钉死），最后原样
+///       绘制多 run `StyledText`（着色/字重/反视频不变，design D3）。
+/// 输入: id — 元素 id（窗口内路径唯一、跨帧稳定，调用方按条目/块/行
+///       序号拼装）；text — 行完整文本（参与文本/复制文本，与 styled
+///       内容一致）；styled — 多 run 文本；document_order — 显式文档序
+///       （[`row_document_order`] 推导）。
+/// 输出: 元素；无选区时渲染结果与裸 `StyledText` 一致（仅多一个
+///       `HitboxBehavior::Normal` 命中区——不拦截其它命中与点击）。
+struct SelectableRow {
+    /// 元素 id（跨帧稳定，选区句柄按此保留）。
+    id: ElementId,
+    /// 行完整文本（句柄回退复制文本 + run 参与文本）。
+    text: SharedString,
+    /// 多 run 文本（着色/字重/反视频原样绘制）。
+    styled: StyledText,
+    /// 显式文档序（同类排序 + `participates()` 区间过滤）。
+    document_order: u64,
+    /// 高亮绘制次序：行含反视频段时为 true——高亮画在文字之上（不透明
+    /// run 背景在下会盖掉高亮，design D4 / task 1.3 实测定夺）；否则
+    /// 画在文字之下（框架 `SelectableText`/TextView 同序，字形不叠色）。
+    highlight_over_text: bool,
+}
+
+impl SelectableRow {
+    /// 构造可选段行元素（参数语义见结构体文档；注册发生在绘制三阶段）。
+    ///
+    /// 输入: id — 元素 id 字串（行 id 每帧 format! 产出，非静态字面量）；
+    ///       text — 行完整文本；styled — 多 run 文本；
+    ///       document_order — 显式文档序；highlight_over_text — 高亮是否
+    ///       画在文字之上（行含反视频段时 true，见结构体字段文档）；
+    /// 输出: 元素实例。
+    fn new(
+        id: String,
+        text: SharedString,
+        styled: StyledText,
+        document_order: u64,
+        highlight_over_text: bool,
+    ) -> Self {
+        Self {
+            // ElementId::Name 持 SharedString：String 中转（&str 仅 'static
+            // 可转，行 id 非静态字面量）。
+            id: ElementId::Name(id.into()),
+            text,
+            styled,
+            document_order,
+            highlight_over_text,
+        }
+    }
+
+    /// 自绘选区高亮的一段区间（design D4：框架无统一高亮层）。
+    ///
+    /// 输入: layout — 行文本布局（字形位置/行高/布局边界）；range — 选中
+    ///       字节区间；color — 主题选区色（`colors.selection`）；window —
+    ///       目标窗口；
+    /// 输出: 无返回；副作用为向窗口绘制高亮矩形（单行一段、跨行三段，
+    ///       与 gpui-base `SelectableText` 同算法；绘在文字之下）。
+    fn paint_selection(layout: &TextLayout, range: Range<usize>, color: Hsla, window: &mut Window) {
+        let (Some(start), Some(end)) = (
+            layout.position_for_index(range.start),
+            layout.position_for_index(range.end),
+        ) else {
+            return;
+        };
+        for bounds in selection_quad_bounds(start, end, layout.bounds(), layout.line_height()) {
+            window.paint_quad(PaintQuad {
+                bounds,
+                background: color.into(),
+                corner_radii: Corners::default(),
+                border_widths: Edges::default(),
+                border_color: transparent_black(),
+                border_style: BorderStyle::default(),
+            });
+        }
+    }
+}
+
+impl IntoElement for SelectableRow {
+    type Element = Self;
+
+    /// 元素自转（gpui `IntoElement` 约定）。
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for SelectableRow {
+    /// 句柄随绘制状态保留（同 id 跨帧复用，虚拟滚动重挂载同理）。
+    type RequestLayoutState = TextSelectionHandle;
+    /// prepaint 产出的命中区（协议槽位；本元素不额外消费）。
+    type PrepaintState = Hitbox;
+
+    /// 稳定 element id（无 id 则 `with_element_state` 无法保留句柄）。
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    /// 源位置（inspector 定位用；本元素不参与）。
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    /// 布局阶段：按 id 跨帧保留/创建选区句柄，并让内层 `StyledText`
+    /// 请求布局。
+    ///
+    /// 输入: global_id — 稳定全局 id（元素带 id，必为 Some）；
+    ///       inspector_id — inspector 标识（透传）；window/cx — 窗口与
+    ///       应用上下文；
+    /// 输出: (布局 id, 句柄)——句柄首帧以行文本为回退复制文本创建，
+    ///       后续帧按 id 复用（文本变化时回退文本保留旧值，与
+    ///       `SelectableText` 同口径）。
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let handle = window.with_element_state(
+            global_id.expect("可选段行必须有稳定 element id"),
+            |retained: Option<TextSelectionHandle>, _| {
+                let handle = retained.unwrap_or_else(|| {
+                    // 行元素不改焦点（改焦点会打断拦截层的输入焦点门控，
+                    // 滚动键实测回归）；cmd-c 复制通路见拦截层注释（task 2.1）。
+                    TextSelectionHandle::new(self.text.clone(), cx)
+                });
+                (handle.clone(), handle)
+            },
+        );
+        let (layout_id, ()) = self
+            .styled
+            .request_layout(global_id, inspector_id, window, cx);
+        (layout_id, handle)
+    }
+
+    /// 预绘制阶段：内层文本预绘制 + 插入命中区 + 注册选区参与者
+    /// （几何/文本边界/显式文档序/渲染标记）。
+    ///
+    /// 输入: global_id/inspector_id — 透传内层；bounds — 元素布局边界；
+    ///       handle — 本 id 保留的选区句柄；window/cx — 上下文；
+    /// 输出: 命中区（`HitboxBehavior::Normal`，不拦截其它命中）；副作用
+    ///       为参与者注册进当前窗口选区（scope 取当前作用域）。
+    fn prepaint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        handle: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.styled
+            .prepaint(global_id, inspector_id, bounds, &mut (), window, cx);
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let registration = TextSelectionRegistration::new(hitbox.clone(), bounds)
+            .with_document_order(self.document_order)
+            .with_text_bounds(vec![bounds])
+            .with_rendered_element(handle, window, cx);
+        handle.register(registration, window, cx);
+        hitbox
+    }
+
+    /// 绘制阶段：上报 [`TextSelectionRun`]（命中/投影/复制的几何与文本）
+    /// → 按行定夺次序自绘选区高亮与多 run `StyledText`（反视频行
+    /// 「文字→高亮」、其余行「高亮→文字」，design D4）。
+    ///
+    /// 输入: global_id/inspector_id — 透传内层；bounds — 元素布局边界；
+    ///       handle — 选区句柄；prepaint 命中区（不消费）；window/cx —
+    ///       上下文；
+    /// 输出: 无返回；副作用为绘制高亮与文本、刷新参与者运行时投影。
+    fn paint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        handle: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let layout = self.styled.layout().clone();
+        let projection = handle.update_runs(
+            &[TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)
+                .with_document_order(self.document_order)],
+            cx,
+        );
+        let color = Theme::global(cx).tokens.colors.selection;
+        let ranges: Vec<Range<usize>> = projection.ranges().iter().flatten().cloned().collect();
+        // 次序按行定夺（design D4 / task 1.3 实测）：反视频行先文字后
+        // 高亮——不透明 run 背景在下会盖掉高亮；其余行先高亮后文字——
+        // 与框架 SelectableText/TextView 同序，字形不被高亮叠色。
+        if self.highlight_over_text {
+            self.styled
+                .paint(global_id, inspector_id, bounds, &mut (), &mut (), window, cx);
+            for range in ranges {
+                Self::paint_selection(&layout, range, color, window);
+            }
+        } else {
+            for range in ranges {
+                Self::paint_selection(&layout, range, color, window);
+            }
+            self.styled
+                .paint(global_id, inspector_id, bounds, &mut (), &mut (), window, cx);
+        }
+    }
+}
+
+/// 选区高亮四边形分段（task 1.1；与 gpui-base `SelectableText` 同算法）。
+///
+/// 输入: start/end — 选区首尾字形位置（窗口坐标，start 在前）；
+///       bounds — 文本布局边界；line_height — 行高；
+/// 输出: 单行给一个矩形；跨行给「首行尾段 + 中段满宽 + 末行首段」三段。
+fn selection_quad_bounds(
+    start: Point<Pixels>,
+    end: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    line_height: Pixels,
+) -> Vec<Bounds<Pixels>> {
+    if start.y == end.y {
+        return vec![Bounds::from_corners(
+            start,
+            Point::new(end.x, end.y + line_height),
+        )];
+    }
+    let mut quads = vec![Bounds::from_corners(
+        start,
+        Point::new(bounds.right(), start.y + line_height),
+    )];
+    if end.y > start.y + line_height {
+        quads.push(Bounds::from_corners(
+            Point::new(bounds.left(), start.y + line_height),
+            Point::new(bounds.right(), end.y),
+        ));
+    }
+    quads.push(Bounds::from_corners(
+        Point::new(bounds.left(), end.y),
+        Point::new(end.x, end.y + line_height),
+    ));
+    quads
+}
+
+/// 段行文档序（task 1.1/1.2）：条目/块/行三级视觉序 → 显式 u64。
+///
+/// 功能: 按 design D2 行序号取值约束压序——BASE 远高于绘制序上界 K
+///       （虚拟滚动挂载的 TextView 数，密集重编 1..K），三级系数保证
+///       随视觉序严格递增（同类排序 + 跨类区间内容完整性的前提）；
+/// 输入: index — 条目全局序（MessageScroller 行序，含流式尾块/运行中
+///       bash 尾槽）；bi — 块内序（通知/bash/单块条目传 0）；row — 块内
+///       行序（工具卡 head/body/hint/tail 槽位、bash/通知/thinking 行序）；
+/// 输出: u64 文档序（恒 > 所有绘制序 1..K；随三级序号单调递增；算术
+///       饱和防溢出——仅离谱规模下饱和，不破序语义）。
+fn row_document_order(index: usize, bi: usize, row: usize) -> u64 {
+    /// 绘制序上界 K 之外的基座（挂载 TextView 数 ≪ 10^15）。
+    const BASE: u64 = 1_000_000_000_000_000;
+    /// 行级步长（单块行数上限 ≪ 10^6）。
+    const ROW: u64 = 1_000_000;
+    /// 块级步长（单条目块数上限 ≪ 10^6，须 > 单块行数上限）。
+    const BI: u64 = 1_000_000_000_000;
+    BASE.saturating_add(
+        (index as u64)
+            .saturating_mul(BI)
+            .saturating_add((bi as u64).saturating_mul(ROW))
+            .saturating_add(row as u64),
+    )
+}
+
+/// 中性段行 → 内建文本行（GPUI 侧适配：逐段 runs 着色/字重 + 选区
+/// 参与者协议，design D1 / task 1.1）。
 ///
 /// 输入: segs — 单行语义段（头行/正文行/提示行/尾部行）；
 ///       pal — 当前 mode 调色板（段色随模式取表）；
-/// 输出: 行元素（空行以单个空格保行高；test_text 记录整行文本供快照断言）
-fn segs_row(segs: &[Seg], pal: &'static palette::Palette, row_bg: gpui_kit::Rgba) -> Div {
-    let full: String = segs.iter().map(|s| s.text.as_str()).collect();
+///       row_bg — 反视频行的行底色（InverseFg 段前景对调用）；
+///       elem_id — 行选区元素 id（窗口内路径唯一、跨帧稳定，调用方按
+///       条目/块/行序号拼装，format! 产出按值传入）；
+///       document_order — 行文档序（[`row_document_order`] 推导）；
+/// 输出: 行元素——空行以单个空格保行高且**不注册**选区参与者（空文本
+///       不产生选区内容，design 风险项）；非空行走 [`SelectableRow`]
+///       完整参与者协议（可拖选/高亮/复制）；test_text 记录整行文本供
+///       快照断言（壳与改造前逐字一致，design D3）。
+fn segs_row(
+    segs: &[Seg],
+    pal: &'static palette::Palette,
+    row_bg: gpui_kit::Rgba,
+    elem_id: String,
+    document_order: u64,
+) -> Div {
+    let full: SharedString = segs.iter().map(|s| s.text.as_str()).collect::<String>().into();
     let mut text = String::new();
     let mut runs: Vec<TextRun> = Vec::new();
     for seg in segs {
@@ -1892,24 +2348,53 @@ fn segs_row(segs: &[Seg], pal: &'static palette::Palette, row_bg: gpui_kit::Rgba
         });
     }
     if text.is_empty() {
-        text.push(' '); // 空行保行高（正文空行占位）
+        // 空行保行高（正文空行占位）：单空格不注册参与者（design 风险项）。
+        text.push(' ');
+        let styled = StyledText::new(text);
+        return div().child(div().test_text(full).child(styled));
     }
     let mut styled = StyledText::new(text);
     if !runs.is_empty() {
         styled = styled.with_runs(runs);
     }
-    div().child(div().test_text(full).child(styled))
+    // 反视频行 → 高亮画在文字之上（不透明 run 背景在下会盖掉高亮；
+    // design D4 / task 1.3 实测定夺的次序分叉）。
+    let highlight_over_text = segs
+        .iter()
+        .any(|s| matches!(s.role, SegRole::InverseFg(_)));
+    div().child(div().test_text(full.clone()).child(SelectableRow::new(
+        elem_id,
+        full,
+        styled,
+        document_order,
+        highlight_over_text,
+    )))
 }
 
 /// 中性段行序列 → 垂直列元素（卡片正文/预览多行装配，design D1）。
 ///
 /// 输入: rows — 行段序列（模型 body 面：展开全文或折叠预览）；
 ///       pal — 当前 mode 调色板（下传逐行）；
+///       id_prefix — 行 id 前缀（调用方按条目/块序号拼装，行 id =
+///       `{id_prefix}-{行序}`）；
+///       order_base — 首行文档序（行 i = order_base + i，保持视觉序单调）；
 /// 输出: flex_col 容器（逐行 [`segs_row`]；空序列给空列）。
-fn segs_col(rows: &[Vec<Seg>], pal: &'static palette::Palette, row_bg: gpui_kit::Rgba) -> Div {
+fn segs_col(
+    rows: &[Vec<Seg>],
+    pal: &'static palette::Palette,
+    row_bg: gpui_kit::Rgba,
+    id_prefix: &str,
+    order_base: u64,
+) -> Div {
     let mut col = div().flex().flex_col();
-    for row in rows {
-        col = col.child(segs_row(row, pal, row_bg));
+    for (ri, row) in rows.iter().enumerate() {
+        col = col.child(segs_row(
+            row,
+            pal,
+            row_bg,
+            format!("{id_prefix}-{ri}"),
+            order_base + ri as u64,
+        ));
     }
     col
 }
@@ -1972,11 +2457,16 @@ fn fg_on_card(c: Color, pal: &'static palette::Palette) -> Hsla {
 ///       index — 元素 id 序号；pal — 当前 mode 调色板；
 /// 输出: 色条行元素（`[kind] text` 单段；test_text 记录整行）。
 fn notice_row(kind: &str, text: &str, index: usize, pal: &'static palette::Palette) -> Div {
-    let _ = index;
     div()
         .px_2()
         .py_1()
-        .child(segs_row(&notice_model(kind, text), pal, pal.chat_bg))
+        .child(segs_row(
+            &notice_model(kind, text),
+            pal,
+            pal.chat_bg,
+            format!("row-{index}"),
+            row_document_order(index, 0, 0),
+        ))
 }
 
 /// bash 条目（消费共享 `bash_entry_model`：命令行 + 尾部 500 行截断 +
@@ -2001,10 +2491,9 @@ fn bash_row(
     index: usize,
     pal: &'static palette::Palette,
 ) -> Div {
-    let _ = index;
     let mut row = div().flex().flex_col().px_2().py_1();
     // 语义在 bash_entry_model（尾部截断/状态行/不进上下文标记，design D1）。
-    for segs in bash_entry_model(
+    for (ri, segs) in bash_entry_model(
         command,
         output,
         exit_code,
@@ -2013,8 +2502,17 @@ fn bash_row(
         full_output_path,
         excluded,
         live,
-    ) {
-        row = row.child(segs_row(&segs, pal, pal.chat_bg));
+    )
+    .into_iter()
+    .enumerate()
+    {
+        row = row.child(segs_row(
+            &segs,
+            pal,
+            pal.chat_bg,
+            format!("row-{index}-{ri}"),
+            row_document_order(index, 0, ri),
+        ));
     }
     row
 }
@@ -2030,13 +2528,16 @@ mod tests {
     use crate::gpui_agent::actor::RpcSession;
     use crate::rpc::ClientEvent;
     use crate::session::{Block, Entry, Phase, ToolExecution, replay_file};
+    use gpui_kit::base::{SelectableText, TextSelection};
+    use gpui_kit::component::text::TextView;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
-        AppContext, Bounds, ElementId, Point, Size, TestAppContext, WindowBounds, WindowOptions,
-        px, size,
+        AppContext, Bounds, Context, ElementId, IntoElement, ParentElement, Pixels, Point, Render,
+        Size, Styled, TestAppContext, Window, WindowBounds, WindowOptions, div, px, size,
     };
     use std::fs;
     use std::io::{BufRead, BufReader, Write as _};
+    use std::time::{Duration, Instant};
 
     /// 写一个应答 get_state 的 fake pi 脚本（模式同 `actor.rs` 测试）。
     ///
@@ -2050,6 +2551,37 @@ mod tests {
         let body = r#"#!/bin/sh
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
+done
+"#;
+        let mut f = fs::File::create(&path).unwrap();
+        f.write_all(body.as_bytes()).unwrap();
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path.to_string_lossy().into_owned()
+    }
+
+    /// 写一个应答 get_state、并在收到任意其它命令时先打一条无 id 事件的
+    /// fake pi（task 2.2 订阅层：构造后经会话触发事件到 from_parts 自订阅）。
+    ///
+    /// 功能: 落盘可执行 shell 脚本（模式同 `write_stub`，多打一行事件）；
+    /// 输入: name — 目录区分名；
+    /// 输出: 脚本绝对路径（unix 上 chmod 755）。
+    fn write_event_stub(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("gpui-term-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fake-pi.sh");
+        let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  cmd=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
+  if [ "$cmd" != "get_state" ]; then
+    printf '{"type":"agent_start"}\n'
+  fi
   printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
 done
 "#;
@@ -4912,6 +5444,61 @@ done
         (handle, entity)
     }
 
+    /// 用给定会话以宿主形态（from_parts）开窗并聚焦输入窗——会话仍由测试
+    /// 持有、不移交所有权（task 2.2/2.3/2.4/2.7；spec: 宿主外持会话构造）。
+    ///
+    /// 功能: 取会话三件 Clone 值（actor/命令句柄/探活快照）→ `from_parts`
+    ///       构造 → 开窗挂载 → 渲染一帧落地焦点/布局；
+    /// 输入: cx — 测试上下文；session — 外持会话（仅取克隆值，不 move）；
+    /// 输出: (窗口句柄, 组件实体)。
+    fn open_from_parts(
+        cx: &mut TestAppContext,
+        session: &RpcSession,
+    ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<GPUIAgentTerminal>) {
+        open_from_parts_with_probe(cx, session, session.probe.clone())
+    }
+
+    /// 同 [`open_from_parts`]，但探活快照由调用方覆盖（task 2.7 缺字段/
+    /// 带字段两向断言；会话仍外持）。
+    ///
+    /// 功能: 取会话 actor/命令句柄 + 自定 probe → `from_parts` 构造开窗；
+    /// 输入: cx — 测试上下文；session — 外持会话；probe — 覆写的探活快照；
+    /// 输出: (窗口句柄, 组件实体)。
+    fn open_from_parts_with_probe(
+        cx: &mut TestAppContext,
+        session: &RpcSession,
+        probe: serde_json::Value,
+    ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<GPUIAgentTerminal>) {
+        cx.update(gpui_kit::init);
+        let actor = session.actor_ref();
+        let commander = session.command_sender();
+        let (handle, entity) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: Point::default(),
+                            size: size(px(800.), px(600.)),
+                        })),
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| {
+                        let terminal = cx.new(|cx| {
+                            GPUIAgentTerminal::from_parts(actor, commander, probe, window, cx)
+                        });
+                        terminal.read(cx).input_focus().focus(window, cx);
+                        terminal
+                    },
+                )
+                .expect("open test window")
+            });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render frame");
+        cx.run_until_parked();
+        (handle, entity)
+    }
+
     /// 把 fixture 入站事件全量灌进组件归约（与离线回放同一口径）。
     ///
     /// 功能: 逐行解析 JSONL，`dir=="in"` 的 raw 走 `TerminalState::reduce`；
@@ -5445,6 +6032,231 @@ done
             .map(|t| t.text().to_string())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// 宿主形态自订阅两层验证（task 2.2；spec: 宿主形态构造 scenario）。
+    ///
+    /// 功能: (a) 订阅层——构造后经会话命令触发 fake pi 打无 id 事件，
+    ///       `from_parts` 自订阅的接收端收到（订阅确实建立）；(b) 状态层——
+    ///       `state.reduce` 直注 fixture 后渲染快照含归约结果（与 new() 同款）；
+    /// 输入: 无（事件 stub fake pi）；
+    /// 输出: 断言通过（接收端收到 agent_start；消息区含 pong）。
+    #[gpui_kit::test]
+    fn from_parts_subscribes_and_reduces(cx: &mut TestAppContext) {
+        let path = write_event_stub("host-sub");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (handle, term) = open_from_parts(cx, &session);
+
+        // (a) 订阅层：发非 get_state 命令 → stub 先打 agent_start（无 id）
+        // → 经会话事件泵/actor 扇出 → from_parts 自订阅接收端。
+        session
+            .command_sender()
+            .send_command(
+                serde_json::json!({"type": "kick"}),
+                Duration::from_secs(5),
+                crate::rpc::ResponsePolicy::RequireSuccess,
+            )
+            .expect("kick 命令应成功");
+        let ev = cx.update(|cx| {
+            let t = term.read(cx);
+            t.sub_rx
+                .as_ref()
+                .expect("from_parts 测试态应留存自订阅接收端")
+                .recv_timeout(Duration::from_secs(2))
+        });
+        match ev {
+            Ok(ClientEvent::Event(v)) => assert_eq!(
+                v.get("type").and_then(|t| t.as_str()),
+                Some("agent_start"),
+                "自订阅接收端应收到 agent_start"
+            ),
+            other => panic!("自订阅接收端应收到事件，得到 {other:?}"),
+        }
+
+        // (b) 状态层：直注 fixture 事件 → 渲染快照含归约结果。
+        cx.update(|cx| {
+            term.update(cx, |term, _| feed_fixture(term, "text_only"));
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render");
+        cx.run_until_parked();
+        let msg = msg_texts(cx, handle);
+        assert!(msg.contains("pong"), "from_parts 归约后消息区应含回复: {msg:?}");
+        assert!(msg.contains("You:"), "消息区应含用户条目: {msg:?}");
+    }
+
+    /// 宿主形态销毁不关会话 + 结构不持有（task 2.3/2.6；spec: 退出不接管会话）。
+    ///
+    /// 功能: 验证 from_parts 形态 session/_quit 两字段皆空（结构），且销毁
+    ///       组件（关窗+丢句柄）后会话命令通道仍可用（行为），随后宿主
+    ///       shutdown 回收；
+    /// 输入: 无（write_stub fake pi）；
+    /// 输出: 断言通过（结构 None、销毁后命令往返成功、shutdown 后存活位翻假）。
+    #[gpui_kit::test]
+    fn from_parts_destroy_keeps_session_alive(cx: &mut TestAppContext) {
+        let path = write_stub("host-drop");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let liveness = session.liveness();
+        let (handle, term) = open_from_parts(cx, &session);
+
+        // 结构断言（design D4）：宿主形态不持有会话、不注册退出钩子。
+        cx.update(|cx| {
+            let t = term.read(cx);
+            assert!(t.session.is_none(), "宿主形态不应持有会话句柄");
+            assert!(t._quit.is_none(), "宿主形态不应注册退出钩子");
+        });
+
+        // 销毁组件：关窗 + 丢实体句柄。
+        let _ = cx.update_window(handle, |_, window, _| window.remove_window());
+        drop(term);
+        cx.run_until_parked();
+
+        // 行为断言：会话命令通道仍可用（组件销毁未关进程）。
+        session
+            .command_sender()
+            .send_command(
+                serde_json::json!({"type": "get_state"}),
+                Duration::from_secs(5),
+                crate::rpc::ResponsePolicy::RequireSuccess,
+            )
+            .expect("组件销毁后会话命令通道应仍可用");
+        assert!(liveness.process_alive(), "组件销毁后进程存活位应仍为真");
+
+        // 宿主自行回收：shutdown 后存活位翻假。
+        session.shutdown();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while liveness.process_alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!liveness.process_alive(), "宿主 shutdown 后进程存活位应翻假");
+    }
+
+    /// 双形态渲染一致性（task 2.4/2.6；spec: 两条构造路径渲染面一致）。
+    ///
+    /// 功能: 同 stub 脚本、同事件序列分别灌入 new() 与 from_parts 构造的
+    ///       两组件，渲染快照逐字一致（钉共享组件体）；顺带钉两形态
+    ///       session/_quit 字段结构差异（接管 Some / 宿主 None）；
+    /// 输入: 无（write_stub fake pi × 2 会话）；
+    /// 输出: 断言通过（字段结构差异 + 全部文本快照逐字相等）。
+    #[gpui_kit::test]
+    fn both_forms_render_identically(cx: &mut TestAppContext) {
+        let path = write_stub("dual-form");
+        // 形态 A：new() 按值接管。
+        let session_a = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (handle_a, term_a) = open_with_session(cx, session_a);
+        // 形态 B：from_parts 外持（同 stub 脚本、同 probe 形状）。
+        let session_b = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (handle_b, term_b) = open_from_parts(cx, &session_b);
+
+        // 字段结构差异（task 2.6）：接管形态两字段皆 Some、宿主形态皆 None。
+        cx.update(|cx| {
+            let a = term_a.read(cx);
+            let b = term_b.read(cx);
+            assert!(a.session.is_some(), "new() 形态应持有会话");
+            assert!(a._quit.is_some(), "new() 形态应注册退出钩子");
+            assert!(b.session.is_none(), "from_parts 形态不应持有会话");
+            assert!(b._quit.is_none(), "from_parts 形态不应注册退出钩子");
+        });
+
+        // 同一事件序列注入两形态（测试态均直注 state.reduce）。
+        cx.update(|cx| {
+            term_a.update(cx, |t, _| feed_fixture(t, "text_only"));
+            term_b.update(cx, |t, _| feed_fixture(t, "text_only"));
+        });
+        cx.update_window(handle_a, |_, window, cx| window.render_frame(cx))
+            .expect("render a");
+        cx.update_window(handle_b, |_, window, cx| window.render_frame(cx))
+            .expect("render b");
+        cx.run_until_parked();
+
+        // 渲染快照逐字一致（全部 test_text 文本按绘制序对比）。
+        let texts = |cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle| {
+            cx.update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+                    .iter()
+                    .map(|t| t.text().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .expect("texts")
+        };
+        let a = texts(cx, handle_a);
+        let b = texts(cx, handle_b);
+        assert!(!a.is_empty(), "形态 A 快照不应为空");
+        assert_eq!(a, b, "双形态渲染快照应逐字一致");
+    }
+
+    /// 探活快照缺字段容错 + 带字段即时显示（task 2.7；spec: 探活快照注入
+    /// 两个 scenario）。
+    ///
+    /// 功能: (a) probe 缺 model/sessionName 构造不 panic、状态行按空值渲染；
+    ///       (b) probe 携带 model/sessionName/thinkingLevel 时状态行立即
+    ///       显示、无需等待首个事件；
+    /// 输入: 无（write_stub fake pi）；
+    /// 输出: 断言通过（缺字段不 panic 且无 model:；带字段即时在场）。
+    #[gpui_kit::test]
+    fn from_parts_probe_snapshot_tolerance(cx: &mut TestAppContext) {
+        let path = write_stub("probe-tol");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+
+        // (a) 缺字段 probe：构造不 panic、状态行按空值渲染。
+        let (h1, _t1) = open_from_parts_with_probe(cx, &session, serde_json::json!({}));
+        let status1 = {
+            let texts = cx
+                .update_window(h1, |_, window, _| {
+                    gpui_kit::base::test_support::texts(window)
+                })
+                .expect("texts");
+            texts
+                .iter()
+                .filter(|t| t.path().contains(&ElementId::Name("gpui-status".into())))
+                .map(|t| t.text().to_string())
+                .collect::<Vec<_>>()
+                .join("")
+        };
+        assert!(
+            status1.contains("○ idle"),
+            "缺字段 probe 状态行仍应渲染相位: {status1:?}"
+        );
+        assert!(
+            !status1.contains("model:"),
+            "缺字段 probe 不应显示 model: {status1:?}"
+        );
+
+        // (b) 带字段 probe：构造即显示（spec: 构造即带会话元数据）。
+        let (h2, _t2) = open_from_parts_with_probe(
+            cx,
+            &session,
+            serde_json::json!({
+                "model": {"id": "m1", "name": "host-model"},
+                "sessionName": "host-sess",
+                "thinkingLevel": "high"
+            }),
+        );
+        let status2 = {
+            let texts = cx
+                .update_window(h2, |_, window, _| {
+                    gpui_kit::base::test_support::texts(window)
+                })
+                .expect("texts");
+            texts
+                .iter()
+                .filter(|t| t.path().contains(&ElementId::Name("gpui-status".into())))
+                .map(|t| t.text().to_string())
+                .collect::<Vec<_>>()
+                .join("")
+        };
+        assert!(
+            status2.contains("model:host-model"),
+            "带字段 probe 构造即应显示 model: {status2:?}"
+        );
+        assert!(
+            status2.contains("host-sess"),
+            "带字段 probe 构造即应显示会话名: {status2:?}"
+        );
+        assert!(
+            status2.contains("thinking:high"),
+            "带字段 probe 构造即应显示 thinking: {status2:?}"
+        );
     }
 
     /// 单卡点击切换（task 2.2）：完成态卡点击翻转共享覆盖表、再点翻回；
@@ -6861,5 +7673,1300 @@ done
         assert_eq!(editor_text(cx, &term), "", "ctrl+c 应清空输入");
         let should_quit = cx.update(|cx| term.read(cx).state().app.should_quit);
         assert!(!should_quit, "单击 ctrl+c 不应退出");
+    }
+
+    /// spike 视图（task 0.1）：两条消息 TextView（绘制序参与者，框架每帧
+    /// 按绘制序密集重编 1..K）中间夹两行显式 `document_order` 参与者
+    /// （stand-in 未来 `segs_row` 行——同一 `with_document_order(u64)` 注册
+    /// 路径，取 0/1000 两个极端值验证显式编号与密集绘制序能否交错）。
+    struct SpikeOrderView;
+
+    impl Render for SpikeOrderView {
+        /// 四段纵排：消息A → 显式0行 → 显式1000行 → 消息B（文档序即此序）。
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .pt(px(10.))
+                .child(div().h(px(40.)).child(TextView::markdown(
+                    "spike-msg-a",
+                    "Spike message alpha one two three",
+                )))
+                .child(
+                    div().h(px(40.)).child(
+                        SelectableText::new(
+                            "spike-row-zero",
+                            "Spike row zero alpha beta gamma delta",
+                        )
+                        .document_order(0),
+                    ),
+                )
+                .child(
+                    div().h(px(40.)).child(
+                        SelectableText::new(
+                            "spike-row-big",
+                            "Spike row big alpha beta gamma delta",
+                        )
+                        .document_order(1000),
+                    ),
+                )
+                .child(div().h(px(40.)).child(TextView::markdown(
+                    "spike-msg-b",
+                    "Spike message bravo one two three",
+                )))
+        }
+    }
+
+    /// task 0.1 spike：钉死两套 `document_order` 编号空间并存时的跨类复制
+    /// 行为（design D2 分支 A/B 决策依据）。
+    ///
+    /// 背景: 消息 TextView 走绘制序（每帧密集重编 1..K）；行参与者走显式
+    ///       u64（stand-in 未来 segs_row 行，同一 with_document_order 注册
+    ///       路径）。窗口态 `participates()` 按 document_order 区间
+    ///       [anchor,cursor] 过滤参与者，`resolve_copy_items` 按同一字段
+    ///       排序拼接——两套编号空间在两处同时相撞。
+    ///
+    /// 功能: 三个拖选场景（消息→消息穿两行、消息→显式0行、显式0行→消息），
+    ///       记录每场景 TextSelection::selected_text 的实际内容与顺序；
+    /// 输入: 无（headless 测试窗 + 手工分发鼠标事件）；
+    /// 输出: println 逐场景记录实测（--nocapture 可见，D2 拍板依据）；
+    ///       断言按实测钉死，不臆断顺序。
+    #[gpui_kit::test]
+    fn spike_cross_class_copy_order_records_numbering_spaces(cx: &mut TestAppContext) {
+        use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+
+        cx.update(gpui_kit::init);
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(800.), px(600.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| SpikeOrderView),
+            )
+            .expect("open spike window")
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render frame");
+        cx.run_until_parked();
+
+        // 坐标：消息文本从 texts() 实读；行参与者不走 record_text
+        // （StyledText 不记录），按布局推导——pt(10) 起四段各 h(40)、
+        // 文本顶对齐行高 26，行文本中心 = A.origin.y + 段偏移 + 13。
+        let texts = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+            })
+            .expect("texts");
+        let a = texts
+            .iter()
+            .find(|t| t.text().contains("Spike message alpha"))
+            .expect("消息 A 文本应已记录")
+            .bounds();
+        let b = texts
+            .iter()
+            .find(|t| t.text().contains("Spike message bravo"))
+            .expect("消息 B 文本应已记录")
+            .bounds();
+        let a_start = point(a.origin.x + px(4.), a.origin.y + px(13.));
+        let b_end = point(b.origin.x + px(700.), b.origin.y + px(13.));
+        let row0_start = point(a.origin.x + px(4.), a.origin.y + px(53.));
+        let row0_end = point(a.origin.x + px(150.), a.origin.y + px(53.));
+        let row_big_end = point(a.origin.x + px(150.), a.origin.y + px(93.));
+        println!("spike bounds a={a:?} b={b:?}");
+
+        // hover → down → move×2 → up（同 scrollbar 拖测的事件分发口径），
+        // 分发后渲染一帧让参与者 update_runs 重算投影复制文本。
+        let drag = |cx: &mut TestAppContext, from: Point<Pixels>, to: Point<Pixels>| {
+            let mods = Modifiers::default();
+            cx.update_window(handle, |_, window, cx| {
+                let _ = window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: from,
+                        pressed_button: None,
+                        modifiers: mods,
+                    }),
+                    cx,
+                );
+                let _ = window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: from,
+                        modifiers: mods,
+                        click_count: 1,
+                        first_mouse: true,
+                    }),
+                    cx,
+                );
+                for k in [0.5f32, 1.0] {
+                    let mid = point(
+                        from.x + (to.x - from.x) * k,
+                        from.y + (to.y - from.y) * k,
+                    );
+                    let _ = window.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: mid,
+                            pressed_button: Some(MouseButton::Left),
+                            modifiers: mods,
+                        }),
+                        cx,
+                    );
+                }
+                let _ = window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: to,
+                        modifiers: mods,
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+            })
+            .expect("dispatch drag");
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                .expect("render after drag");
+            cx.run_until_parked();
+        };
+
+        // 读当前选区（has + 文本），供逐场景记录与断言。
+        let read = |cx: &mut TestAppContext| -> (bool, String) {
+            cx.update_window(handle, |_, window, cx| {
+                let has = TextSelection::has_selection(window, cx);
+                let sel = TextSelection::selected_text(window, cx);
+                (has, sel)
+            })
+            .expect("read selection")
+        };
+
+        // 场景 1：消息A → 消息B（两行几何上在带内，显式 0/1000 vs 绘制 1/2）。
+        drag(cx, a_start, b_end);
+        let (has1, sel1) = read(cx);
+        println!("spike 场景1 A→B has={has1} selected={sel1:?}");
+
+        // 场景 2：消息A → 显式0行（anchor=绘制1, cursor=显式0，排序倒挂？）。
+        drag(cx, a_start, row0_end);
+        let (has2, sel2) = read(cx);
+        println!("spike 场景2 A→row0 has={has2} selected={sel2:?}");
+
+        // 场景 3：显式0行 → 消息B（区间[0,2]→显式1000行被剔？）。
+        drag(cx, row0_start, b_end);
+        let (has3, sel3) = read(cx);
+        println!("spike 场景3 row0→B has={has3} selected={sel3:?}");
+
+        // 场景 4：显式0行 → 显式1000行（同类显式→显式，同类顺序应正确）。
+        drag(cx, row0_start, row_big_end);
+        let (has4, sel4) = read(cx);
+        println!("spike 场景4 row0→rowBig has={has4} selected={sel4:?}");
+
+        // ---- 实测断言（跑测实录，作为 D2 分支 A/B 拍板依据） ----
+        assert!(has1 && has2 && has3 && has4, "四场景均应建立选区");
+
+        // 场景1：两条消息均在选区、按绘制序 A→B 拼接；两行（显式 0/1000
+        // 落在区间 [1,2] 之外）被 participates() 剔除，未进复制。
+        assert!(sel1.contains("Spike message alpha"), "场景1 应含 A: {sel1:?}");
+        assert!(sel1.contains("Spike message bravo"), "场景1 应含 B: {sel1:?}");
+        assert!(
+            !sel1.contains("Spike row"),
+            "实测：显式行落在绘制序区间外被剔，未进复制: {sel1:?}"
+        );
+        let a1 = sel1.find("Spike message alpha").expect("A 位点");
+        let b1 = sel1.find("Spike message bravo").expect("B 位点");
+        assert!(a1 < b1, "场景1 实测 A 在 B 前（绘制序 1<2）: {sel1:?}");
+
+        // 场景2：A 与 row0 均在选区；实测排序 row0(显式0) 在 A(绘制1)
+        // 之前——与文档序（A 在 row0 上方）相反，证明显式 u64 与密集
+        // 绘制序直接比大小会倒挂。
+        assert!(sel2.contains("Spike message alpha"), "场景2 应含 A: {sel2:?}");
+        assert!(sel2.contains("Spike row"), "场景2 应含 row0: {sel2:?}");
+        let r2 = sel2.find("Spike row").expect("row0 位点");
+        let a2 = sel2.find("Spike message alpha").expect("A 位点");
+        assert!(
+            r2 < a2,
+            "实测：显式0排在绘制1前，与文档序（A 在上）倒挂: {sel2:?}"
+        );
+
+        // 场景3：row0 与 B 在选区；显式1000行几何在带内但落在区间
+        // [0,2] 之外被剔；A 几何在带外不贡献。
+        assert!(sel3.contains("Spike row zero"), "场景3 应含 row0: {sel3:?}");
+        assert!(sel3.contains("Spike message bravo"), "场景3 应含 B: {sel3:?}");
+        assert!(
+            !sel3.contains("Spike row big"),
+            "实测：显式1000行落在区间 [0,2] 外被剔: {sel3:?}"
+        );
+        assert!(
+            !sel3.contains("Spike message alpha"),
+            "实测：A 几何在带外不贡献: {sel3:?}"
+        );
+
+        // 场景4：同类显式→显式（区间 [0,1000] 含全部参与者；A/B 几何
+        // 在带外不贡献）；实测 row0(0) 在 rowBig(1000) 前——同类内显式
+        // 序号顺序正确，与文档序一致。
+        assert!(sel4.contains("Spike row zero"), "场景4 应含 row0: {sel4:?}");
+        assert!(sel4.contains("Spike row big"), "场景4 应含 rowBig: {sel4:?}");
+        let r4a = sel4.find("Spike row zero").expect("row0 位点");
+        let r4b = sel4.find("Spike row big").expect("rowBig 位点");
+        assert!(
+            r4a < r4b,
+            "同类显式序号实测顺序正确（0 < 1000）: {sel4:?}"
+        );
+    }
+
+    /// task 1.1：工具卡头行拖选——`segs_row` 完整参与者协议端到端验证。
+    ///
+    /// 功能: tool_call fixture 灌入 → 按 test_text 记录定位工具卡头行 →
+    ///       注入拖选（hover → MouseDown → MouseMove×2 → MouseUp，与 spike
+    ///       同口径）→ 断言选区建立且 `TextSelection::selected_text` 返回
+    ///       头行原文（实测：起点 x=+2 映射首字形索引 0、终点越文末钳位
+    ///       到行尾 → 整行原文）；
+    /// 输入: 无（headless 测试窗 + 手工分发鼠标事件）；
+    /// 输出: 断言通过（has_selection、选中文本非空且为头行原文片段）。
+    #[gpui_kit::test]
+    fn segs_row_tool_card_head_drag_selects_row_text(cx: &mut TestAppContext) {
+        use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+
+        // stub 目录名与 fixture 场景名解耦（场景名驱动 feed_fixture）。
+        let (handle, term) = open_focused(cx, "sel-tool-card");
+        cx.update(|cx| {
+            term.update(cx, |term, _| feed_fixture(term, "tool_call"));
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render frame");
+        cx.run_until_parked();
+
+        // 头行记录：head_arg（Cargo.toml）与计时（Took）同在一行；提示行
+        // 是 ctrl+o、卡体是 [package]，均不会同时命中两个条件。
+        let texts = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+            })
+            .expect("texts");
+        let head = texts
+            .iter()
+            .find(|t| t.text().contains("Cargo.toml") && t.text().contains("Took"))
+            .expect("工具卡头行文本应已记录");
+        let head_text = head.text().to_string();
+        let bounds = head.bounds();
+        println!("head row text={head_text:?} bounds={bounds:?}");
+
+        // 行内拖选：起点贴近首字形、终点取行宽内最远处（保持在行命中
+        // 区内，终点越界则选区端点落不到参与者）。
+        let y = bounds.origin.y + bounds.size.height * 0.5;
+        let start = point(bounds.origin.x + px(2.), y);
+        let end = point(
+            bounds.origin.x + (bounds.size.width - px(2.)).max(px(60.)),
+            y,
+        );
+
+        // hover → down → move×2 → up（同 spike 拖测的事件分发口径），
+        // 分发后渲染一帧让参与者 update_runs 重算投影复制文本。
+        let drag = |cx: &mut TestAppContext, from: Point<Pixels>, to: Point<Pixels>| {
+            let mods = Modifiers::default();
+            cx.update_window(handle, |_, window, cx| {
+                let _ = window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: from,
+                        pressed_button: None,
+                        modifiers: mods,
+                    }),
+                    cx,
+                );
+                let _ = window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: from,
+                        modifiers: mods,
+                        click_count: 1,
+                        first_mouse: true,
+                    }),
+                    cx,
+                );
+                for k in [0.5f32, 1.0] {
+                    let mid = point(
+                        from.x + (to.x - from.x) * k,
+                        from.y + (to.y - from.y) * k,
+                    );
+                    let _ = window.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: mid,
+                            pressed_button: Some(MouseButton::Left),
+                            modifiers: mods,
+                        }),
+                        cx,
+                    );
+                }
+                let _ = window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: to,
+                        modifiers: mods,
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+            })
+            .expect("dispatch drag");
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                .expect("render after drag");
+            cx.run_until_parked();
+        };
+
+        drag(cx, start, end);
+        let (has, sel) = cx
+            .update_window(handle, |_, window, cx| {
+                (
+                    TextSelection::has_selection(window, cx),
+                    TextSelection::selected_text(window, cx),
+                )
+            })
+            .expect("read selection");
+        println!("head drag has={has} selected={sel:?}");
+
+        assert!(has, "工具卡头行拖选应建立选区");
+        assert_eq!(
+            sel, head_text,
+            "选中文本应为头行原文（起点映射到首字形、终点越文末钳位）"
+        );
+    }
+
+    /// task 1.2：消息文本 → 其后工具卡的跨类拖选——两参与者共存且选区
+    /// 连续成立（spec「跨条目选区」方向一；拼接顺序归 task 2.4 按分支 B
+    /// 断言，本任务不断言跨类顺序）。
+    ///
+    /// 功能: tool_call fixture 灌入 → 同一帧内定位首条用户消息与工具卡
+    ///       头行两参与者 → 斜向拖选（起点消息可见行、终点头行）→ 断言
+    ///       选区建立且复制文本同时含两类内容（跨类连续 = 两参与者同处
+    ///       选区；同 scope 才能跨类建立，隐式钉住 scope 同消息文本）；
+    ///       实测：消息首行滚出视口（origin.y<0），起点落在第二行且
+    ///       首字形映射差 1 字符——消息侧断言取行内特征子串；
+    /// 输入: 无（headless 测试窗 + 手工分发鼠标事件）；
+    /// 输出: 断言通过（has_selection、消息行内特征子串与头行原文均在
+    ///       选中文本——两类参与者同处一个选区）。
+    #[gpui_kit::test]
+    fn cross_class_drag_from_message_to_tool_card_spans_both(cx: &mut TestAppContext) {
+        use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+
+        let (handle, term) = open_focused(cx, "sel-cross-class");
+        cx.update(|cx| {
+            term.update(cx, |term, _| feed_fixture(term, "tool_call"));
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render frame");
+        cx.run_until_parked();
+
+        let texts = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+            })
+            .expect("texts");
+        // 消息侧：首条用户消息（TextView 绘制序参与者）。
+        let msg = texts
+            .iter()
+            .find(|t| t.text().contains("Use the read tool"))
+            .expect("用户消息文本应已记录");
+        let msg_text = msg.text().to_string();
+        let msg_bounds = msg.bounds();
+        // 行侧：工具卡头行（显式 document_order 参与者，同 1.1 定位法）。
+        let head = texts
+            .iter()
+            .find(|t| t.text().contains("Cargo.toml") && t.text().contains("Took"))
+            .expect("工具卡头行文本应已记录");
+        let head_text = head.text().to_string();
+        let head_bounds = head.bounds();
+        println!("cross msg={msg_text:?} {msg_bounds:?} head={head_text:?} {head_bounds:?}");
+
+        // 起点：消息行首字形；终点：头行行尾（越文末钳位，整行入选）。
+        let from = point(
+            msg_bounds.origin.x + px(2.),
+            msg_bounds.origin.y + msg_bounds.size.height * 0.5,
+        );
+        let to = point(
+            head_bounds.origin.x + (head_bounds.size.width - px(2.)).max(px(60.)),
+            head_bounds.origin.y + head_bounds.size.height * 0.5,
+        );
+
+        let mods = Modifiers::default();
+        cx.update_window(handle, |_, window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: from,
+                    pressed_button: None,
+                    modifiers: mods,
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: from,
+                    modifiers: mods,
+                    click_count: 1,
+                    first_mouse: true,
+                }),
+                cx,
+            );
+            for k in [0.33f32, 0.66, 1.0] {
+                let mid = point(
+                    from.x + (to.x - from.x) * k,
+                    from.y + (to.y - from.y) * k,
+                );
+                let _ = window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: mid,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: mods,
+                    }),
+                    cx,
+                );
+            }
+            let _ = window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: to,
+                    modifiers: mods,
+                    click_count: 1,
+                }),
+                cx,
+            );
+        })
+        .expect("dispatch cross drag");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render after drag");
+        cx.run_until_parked();
+
+        let (has, sel) = cx
+            .update_window(handle, |_, window, cx| {
+                (
+                    TextSelection::has_selection(window, cx),
+                    TextSelection::selected_text(window, cx),
+                )
+            })
+            .expect("read selection");
+        println!("cross has={has} selected={sel:?}");
+
+        assert!(has, "消息→工具卡拖选应建立跨类选区");
+        assert!(
+            sel.contains("package name. Do nothing else."),
+            "选区应含起点消息内容（行内特征子串）: sel={sel:?} msg={msg_text:?}"
+        );
+        assert!(
+            sel.contains(&head_text),
+            "选区应含终点头行原文（跨类连续）: sel={sel:?} head={head_text:?}"
+        );
+    }
+
+    /// task 1.3：反视频行叠选区高亮的视觉验证——design D4 高亮绘制次序
+    /// 定夺的钉点（反视频行高亮必须画在文字之上，否则不透明 run 背景
+    /// 盖掉高亮；普通行维持框架「先高亮后文字」次序）。
+    ///
+    /// 功能: tool_edit fixture（details.diff → 行内反视频变更词）→ 定位
+    ///       含 InverseFg 段的 `-1 FIXTURE-MARKER` 行 → 拖选（起点行首、
+    ///       终点卡外下方占位行——卡内收尾的点击会切折叠、使选区端点离场
+    ///       被清；且必须向下拖——底端点行只选 x ≤ 端点 x 的字，起点在
+    ///       行首时锚点行会空选，均实测）→ 从
+    ///       `painted_quads`（scene 绘制序）定位行带内的反视频词块（实底
+    ///       红 quad）与选区高亮（半透明 quad）→ 断言 (1) 高亮 quad 的
+    ///       绘制序在词块之后（高亮可见 = 画在不透明背景之上）；(2) 高亮
+    ///       为半透明（0.05 < alpha < 0.9，字形对比按 (1-alpha) 保留 =
+    ///       文本可辨）。说明：经典链 TestPlatform 无 HeadlessRenderer
+    ///       （`render_to_image` 仅 gpui-fast 链实现），像素读回不可用——
+    ///       本测试在 scene quad 层钉可见性与透明度，是栅格化结果的充分
+    ///       条件；
+    /// 输入: 无（headless 测试窗 + 手工分发鼠标事件 + scene quad 读回）；
+    /// 输出: 断言通过（D4 次序按实测钉死：含 InverseFg 的行高亮画在
+    ///       文字之上，其余行保持先高亮后文字）。
+    #[gpui_kit::test]
+    fn inverse_fg_row_selection_highlight_visible_and_text_discernible(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+
+        let (handle, term) = open_focused(cx, "inverse-sel");
+        cx.update(|cx| {
+            term.update(cx, |term, _| feed_fixture(term, "tool_edit"));
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render frame");
+        cx.run_until_parked();
+
+        // 反视频行：diff `-` 行（变更词 REVERSED → 实底行色背景）。
+        let texts = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+            })
+            .expect("texts");
+        let row = texts
+            .iter()
+            .find(|t| t.text().contains("-1 FIXTURE-MARKER"))
+            .expect("反视频 diff 行文本应已记录");
+        let band = row.bounds();
+        // 终点行：卡外**下方**的 thinking 占位行（同为 segs_row 参与者，
+        // 元素命中区全宽）。两个实测约束：(1) 终点必须在卡外——卡内收尾
+        // 的点击会切折叠，卡体行从 `when` 分支挪进 Collapsible，元素路径
+        // 变化使选区端点离场、选区被清；(2) 拖选方向必须向下——框架
+        // `point_in_selection_band` 对“作为底端点的行”只选 x ≤ 端点 x
+        // 的字（起点 x=行首+2 时字心全在其右 → 锚点行空选），向下拖时
+        // 锚点行是顶端点 → 选 x ≥ 起点的字（字心在右 → 全行入选）。
+        let below = texts
+            .iter()
+            .rfind(|t| t.text().contains("<thinking"))
+            .expect("卡后占位行文本应已记录")
+            .bounds();
+        assert!(
+            below.origin.y > band.origin.y,
+            "占位行应在反视频行下方: below={below:?} band={band:?}"
+        );
+
+        // 起点行首、终点卡外下方占位行（x 取行中偏右，选带横向盖过反视频
+        // 词块；与 1.1 同口径的 hover → down → move×2 → up）。
+        let y = band.origin.y + band.size.height * 0.5;
+        let from = point(band.origin.x + px(2.), y);
+        let to = point(
+            band.origin.x + px(400.),
+            below.origin.y + below.size.height * 0.5,
+        );
+        let mods = Modifiers::default();
+        cx.update_window(handle, |_, window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: from,
+                    pressed_button: None,
+                    modifiers: mods,
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: from,
+                    modifiers: mods,
+                    click_count: 1,
+                    first_mouse: true,
+                }),
+                cx,
+            );
+            for k in [0.5f32, 1.0] {
+                let mid = point(
+                    from.x + (to.x - from.x) * k,
+                    from.y + (to.y - from.y) * k,
+                );
+                let _ = window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: mid,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: mods,
+                    }),
+                    cx,
+                );
+            }
+            let _ = window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: to,
+                    modifiers: mods,
+                    click_count: 1,
+                }),
+                cx,
+            );
+        })
+        .expect("dispatch drag");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render after drag");
+        cx.run_until_parked();
+
+        let has = cx
+            .update_window(handle, |_, window, cx| {
+                (
+                    TextSelection::has_selection(window, cx),
+                    TextSelection::selected_text(window, cx),
+                )
+            })
+            .expect("has selection");
+        assert!(has.0, "反视频行拖选应建立选区");
+        assert!(
+            has.1.contains("-1 FIXTURE-MARKER"),
+            "选区应含反视频行原文: {:?}",
+            has.1
+        );
+
+        // scene quad 读回（vec 序 = 绘制序）+ 物理缩放（quad 为 scaled px，
+        // 测试窗默认 scale_factor=2）。
+        let (quads, scale) = cx
+            .update_window(handle, |_, window, _| {
+                (window.painted_quads(), window.scale_factor())
+            })
+            .expect("quads");
+        let bx0 = f32::from(band.origin.x) * scale;
+        let by0 = f32::from(band.origin.y) * scale;
+        let bx1 = f32::from(band.origin.x + band.size.width) * scale;
+        let by1 = f32::from(band.origin.y + band.size.height) * scale;
+        // 行带内取：面积最大的实底红 quad（反视频词块）+ 最后的半透明
+        // quad（选区高亮，最后 = 最上层）。红判 h≈0/s>0.5/a>0.9——选区蓝、
+        // 卡底低饱和粉、绿行均排除；行带内其它实底 quad 均为不透明。
+        let mut block_slot: Option<(usize, u32)> = None;
+        let mut sel_slot: Option<usize> = None;
+        for (i, q) in quads.iter().enumerate() {
+            let x = q.bounds.origin.x.as_f32();
+            let yy = q.bounds.origin.y.as_f32();
+            let w = q.bounds.size.width.as_f32();
+            let h = q.bounds.size.height.as_f32();
+            let inside = x >= bx0 - 6.
+                && yy >= by0 - 6.
+                && x + w <= bx1 + 6.
+                && yy + h <= by1 + 6.
+                && w > 4.
+                && h > 4.;
+            if !inside {
+                continue;
+            }
+            let Some(c) = q.background.as_solid() else {
+                continue;
+            };
+            if (c.h < 0.05 || c.h > 0.95) && c.s > 0.5 && c.a > 0.9 {
+                let area = (w * h) as u32;
+                if block_slot.is_none_or(|(_, a)| area > a) {
+                    block_slot = Some((i, area));
+                }
+            } else if c.a > 0.05 && c.a < 0.95 {
+                sel_slot = Some(i);
+            }
+        }
+        let (block_idx, _) = block_slot.expect("行带内应有实底反视频词块 quad");
+        let sel_idx = sel_slot.expect("行带内应有选区高亮 quad");
+        let block = &quads[block_idx];
+        let sel = &quads[sel_idx];
+        let block_draw = (block.order, block_idx);
+        let sel_draw = (sel.order, sel_idx);
+        assert!(
+            sel_draw > block_draw,
+            "反视频词块上的高亮应绘制在词块之后（高亮可见；design D4/task 1.3）: block={block_draw:?} sel={sel_draw:?}"
+        );
+        let hl = sel.background.as_solid().expect("高亮应为实底色");
+        assert!(
+            hl.a > 0.05 && hl.a < 0.9,
+            "高亮应为半透明（文本可辨：字形对比按 (1-alpha) 保留）: a={}",
+            hl.a
+        );
+    }
+
+    /// task 2.1：工具卡拖选复制——结果体行内拖选 → Cmd+C → 剪贴板收到
+    /// 选中原文，且着色/折叠/提示行不变（spec「工具卡拖选复制」）。
+    ///
+    /// 功能: tool_call fixture → 定位卡体 `[package]` 行 → 记录拖选前
+    ///       消息区快照与卡面板底色探针 → 行内拖选（收尾在卡内：on_click
+    ///       的选区手势门控吞掉点击、不切折叠）→ `cmd-c`（拦截层取窗口
+    ///       选区复制——Input 上下文的 Copy 会以空输入选区覆写剪贴板，
+    ///       实测）→ 断言剪贴板 = 行原文（同 Root Copy 的 trim 口径）、卡仍折叠（提示行在场）、消息区快照逐字与
+    ///       面板底色逐值不变；
+    /// 输入: 无（headless 测试窗 + 手工分发鼠标事件 + 按键）；
+    /// 输出: 断言通过（剪贴板/快照/底色/折叠四组断言）。
+    #[gpui_kit::test]
+    fn tool_card_body_drag_then_cmd_c_copies_row_text(cx: &mut TestAppContext) {
+        use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+
+        let (handle, term) = open_focused(cx, "sel-copy-card");
+        cx.update(|cx| {
+            term.update(cx, |term, _| feed_fixture(term, "tool_call"));
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render frame");
+        cx.run_until_parked();
+
+        // 拖选前基线：消息区快照（着色/折叠/提示行不变）+ 面板底色探针。
+        let before = msg_texts(cx, handle);
+        let bg_before = super::probe_card_bg();
+        assert!(
+            before.contains("ctrl+o to expand"),
+            "基线：卡应折叠（提示行在场）: {before:?}"
+        );
+
+        // 卡体行（折叠预览含 `[package]`，test_text 记录）。
+        let texts = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+            })
+            .expect("texts");
+        let row = texts
+            .iter()
+            .find(|t| t.text().contains("[package]"))
+            .expect("卡体行文本应已记录");
+        let row_text = row.text().to_string();
+        let band = row.bounds();
+
+        // 行内拖选（与 1.1 同口径）→ 收尾在卡内，由 on_click 的选区
+        // 手势门控吞掉（不切折叠、选区存活）。
+        let y = band.origin.y + band.size.height * 0.5;
+        let from = point(band.origin.x + px(2.), y);
+        let to = point(
+            band.origin.x + (band.size.width - px(2.)).max(px(60.)),
+            y,
+        );
+        let mods = Modifiers::default();
+        cx.update_window(handle, |_, window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: from,
+                    pressed_button: None,
+                    modifiers: mods,
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: from,
+                    modifiers: mods,
+                    click_count: 1,
+                    first_mouse: true,
+                }),
+                cx,
+            );
+            for k in [0.5f32, 1.0] {
+                let mid = point(
+                    from.x + (to.x - from.x) * k,
+                    from.y + (to.y - from.y) * k,
+                );
+                let _ = window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: mid,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: mods,
+                    }),
+                    cx,
+                );
+            }
+            let _ = window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: to,
+                    modifiers: mods,
+                    click_count: 1,
+                }),
+                cx,
+            );
+        })
+        .expect("dispatch drag");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render after drag");
+        cx.run_until_parked();
+
+        let (has, sel) = cx
+            .update_window(handle, |_, window, cx| {
+                (
+                    TextSelection::has_selection(window, cx),
+                    TextSelection::selected_text(window, cx),
+                )
+            })
+            .expect("selection");
+        assert!(has, "卡体行拖选应建立选区");
+        assert_eq!(sel, row_text, "选中文本应为卡体行原文");
+
+        // Cmd+C → 拦截层取窗口选区复制（输入保持聚焦，拦截层门控在场）。
+        cx.update_window(handle, |_, window, cx| window.press("cmd-c", cx))
+            .expect("cmd-c");
+        cx.run_until_parked();
+        let clip = cx
+            .update(|cx| cx.read_from_clipboard())
+            .and_then(|item| item.text());
+        assert_eq!(
+            clip.as_deref(),
+            Some(row_text.trim()),
+            "剪贴板应收到卡体行选中原文（复制侧 trim，同 Root Copy 口径）"
+        );
+
+        // 着色/折叠/提示行不变：快照逐字、面板底色逐值、卡仍折叠。
+        let after = msg_texts(cx, handle);
+        assert_eq!(before, after, "选区与复制不应改变消息区快照");
+        assert_eq!(super::probe_card_bg(), bg_before, "面板底色不应变");
+        assert!(after.contains("ctrl+o to expand"), "卡应保持折叠");
+    }
+
+    /// 两点拖选（task 2.2/2.3 共用）：hover → down → move×2 → up（spike
+    /// 同口径的事件分发），分发后渲染一帧让参与者重算投影。
+    ///
+    /// 输入: handle — 测试窗口；from/to — 起止点（窗口坐标）；cx — 测试
+    ///       上下文；
+    /// 输出: 无返回；副作用为建立窗口选区。
+    fn drag_select(
+        handle: gpui_kit::AnyWindowHandle,
+        from: Point<Pixels>,
+        to: Point<Pixels>,
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+        let mods = Modifiers::default();
+        cx.update_window(handle, |_, window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: from,
+                    pressed_button: None,
+                    modifiers: mods,
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: from,
+                    modifiers: mods,
+                    click_count: 1,
+                    first_mouse: true,
+                }),
+                cx,
+            );
+            for k in [0.5f32, 1.0] {
+                let mid = point(
+                    from.x + (to.x - from.x) * k,
+                    from.y + (to.y - from.y) * k,
+                );
+                let _ = window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: mid,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: mods,
+                    }),
+                    cx,
+                );
+            }
+            let _ = window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: to,
+                    modifiers: mods,
+                    click_count: 1,
+                }),
+                cx,
+            );
+        })
+        .expect("dispatch drag");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render after drag");
+        cx.run_until_parked();
+    }
+
+    /// 读系统剪贴板文本（task 2.x 复制断言用）。
+    ///
+    /// 输入: cx — 测试上下文；
+    /// 输出: 剪贴板字符串条目的文本（无条目/非文本条目为 None）。
+    fn clipboard_text(cx: &mut TestAppContext) -> Option<String> {
+        cx.update(|cx| cx.read_from_clipboard())
+            .and_then(|item| item.text())
+    }
+
+    /// task 2.2：`!bash` 输出拖选复制——输出行拖选 → Cmd+C → 剪贴板收到
+    /// 原文，状态行与截断标记不受影响（spec「!bash 输出拖选复制」）。
+    ///
+    /// 功能: start_bash + finish_bash（600 行 → 尾部 500 行截断 + 截断
+    ///       标记 + exit 状态行，与 bash_row 模型测试同底料）→ 记录拖选
+    ///       前消息区快照 → 在末行 `row599` 行内拖选 → `cmd-c` → 断言
+    ///       剪贴板 = 该行原文（复制侧 trim）、快照逐字不变（命令行/
+    ///       截断标记/exit 状态行全在场且未变）；
+    /// 输入: 无（headless 测试窗 + 手工分发鼠标事件 + 按键）；
+    /// 输出: 断言通过（选区 + 剪贴板 + 快照三组断言）。
+    #[gpui_kit::test]
+    fn bash_output_drag_then_cmd_c_copies_row_text(cx: &mut TestAppContext) {
+        let (handle, term) = open_focused(cx, "sel-copy-bash");
+        cx.update(|cx| {
+            term.update(cx, |term, _| {
+                use serde_json::json;
+                let big: String = (0..600).map(|i| format!("row{i}\n")).collect();
+                let state = &mut term.state.app.state;
+                state.start_bash("big-command", false);
+                state.finish_bash(&json!({"output": big, "exitCode": 0}));
+            });
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render frame");
+        cx.run_until_parked();
+
+        // 基线：命令行/截断标记/exit 状态行在场（不受影响的钉）。
+        let before = msg_texts(cx, handle);
+        for needle in ["$ big-command", "…（已截断 101 行）", "exit 0"] {
+            assert!(before.contains(needle), "基线应含 {needle}: {before:?}");
+        }
+
+        // 输出末行（贴底滚动下已挂载且在视口内）。
+        let texts = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+            })
+            .expect("texts");
+        let row = texts
+            .iter()
+            .find(|t| t.text().trim() == "row599")
+            .expect("输出末行文本应已记录");
+        let row_text = row.text().to_string();
+        let band = row.bounds();
+
+        // 行内拖选 → Cmd+C（拦截层窗口选区复制）。
+        let y = band.origin.y + band.size.height * 0.5;
+        drag_select(
+            handle,
+            point(band.origin.x + px(2.), y),
+            point(
+                band.origin.x + (band.size.width - px(2.)).max(px(60.)),
+                y,
+            ),
+            cx,
+        );
+        let (has, sel) = cx
+            .update_window(handle, |_, window, cx| {
+                (
+                    TextSelection::has_selection(window, cx),
+                    TextSelection::selected_text(window, cx),
+                )
+            })
+            .expect("selection");
+        assert!(has, "输出行拖选应建立选区");
+        assert_eq!(sel, row_text, "选中文本应为输出行原文");
+
+        cx.update_window(handle, |_, window, cx| window.press("cmd-c", cx))
+            .expect("cmd-c");
+        cx.run_until_parked();
+        assert_eq!(
+            clipboard_text(cx).as_deref(),
+            Some(row_text.trim()),
+            "剪贴板应收到输出行选中原文"
+        );
+
+        // 状态行与截断标记不受影响：快照逐字不变。
+        let after = msg_texts(cx, handle);
+        assert_eq!(before, after, "选区与复制不应改变消息区快照");
+        assert!(after.contains("exit 0"), "exit 状态行应在场");
+        assert!(after.contains("…（已截断 101 行）"), "截断标记应在场");
+    }
+
+    /// task 2.3：通知行选中——通知行可拖选可复制，前缀/内联位置不变
+    /// （spec「通知行选中」；颜色由既有 notice 模型/色映射测试钉住，
+    /// 选区不改着色路径）。
+    ///
+    /// 功能: push_notice("error"/"retry") → 记录拖选前快照（`[error]`
+    ///       前缀在场）→ 在 error 通知行行内拖选 → `cmd-c` → 断言
+    ///       剪贴板 = 行原文（含 `[error]` 前缀）、快照逐字不变；
+    /// 输入: 无（headless 测试窗 + 手工分发鼠标事件 + 按键）；
+    /// 输出: 断言通过（选区 + 剪贴板 + 快照三组断言）。
+    #[gpui_kit::test]
+    fn notice_row_drag_then_cmd_c_copies_row_text(cx: &mut TestAppContext) {
+        let (handle, term) = open_focused(cx, "sel-copy-notice");
+        cx.update(|cx| {
+            term.update(cx, |term, _| {
+                term.state
+                    .app
+                    .state
+                    .push_notice("error", "boom happened".to_string());
+                term.state
+                    .app
+                    .state
+                    .push_notice("retry", "retrying now".to_string());
+            });
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render frame");
+        cx.run_until_parked();
+
+        let before = msg_texts(cx, handle);
+        assert!(
+            before.contains("[error] boom happened"),
+            "基线应含 error 通知: {before:?}"
+        );
+
+        let texts = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+            })
+            .expect("texts");
+        let row = texts
+            .iter()
+            .find(|t| t.text().contains("[error] boom happened"))
+            .expect("通知行文本应已记录");
+        let row_text = row.text().to_string();
+        let band = row.bounds();
+
+        let y = band.origin.y + band.size.height * 0.5;
+        drag_select(
+            handle,
+            point(band.origin.x + px(2.), y),
+            point(
+                band.origin.x + (band.size.width - px(2.)).max(px(60.)),
+                y,
+            ),
+            cx,
+        );
+        let (has, sel) = cx
+            .update_window(handle, |_, window, cx| {
+                (
+                    TextSelection::has_selection(window, cx),
+                    TextSelection::selected_text(window, cx),
+                )
+            })
+            .expect("selection");
+        assert!(has, "通知行拖选应建立选区");
+        assert_eq!(sel, row_text, "选中文本应为通知行原文");
+
+        cx.update_window(handle, |_, window, cx| window.press("cmd-c", cx))
+            .expect("cmd-c");
+        cx.run_until_parked();
+        assert_eq!(
+            clipboard_text(cx).as_deref(),
+            Some(row_text.trim()),
+            "剪贴板应收到通知行选中原文（含 [error] 前缀）"
+        );
+
+        // 前缀与内联位置不变：快照逐字不变（error 行仍在 retry 行前）。
+        let after = msg_texts(cx, handle);
+        assert_eq!(before, after, "选区与复制不应改变消息区快照");
+        let err_ix = after.find("[error] boom happened").expect("error 位点");
+        let retry_ix = after.find("[retry] retrying now").expect("retry 位点");
+        assert!(err_ix < retry_ix, "通知内联次序不变: {after:?}");
+    }
+
+    /// task 2.4：跨条目选区双向拖选复制（spec「跨条目选区」；分支 B——
+    /// 跨类拼接顺序不作承诺，仅断言同类内文档序与内容完整性）。
+    ///
+    /// 功能: tool_call fixture → 方向一（向下：消息 → 其后工具卡头行）
+    ///       与方向二（向上反向：工具卡头行 → 其前消息）各拖选一次 →
+    ///       每次 `cmd-c` 后断言：选区连续成立（消息行内特征子串 +
+    ///       头行原文 + 中间 thinking 占位行均在剪贴板 = 复制包含选区内
+    ///       全部文本）；同类（输出行）内按文档序——占位行恒在头行前；
+    ///       方向二起手取头行**右侧**（框架对底端点行只选 x ≤ 端点 x
+    ///       的字，design D4 实测约束）；
+    /// 输入: 无（headless 测试窗 + 手工分发鼠标事件 + 按键）；
+    /// 输出: 断言通过（两方向各三组：选区/内容完整性/同类序）。
+    #[gpui_kit::test]
+    fn cross_entry_drag_both_directions_copy_all_selected_text(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, term) = open_focused(cx, "sel-cross-entry");
+        cx.update(|cx| {
+            term.update(cx, |term, _| feed_fixture(term, "tool_call"));
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render frame");
+        cx.run_until_parked();
+
+        // 消息（首行滚出视口，起点/终点落在可见的第二行）与工具卡头行。
+        let texts = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+            })
+            .expect("texts");
+        let msg = texts
+            .iter()
+            .find(|t| t.text().contains("Use the read tool"))
+            .expect("消息文本应已记录")
+            .bounds();
+        let head = texts
+            .iter()
+            .find(|t| t.text().contains("Cargo.toml") && t.text().contains("Took"))
+            .expect("工具卡头行文本应已记录")
+            .bounds();
+        let msg_line = msg.origin.y + msg.size.height * 0.5; // 消息第二行中心
+        let head_line = head.origin.y + head.size.height * 0.5;
+        let msg_needle = "package name. Do nothing else."; // 行内特征子串（首字形取词实测有 1 字符出入）
+        let thinking_needle = "<thinking";
+
+        // 拖选 + Cmd+C → 剪贴板（拦截层窗口选区复制）。
+        let drag_and_copy = |cx: &mut TestAppContext, from: Point<Pixels>, to: Point<Pixels>| {
+            drag_select(handle, from, to, cx);
+            let (has, sel) = cx
+                .update_window(handle, |_, window, cx| {
+                    (
+                        TextSelection::has_selection(window, cx),
+                        TextSelection::selected_text(window, cx),
+                    )
+                })
+                .expect("selection");
+            assert!(has, "跨条目拖选应建立选区");
+            cx.update_window(handle, |_, window, cx| window.press("cmd-c", cx))
+                .expect("cmd-c");
+            cx.run_until_parked();
+            let clip = clipboard_text(cx).expect("剪贴板应有文本条目");
+            (sel, clip)
+        };
+
+        // 断言公共：内容完整性（消息子串 + 头行原文 + 中间占位行）与
+        // 同类（输出行）内文档序（占位行恒在头行前）。
+        let assert_cross = |clip: &str, direction: &str| {
+            assert!(
+                clip.contains(msg_needle),
+                "{direction}: 复制应含消息内容: {clip:?}"
+            );
+            assert!(
+                clip.contains("● read") && clip.contains("Took"),
+                "{direction}: 复制应含工具卡头行原文: {clip:?}"
+            );
+            let think_ix = clip.find(thinking_needle).expect("占位行应在复制内");
+            let head_ix = clip.find("● read").expect("头行应在复制内");
+            assert!(
+                think_ix < head_ix,
+                "{direction}: 同类输出行按文档序（占位行在头行前）: {clip:?}"
+            );
+        };
+
+        // 方向一（向下）：消息 → 其后工具卡头行（终点取头行右侧，
+        // 底端点行整行入选）。
+        let (_, clip1) = drag_and_copy(
+            cx,
+            point(msg.origin.x + px(2.), msg_line),
+            point(head.origin.x + (head.size.width - px(2.)).max(px(60.)), head_line),
+        );
+        assert_cross(&clip1, "方向一 消息→工具卡");
+
+        // 方向二（向上反向）：工具卡头行 → 其前消息（起手取头行右侧——
+        // 底端点行只选 x ≤ 端点 x 的字，design D4 实测约束；终点取消息
+        // 行首，顶点行整行入选）。
+        let (_, clip2) = drag_and_copy(
+            cx,
+            point(head.origin.x + (head.size.width - px(2.)).max(px(60.)), head_line),
+            point(msg.origin.x + px(2.), msg_line),
+        );
+        assert_cross(&clip2, "方向二 工具卡→消息");
+    }
+
+    /// task 3.2：虚拟滚动下参与者生命周期与消息文本同口径（design D5）——
+    /// 行随条目卸载注销、重挂载后按 `document_order` 恢复，无重复参与者、
+    /// 无失序。
+    ///
+    /// 功能: 连 push 80 条通知（每条 = 一个条目、内含一个行参与者，总量
+    ///       超视口）→ 贴底渲染 → 底部三条通知行跨行拖选 + Cmd+C（基线：
+    ///       三条各恰一次、按文档序）→ `ctrl-home` 到顶（底部条目卸载——
+    ///       选区端点离场被清，与消息文本同口径；顶部条目挂载）→
+    ///       `ctrl-end` 回底（重挂载）→ 同三条再拖选 + Cmd+C → 断言同
+    ///       基线（无重复 = 每条仍恰一次；无失序 = 文档序）；
+    /// 输入: 无（headless 测试窗 + 手工分发鼠标事件 + 按键）；
+    /// 输出: 断言通过（基线/注销/重挂载三组断言）。
+    #[gpui_kit::test]
+    fn virtual_scroll_row_participant_lifecycle(cx: &mut TestAppContext) {
+        let (handle, term) = open_focused(cx, "sel-virtual-life");
+        cx.update(|cx| {
+            term.update(cx, |term, _| {
+                for i in 0..80 {
+                    term.state
+                        .app
+                        .state
+                        .push_notice("error", format!("notice-{i}"));
+                }
+            });
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render frame");
+        cx.run_until_parked();
+
+        // 定位底部三条通知行（贴底滚动下应在视口内）。
+        let find_rows = |cx: &mut TestAppContext| -> Vec<(String, Bounds<Pixels>)> {
+            let texts = cx
+                .update_window(handle, |_, window, _| {
+                    gpui_kit::base::test_support::texts(window)
+                })
+                .expect("texts");
+            [77usize, 78, 79]
+                .into_iter()
+                .map(|i| {
+                    let t = texts
+                        .iter()
+                        .find(|t| t.text().contains(&format!("notice-{i}")))
+                        .unwrap_or_else(|| panic!("notice-{i} 行应已记录"));
+                    (t.text().to_string(), t.bounds())
+                })
+                .collect()
+        };
+        let rows = find_rows(cx);
+        for (text, band) in &rows {
+            assert!(
+                band.origin.y >= px(0.) && band.origin.y + band.size.height <= px(600.),
+                "{text} 应在视口内: {band:?}"
+            );
+        }
+
+        // 底部三条跨行拖选（起点行首、终点取末行右侧整行入选）→ Cmd+C。
+        let drag_three = |cx: &mut TestAppContext| -> String {
+            let rows = find_rows(cx);
+            let (top_text, top) = rows[0].clone();
+            let (_, bottom) = rows[2].clone();
+            let top_line = top.origin.y + top.size.height * 0.5;
+            let bottom_line = bottom.origin.y + bottom.size.height * 0.5;
+            drag_select(
+                handle,
+                point(top.origin.x + px(2.), top_line),
+                point(
+                    bottom.origin.x + (bottom.size.width - px(2.)).max(px(60.)),
+                    bottom_line,
+                ),
+                cx,
+            );
+            let has = cx
+                .update_window(handle, |_, window, cx| {
+                    TextSelection::has_selection(window, cx)
+                })
+                .expect("has selection");
+            assert!(has, "{top_text} 起手的跨行拖选应建立选区");
+            cx.update_window(handle, |_, window, cx| window.press("cmd-c", cx))
+                .expect("cmd-c");
+            cx.run_until_parked();
+            clipboard_text(cx).expect("剪贴板应有文本条目")
+        };
+        // 内容完整性（各恰一次）+ 同类文档序（无重复、无失序）。
+        let assert_three = |clip: &str, stage: &str| {
+            for i in [77usize, 78, 79] {
+                let needle = format!("notice-{i}");
+                let first = clip.find(&needle).unwrap_or_else(|| {
+                    panic!("{stage}: 复制应含 {needle}: {clip:?}")
+                });
+                assert_eq!(
+                    first,
+                    clip.rfind(&needle).expect("位点"),
+                    "{stage}: {needle} 应恰出现一次（无重复参与者）: {clip:?}"
+                );
+            }
+            let a = clip.find("notice-77").expect("77 位点");
+            let b = clip.find("notice-78").expect("78 位点");
+            let c = clip.find("notice-79").expect("79 位点");
+            assert!(
+                a < b && b < c,
+                "{stage}: 同类行按文档序（无失序）: {clip:?}"
+            );
+        };
+
+        // 基线：贴底状态下三条选中复制。
+        let clip1 = drag_three(cx);
+        assert_three(&clip1, "基线");
+
+        // 到顶：底部条目卸载 → 选区端点离场被清（与消息文本同口径）；
+        // 顶部条目挂载。
+        cx.update_window(handle, |_, window, cx| window.press("ctrl-home", cx))
+            .expect("ctrl-home");
+        cx.run_until_parked();
+        let has = cx
+            .update_window(handle, |_, window, cx| TextSelection::has_selection(window, cx))
+            .expect("has selection");
+        assert!(!has, "行卸载后选区端点离场应清选（同消息文本口径）");
+        let texts = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+            })
+            .expect("texts");
+        assert!(
+            texts.iter().any(|t| t.text().contains("notice-0")),
+            "到顶后首条通知应已挂载"
+        );
+        assert!(
+            !texts.iter().any(|t| t.text().contains("notice-79")),
+            "到顶后底部通知应已卸载"
+        );
+
+        // 回底重挂载 → 同三条再拖选复制：各恰一次、文档序（无重复、无失序）。
+        cx.update_window(handle, |_, window, cx| window.press("ctrl-end", cx))
+            .expect("ctrl-end");
+        cx.run_until_parked();
+        let clip2 = drag_three(cx);
+        assert_three(&clip2, "重挂载");
     }
 }
