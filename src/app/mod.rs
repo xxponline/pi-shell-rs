@@ -4249,6 +4249,21 @@ impl App {
         }
     }
 
+    /// 宿主恢复链注入（add-host-restore-entry）：`get_messages` 载荷整体
+    /// 重建 transcript 并复位客户端态。
+    ///
+    /// 功能: 直转切换链后半段同一实现（`AsyncKind::Messages` 臂）——
+    ///       transcript 整体替换 + 输入历史重建 + 预览清 + 滚动复位 +
+    ///       thinking 覆盖表清 + 选区清（单点语义，不复制）；叠加工具卡
+    ///       展开表清——切换链不清它（uuid 键跨会话不撞），但恢复契约是
+    ///       瞬时客户端态一律不恢复（回默认）；
+    /// 输入: data — get_messages 的原始响应载荷（`{messages: [...]}`）；
+    /// 输出: 无返回值；副作用为状态整体重建（幂等：整体替换）。
+    pub fn restore_messages(&mut self, data: &serde_json::Value) {
+        self.handle_async_data(AsyncKind::Messages, 0, data);
+        self.user_tool_expanded.clear();
+    }
+
     /// 消费异步数据：填充选择器 / 回填模型与 thinking 状态。
     ///
     /// 输入: kind — 数据类别；seq — 选择器序号（用于丢弃过期响应）；
@@ -8637,6 +8652,44 @@ done
         app.handle_async_data(AsyncKind::Messages, 3, &payload);
         assert!(!app.editor.history_browsing(), "重建复位浏览态");
         assert_eq!(app.editor.text(), "q2", "浏览文本留驻");
+    }
+
+    /// add-host-restore-entry 1.1：宿主恢复链入口的客户端态复位——草稿/
+    /// 滚动/展开/输入历史随快照重建回默认（spec: 客户端态为默认）。
+    #[test]
+    fn restore_messages_resets_client_state() {
+        let mut app = App::new();
+        // 预置非默认客户端态
+        app.editor.replace("draft msg");
+        app.editor.push_history("stale-only");
+        app.scroll.top = 5;
+        app.scroll.following = false; // 预置偏离默认（贴底跟随关）
+        app.user_tool_expanded.insert("t1".to_string(), true);
+        app.thinking_overrides.insert(0, true);
+
+        app.restore_messages(&serde_json::json!({"messages": [
+            {"role":"user","content":[{"type":"text","text":"q1"}]},
+            {"role":"assistant","content":[{"type":"text","text":"a1"}]}
+        ]}));
+
+        assert_eq!(app.state.entries().len(), 2, "快照全量重建");
+        assert_eq!(
+            app.editor.text(),
+            "draft msg",
+            "草稿不被快照覆盖（切换链同语义）"
+        );
+        assert_eq!(app.scroll.top, 0, "滚动复位");
+        assert!(app.scroll.following, "贴底跟随回默认（Default = 贴底）");
+        assert!(!
+            app.tool_expanded_effective("t1"),
+            "展开开关回默认（瞬时态不恢复——已知缺口）"
+        );
+        assert_eq!(
+            app.editor.history_len(),
+            1,
+            "输入历史重建自 transcript（旧 push 覆盖）"
+        );
+        assert_eq!(app.editor.history_entry(0), Some("q1"));
     }
 
     /// edit 预览状态机（task3.1）：迟到回填丢弃、结果到达移除、重建清空。

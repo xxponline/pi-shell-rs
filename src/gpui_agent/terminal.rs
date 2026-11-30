@@ -785,6 +785,18 @@ impl GPUIAgentTerminal {
         self.focus.clone()
     }
 
+    /// 宿主恢复链注入（add-host-restore-entry）：`get_messages` 响应载荷
+    /// 整体重建 transcript（幂等），客户端态复位默认。
+    ///
+    /// 功能: 直转 [`crate::app::App::restore_messages`]（切换链后半段
+    ///       同一实现）——transcript 整体替换 + 输入历史重建 + 预览清 +
+    ///       滚动复位 + thinking 覆盖表清；不动事件订阅与归约泵；
+    /// 输入: data — get_messages 的原始响应载荷（`{messages: [...]}`）；
+    /// 输出: 无返回值；副作用为状态整体重建（宿主重连恢复链的注入面）。
+    pub fn restore_messages(&mut self, data: &serde_json::Value) {
+        self.state.app.restore_messages(data);
+    }
+
     /// 内建编辑器 → App 镜像（task 4.3 文本桥接：全文 + 光标同步）。
     ///
     /// 功能: 把 Textarea 的值与光标位置灌进 `App.editor`（供补全前缀判定、
@@ -6257,6 +6269,105 @@ done
             status2.contains("thinking:high"),
             "带字段 probe 构造即应显示 thinking: {status2:?}"
         );
+    }
+
+    /// add-host-restore-entry 1.1：宿主恢复链注入——40 条历史全量重建
+    /// （进程未重启）、同一载荷二次注入幂等（spec: 历史全量重建/幂等注入）。
+    #[gpui_kit::test]
+    fn restore_messages_rebuilds_and_is_idempotent(cx: &mut TestAppContext) {
+        let path = write_stub("restore");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (_handle, term) = open_from_parts(cx, &session);
+
+        // 40 条消息（20 问 20 答交错）
+        let msgs: Vec<serde_json::Value> = (0..20)
+            .flat_map(|i| {
+                [
+                    serde_json::json!({"role":"user","content":[{"type":"text","text":format!("q{i}")}]}),
+                    serde_json::json!({"role":"assistant","content":[{"type":"text","text":format!("a{i}")}]}),
+                ]
+            })
+            .collect();
+        let data = serde_json::json!({"messages": msgs});
+
+        cx.update(|cx| term.update(cx, |term, _| term.restore_messages(&data)));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let st = term.read(cx).state().session();
+            assert_eq!(st.entries().len(), 40, "40 条历史全量重建");
+        });
+
+        // 幂等：同一载荷二次注入不重复（整体替换语义）
+        cx.update(|cx| term.update(cx, |term, _| term.restore_messages(&data)));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let st = term.read(cx).state().session();
+            assert_eq!(st.entries().len(), 40, "幂等：二次注入不重复");
+        });
+
+        // 进程未重启（恢复链不碰会话进程）
+        assert!(session.liveness().process_alive(), "恢复后会话进程仍存活");
+        session
+            .command_sender()
+            .send_command(
+                serde_json::json!({"type": "ping"}),
+                Duration::from_secs(5),
+                crate::rpc::ResponsePolicy::RequireSuccess,
+            )
+            .expect("恢复后命令通道仍可用");
+    }
+
+    /// add-host-restore-entry 1.2：流式中注入的收束——注入时带在途增量
+    /// （漏前缀 delta），随后 `message_end` 全量内容到达；最终 3 条、内容
+    /// 全量、无重复/缺块（spec: 流式中注入后自愈）。
+    #[gpui_kit::test]
+    fn restore_messages_midturn_self_heals(cx: &mut TestAppContext) {
+        let path = write_stub("restore-heal");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (_handle, term) = open_from_parts(cx, &session);
+
+        let data = serde_json::json!({"messages": [
+            {"role":"user","content":[{"type":"text","text":"q"}]},
+            {"role":"assistant","content":[{"type":"text","text":"a"}]},
+        ]});
+        cx.update(|cx| {
+            term.update(cx, |term, _| {
+                // 在途 turn 的漏前缀 delta（重建窗口误入的暂态）
+                term.state.reduce(
+                    &ClientEvent::Event(serde_json::json!({
+                        "type":"message_update",
+                        "assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"tail"}
+                    })),
+                    &term.commander,
+                    &term.ui_tx,
+                );
+                // 注入快照 —— 在途增量随整体替换抹平
+                term.restore_messages(&data);
+                // message_end 全量内容（自愈收束）
+                term.state.reduce(
+                    &ClientEvent::Event(serde_json::json!({
+                        "type":"message_end",
+                        "message":{"role":"assistant","content":[{"type":"text","text":"full final"}]}
+                    })),
+                    &term.commander,
+                    &term.ui_tx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let st = term.read(cx).state().session();
+            assert_eq!(st.entries().len(), 3, "快照 2 条 + 在途 turn 收束 1 条");
+            assert!(!st.is_in_flight(), "在途已收束");
+            let texts = st
+                .entries()
+                .iter()
+                .map(|e| format!("{e:?}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(texts.contains("full final"), "自愈后内容全量: {texts}");
+            assert!(!texts.contains("tail"), "暂态增量被快照抹平: {texts}");
+        });
     }
 
     /// 单卡点击切换（task 2.2）：完成态卡点击翻转共享覆盖表、再点翻回；
