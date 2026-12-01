@@ -578,6 +578,15 @@ impl GPUIAgentTerminal {
 
         let (ui_tx, ui_rx) = std::sync::mpsc::channel::<UiEvent>();
 
+        // 启动静默拉取动态斜杠命令（spec: gpui-agent-terminal「启动时拉取
+        // 动态斜杠命令」；与 ratatui/embed 启动路径对齐）：后台线程发
+        // get_commands，CommandsFetched 经回报泵回填补全缓存；失败静默。
+        crate::app::App::fetch_commands_quiet(
+            &commander,
+            &ui_tx,
+            state.app.settings_path(),
+        );
+
         // 回报泵（task 6.2）：异步命令应答/排队回填不依赖下一次按键。
         // 生产（真实调度器）：std → tokio → gpui 任务逐条应用并重绘；
         // 测试（gpui 测试调度器禁止后台线程唤醒前台任务，非确定性检测）：
@@ -3201,6 +3210,13 @@ done
             cx.run_until_parked();
         };
         // RPC 型：命令入日志即证真执行（桩不发 RPC）。
+        // 启动拉取（gpui-startup-fetch-commands）也会落一条 get_commands：
+        // 先等它落盘，轮到 /reload 前清空日志，使命中只可能来自本次命令。
+        assert!(
+            wait_log(cx, &log, "get_commands", 3000),
+            "启动拉取应落盘: {:?}",
+            fs::read_to_string(&log).unwrap_or_default()
+        );
         for (text, needle) in [
             ("/new", "new_session"),
             ("/clone", "clone"),
@@ -3208,6 +3224,9 @@ done
             ("/reload", "get_commands"),
             ("/copy", "get_last_assistant_text"),
         ] {
+            if needle == "get_commands" {
+                fs::write(&log, "").expect("清空命令日志");
+            }
             submit(cx, text);
             assert!(
                 wait_log(cx, &log, needle, 2000),
@@ -5579,7 +5598,8 @@ done
     }
 
     /// 记录命令的 fake pi（task 6.2：入站行逐条落盘 + 通用 success 应答；
-    /// `clear_queue` 专答回填数据）。
+    /// `clear_queue` 专答回填数据；`get_commands` 专答回带动态命令载荷——
+    /// 启动拉取/`/reload` 补全测试用）。
     ///
     /// 功能: 落盘可执行脚本，每条入站行追加到 commands.log；
     /// 输入: name — 目录区分名；
@@ -5596,6 +5616,8 @@ while IFS= read -r line; do
   case "$line" in
     *'"type":"clear_queue"'*)
       printf '{"type":"response","id":"%s","success":true,"data":{"steering":["s1"],"followUp":["queued msg"]}}\n' "$id" ;;
+    *'"type":"get_commands"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"commands":[{"name":"skill:demo","description":"Demo skill","source":"skill"}]}}\n' "$id" ;;
     *)
       printf '{"type":"response","id":"%s","success":true}\n' "$id" ;;
   esac
@@ -5698,6 +5720,103 @@ done
         });
         assert_eq!(value, "/model ", "Tab 应用补全后为 /model + 空格");
         assert!(closed, "应用后菜单应关闭");
+    }
+
+    /// 启动拉取动态斜杠命令（spec: gpui-agent-terminal「启动时拉取动态斜杠
+    /// 命令」）。
+    ///
+    /// 功能: 开窗即静默发 `get_commands`（无需按键）→ 回报未泵前输入 `/`
+    ///       菜单仅内置候选 → 泵回报回填后同一菜单重算出 `skill:demo`
+    ///       （`[skill]` 标签 + 面板文本在场）；settings 经
+    ///       `PI_RUST_TUI_SETTINGS_FILE` 指向临时文件（隔离用户全局配置）；
+    /// 输入: 录制型 fake pi（`get_commands` 专答回 skill:demo 载荷）；
+    /// 输出: 断言通过（RPC 时序 / 缓存回填 / 菜单渲染逐步相等）。
+    #[gpui_kit::test]
+    fn startup_fetches_dynamic_commands(cx: &mut TestAppContext) {
+        // 隔离 skill 开关（用户 settings 可能 enableSkillCommands=false）。
+        let sdir =
+            std::env::temp_dir().join(format!("gpui-startup-fetch-{}", std::process::id()));
+        fs::create_dir_all(&sdir).unwrap();
+        let settings = sdir.join("settings.json");
+        fs::write(&settings, r#"{"enableSkillCommands":true}"#).unwrap();
+        unsafe { std::env::set_var("PI_RUST_TUI_SETTINGS_FILE", &settings) };
+
+        let (path, log) = write_recording_stub("startup-fetch");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (handle, term) = open_with_session(cx, session);
+
+        // 1) 启动即拉：任何按键之前 get_commands 已落盘。
+        assert!(
+            wait_log(cx, &log, r#""type":"get_commands""#, 3000),
+            "启动应发 get_commands: {:?}",
+            fs::read_to_string(&log).unwrap_or_default()
+        );
+
+        // 2) 回报未泵前（CommandsFetched 仍在 ui_rx 排队）：/ 仅内置候选。
+        cx.update_window(handle, |_, window, cx| window.input("/", cx))
+            .expect("input slash");
+        let before = cx.update(|cx| {
+            let c = &term.read(cx).state.app.completion;
+            assert!(c.open, "/ 应打开补全菜单");
+            !c.items.iter().any(|i| i.value == "skill:demo")
+        });
+        assert!(before, "回报前菜单应仅内置候选");
+
+        // 3) 泵回报 → 回填 + 补全重算 → skill:demo 入菜单（轮询 ≤2s）。
+        let mut found = false;
+        for _ in 0..80 {
+            cx.update(|cx| term.update(cx, |term, cx| term.pump_ui_events(cx)));
+            found = cx.update(|cx| {
+                term.read(cx)
+                    .state
+                    .app
+                    .completion
+                    .items
+                    .iter()
+                    .any(|i| i.value == "skill:demo")
+            });
+            if found {
+                break;
+            }
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(found, "回填后菜单应含 skill:demo");
+
+        let desc = cx.update(|cx| {
+            term.read(cx)
+                .state
+                .app
+                .completion
+                .items
+                .iter()
+                .find(|i| i.value == "skill:demo")
+                .and_then(|i| i.description.clone())
+        });
+        assert_eq!(desc.as_deref(), Some("[skill] Demo skill"), "skill 标签");
+
+        // 4) 渲染面：过滤到 skill 候选，菜单面板文本在场（全量 25 条时
+        //    可见面只有前 5 条，先收敛再断渲染）。
+        cx.update_window(handle, |_, window, cx| window.input("/skill", cx))
+            .expect("input filter");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render");
+        let texts = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+            })
+            .expect("texts");
+        let menu: String = texts
+            .iter()
+            .filter(|t| t.path().contains(&ElementId::Name("gpui-completion".into())))
+            .map(|t| t.text().to_string())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(menu.contains("skill:demo"), "菜单应渲染 skill:demo: {menu:?}");
+
+        unsafe { std::env::remove_var("PI_RUST_TUI_SETTINGS_FILE") };
+        let _ = fs::remove_dir_all(&sdir);
     }
 
     /// 内建编辑器基本能力（task 5.4：插入/换行/删除/撤销 + auto_grow 高度上限）。

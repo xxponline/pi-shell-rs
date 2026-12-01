@@ -2526,7 +2526,7 @@ impl App {
     ///
     /// 输入: self — 应用状态
     /// 输出: settings.json 路径
-    fn settings_path(&self) -> std::path::PathBuf {
+    pub(crate) fn settings_path(&self) -> std::path::PathBuf {
         self.settings_path
             .clone()
             .unwrap_or_else(crate::app::settings_io::settings_file_path)
