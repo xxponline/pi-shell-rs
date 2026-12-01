@@ -109,7 +109,22 @@ impl RpcClient {
         extra_args: &[String],
         cwd: Option<&std::path::Path>,
     ) -> std::io::Result<Self> {
-        let transport = Transport::spawn_rpc_in(binary, extra_args, cwd)?;
+        Self::spawn_with(binary, extra_args, cwd, &[])
+    }
+
+    /// Spawn with a working directory and extra child environment variables
+    /// (tool bridge: fresh addr + token per session). Empty `env` behaves
+    /// exactly like [`RpcClient::spawn_in`].
+    ///
+    /// 输入: binary/extra_args/cwd 同 `spawn_in`；env — 子进程环境变量对
+    /// 输出: 就绪的客户端，或带上下文的 `io::Error`
+    pub fn spawn_with(
+        binary: &str,
+        extra_args: &[String],
+        cwd: Option<&std::path::Path>,
+        env: &[(String, String)],
+    ) -> std::io::Result<Self> {
+        let transport = Transport::spawn_rpc_with(binary, extra_args, cwd, env)?;
         Ok(Self::from_transport(transport))
     }
 

@@ -112,7 +112,7 @@ impl Transport {
         Self::spawn_rpc_in(binary, extra_args, None)
     }
 
-    /// 同 [`spawn_rpc`]，但可为子进程指定工作目录（embed 模式：会话 workspace 路径）。
+    /// 同 [`spawn_rpc_in`]，但可为子进程指定工作目录（embed 模式：会话 workspace 路径）。
     ///
     /// 输入: binary / extra_args 同上；cwd — 子进程工作目录（`None` 继承本进程）。
     /// 输出: 就绪的 [`Transport`]；spawn 失败返回带上下文的 `io::Error`。
@@ -121,6 +121,21 @@ impl Transport {
         extra_args: &[String],
         cwd: Option<&std::path::Path>,
     ) -> std::io::Result<Self> {
+        Self::spawn_rpc_with(binary, extra_args, cwd, &[])
+    }
+
+    /// 同 [`spawn_rpc_in`]，但额外向子进程注入环境变量（工具桥：addr + token）。
+    ///
+    /// 功能: 在既有 spawn 路径上叠加 env 注入，不改动任何既有参数语义。
+    /// 输入: binary / extra_args / cwd 同上；env — `(变量名, 值)` 对，
+    ///       叠加在继承环境之上（空切片 = 行为与 [`spawn_rpc_in`] 逐字节一致）
+    /// 输出: 就绪的 [`Transport`]；spawn 失败返回带上下文的 `io::Error`
+    pub fn spawn_rpc_with(
+        binary: &str,
+        extra_args: &[String],
+        cwd: Option<&std::path::Path>,
+        env: &[(String, String)],
+    ) -> std::io::Result<Self> {
         let mut cmd = Command::new(binary);
         cmd.arg("--mode")
             .arg("rpc")
@@ -128,6 +143,9 @@ impl Transport {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
@@ -391,6 +409,55 @@ mod tests {
             }
             None
         }
+    }
+
+    /// 环境注入：子进程能看到传入的变量，不传时行为与既有 spawn 一致。
+    #[test]
+    fn spawn_with_injects_child_environment() {
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-env-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dump = dir.join("env.txt");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s|%s\\n' \"$PI_SHELL_TOOL_BRIDGE_ADDR\" \"$PI_SHELL_TOOL_BRIDGE_TOKEN\" > '{}'\n",
+            dump.display()
+        );
+        let path = write_fake(&script, "env");
+        let env = vec![
+            (
+                crate::rpc::bridge::ENV_BRIDGE_ADDR.to_string(),
+                "127.0.0.1:4242".to_string(),
+            ),
+            (
+                crate::rpc::bridge::ENV_BRIDGE_TOKEN.to_string(),
+                "tok-abc".to_string(),
+            ),
+        ];
+        let transport = Transport::spawn_rpc_with(path.to_str().unwrap(), &[], None, &env).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut content = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(&dump)
+                && !text.trim().is_empty()
+            {
+                content = text;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            content.trim(),
+            "127.0.0.1:4242|tok-abc",
+            "子进程必须拿到注入的 env"
+        );
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

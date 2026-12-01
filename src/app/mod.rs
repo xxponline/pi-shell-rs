@@ -507,6 +507,8 @@ impl App {
             ))
         })?;
 
+        // standalone 模式不装配工具桥（tool-bridge）：注入只属 embed/gpui 路径，
+        // 由上游经 `EmbedConfig.tools` 提供清单与 executor（design D1）。
         let mut client = match RpcClient::spawn(&binary, &[]) {
             Ok(c) => c,
             Err(e) => Self::fail_early(

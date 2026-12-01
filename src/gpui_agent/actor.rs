@@ -302,6 +302,28 @@ impl RpcSession {
         Self::spawn_with_probe_timeout(binary, extra_args, cwd, Duration::from_secs(15))
     }
 
+    /// [`RpcSession::spawn`] 叠加子进程环境变量（工具桥：addr + token）。
+    ///
+    /// 功能: 同 `spawn`，但向 pi 子进程注入环境变量（工具注入装配用）。
+    /// 输入: binary/extra_args/cwd 同 `spawn`；env — `(变量名, 值)` 对，
+    ///       叠加在继承环境之上（空切片 = 与 `spawn` 行为一致）；
+    /// 输出: 成功返回 [`RpcSession`]；失败返回中文可读 `Err`
+    ///       （spawn 失败 / 探活失败，且已杀子进程）。
+    pub fn spawn_with_env(
+        binary: &str,
+        extra_args: &[String],
+        cwd: Option<&Path>,
+        env: &[(String, String)],
+    ) -> Result<RpcSession, String> {
+        Self::spawn_with_probe_timeout_env(
+            binary,
+            extra_args,
+            cwd,
+            env,
+            Duration::from_secs(15),
+        )
+    }
+
     /// [`RpcSession::spawn`] 的探活超时可调形态（测试用短超时）。
     ///
     /// 功能: 同 `spawn`，探活截止期由 `probe_timeout` 控制；
@@ -313,7 +335,23 @@ impl RpcSession {
         cwd: Option<&Path>,
         probe_timeout: Duration,
     ) -> Result<RpcSession, String> {
-        let mut client = RpcClient::spawn_in(binary, extra_args, cwd)
+        Self::spawn_with_probe_timeout_env(binary, extra_args, cwd, &[], probe_timeout)
+    }
+
+    /// [`RpcSession::spawn_with_probe_timeout`] 叠加子进程环境变量。
+    ///
+    /// 功能: 探活超时与 env 都可调的形态（测试与工具注入共用）；
+    /// 输入: binary/extra_args/cwd 同上；env — 子进程环境变量对；
+    ///       probe_timeout — `get_state` 等待上限；
+    /// 输出: 同 `spawn`（失败时已杀子进程）
+    fn spawn_with_probe_timeout_env(
+        binary: &str,
+        extra_args: &[String],
+        cwd: Option<&Path>,
+        env: &[(String, String)],
+        probe_timeout: Duration,
+    ) -> Result<RpcSession, String> {
+        let mut client = RpcClient::spawn_with(binary, extra_args, cwd, env)
             .map_err(|e| format!("无法启动 pi ({binary}): {e}"))?;
         let probe = match client.send_command(
             serde_json::json!({"type": "get_state"}),

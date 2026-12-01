@@ -9,7 +9,9 @@
 use gpui_kit::*;
 
 use crate::gpui_agent::actor::RpcSession;
+use crate::gpui_agent::message_box::{MsgBoxRequest, test_msgbox_injection};
 use crate::gpui_agent::terminal::GPUIAgentTerminal;
+use pi_shell_rs::rpc::bridge::{BridgeConfig, prepare_launch};
 
 /// 独立窗口入口：拉起会话 → 开窗内嵌组件 → 阻塞运行至退出。
 ///
@@ -67,7 +69,25 @@ pub(crate) fn apply_pi_scrollbar_tokens(cx: &mut gpui_kit::App) {
 
 pub fn run() {
     let binary = crate::rpc::resolve_binary();
-    let session = match RpcSession::spawn(&binary, &[], None) {
+
+    // 测试工具注入（tool-bridge）：只有 standalone GPUI 窗口注入 `test_msgbox`；
+    // 终端 TUI 不注入，嵌入形态由外部宿主自带 executor（design D8）。
+    // 桥线程 → 本进程 UI 线程：std 通道 + 前台任务泵（GPUI 非线程安全，
+    // 不能在桥线程直接摸 App/实体）。
+    let (req_tx, req_rx) = std::sync::mpsc::channel::<MsgBoxRequest>();
+    let injection = test_msgbox_injection(move |req| req_tx.send(req).is_ok());
+    let bridge = match prepare_launch(injection, BridgeConfig::default()) {
+        Ok(bridge) => bridge,
+        Err(e) => {
+            eprintln!("工具桥启动失败: {e}");
+            std::process::exit(1);
+        }
+    };
+    // 桥服务端随进程存活（drop 即停监听）：放在 run() 栈上，闭包只借不取。
+    let (args, env) = (bridge.args.clone(), bridge.env.clone());
+    let _bridge = bridge.server;
+
+    let session = match RpcSession::spawn_with_env(&binary, &args, None, &env) {
         Ok(session) => session,
         Err(e) => {
             // 展示可读错误并干净结束（spec: pi 缺失 / 探活失败两 scenario）。
@@ -76,8 +96,9 @@ pub fn run() {
             std::process::exit(1);
         }
     };
+    let req_rx = std::sync::Mutex::new(req_rx);
 
-    gpui_kit::application().run(|cx| {
+    gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
         // 启动默认 System + 按当前外观应用（spec: 启动默认跟随系统外观；
         // A3 内存态不落盘），随后覆写滚动条 token（task1.4；Theme 已创建）。
@@ -107,10 +128,55 @@ pub fn run() {
             let terminal = cx.new(|cx| GPUIAgentTerminal::new(session, window, cx));
             // 开窗即聚焦输入窗（后续焦点由 gpui 焦点环/点击维护）。
             terminal.read(cx).input_focus().focus(window, cx);
+            // 消息框泵：std 通道 → tokio → 前台任务逐条显示（与组件回报泵同法）。
+            spawn_message_box_pump(req_rx, terminal.downgrade(), cx);
             terminal
         })
         .expect("打开窗口失败");
     });
+}
+
+/// 消息框泵：把桥线程的弹框请求搬到 GPUI 前台执行。
+///
+/// 功能: 独立线程把 `std::sync::mpsc` 接收端转成 tokio 无界通道，再在 GPUI
+///       前台任务里逐条取用并更新终端组件（GPUI 单线程，桥线程不能直接触达）；
+///       实体释放后任务自行退出。
+/// 输入: rx — 请求接收端（`Mutex` 包裹以移动进闭包）；weak — 终端实体弱引用；
+///       cx — 窗口上下文
+/// 输出: 无返回值；副作用为沿生命周期存活的前台任务
+fn spawn_message_box_pump(
+    rx: std::sync::Mutex<std::sync::mpsc::Receiver<MsgBoxRequest>>,
+    weak: gpui_kit::WeakEntity<GPUIAgentTerminal>,
+    cx: &mut gpui_kit::App,
+) {
+    let (tx, mut async_rx) = tokio::sync::mpsc::unbounded_channel::<MsgBoxRequest>();
+    std::thread::spawn(move || {
+        // 锁只在这一条线程里取：桥线程只持有发送端。
+        let rx = match rx.lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        while let Ok(req) = rx.recv() {
+            if tx.send(req).is_err() {
+                break; // 消费方（窗口）已结束
+            }
+        }
+    });
+    cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
+        while let Some(req) = async_rx.recv().await {
+            let MsgBoxRequest { text, done } = req;
+            let shown = weak
+                .update(cx, |term, cx| term.show_message_box(text, done, cx))
+                .is_ok();
+            if !shown {
+                // 组件已释放：让阻塞中的 executor 得到结果而不是永久等待。
+                // （done 已被 move 进 update 闭包，只能依赖其内部发送；
+                //  update 失败时 done 已随闭包丢弃 → executor 收到断开错误。）
+                break;
+            }
+        }
+    })
+    .detach();
 }
 
 #[cfg(test)]

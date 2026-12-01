@@ -4,11 +4,13 @@
 //! - [`terminal`]：GPUIAgentTerminal 组件（内建控件渲染三分区）
 //! - [`overlay`]：浮层渲染（遮罩 + 居中面板，状态/按键在共享层）
 //! - [`window`]：独立窗口运行形态（`pi-shell-gpui` bin 入口）
+//! - [`message_box`]：standalone 窗口的测试工具（`test_msgbox`，工具桥注入）
 //!
 //! 特性关闭时本文件及其子模块不参与编译，默认构建零 gpui/kameo 依赖。
 
 pub mod actor;
 pub mod input;
+pub mod message_box;
 pub mod overlay;
 pub mod scroll;
 pub mod terminal;

@@ -329,6 +329,49 @@ PI_GPUI_RENDER_PROBE=1 cargo run --bin pi-shell-gpui --features gpui-support
   内建编辑器。
 - 流式事件经泵攒批合并为单帧重绘；空帧构帧实测 ~0.1ms（字体族进程级缓存）。
 
+## 工具注入（tool-bridge）冒烟步骤
+
+注入只发生在 **embed/GPUI 路径**（上游经 `EmbedConfig.tools` 给清单与
+executor）；standalone 终端 TUI 保持零装配——命令行只有 `--mode rpc`，
+没有 `-e`、没有桥环境变量。
+
+三个形态的注入待遇：
+
+| 形态 | 是否注入 | 谁提供工具 |
+|---|---|---|
+| 终端 TUI（`cargo run`） | 否 | —（命令行只有 `--mode rpc`） |
+| standalone GPUI 窗口（`cargo run --features gpui-support --bin pi-shell-gpui`） | 是，注入 `test_msgbox` | `gpui_agent/message_box`（窗口层，不入核心） |
+| 嵌入（`EmbeddedApp`） | 看上游 | 上游 `EmbedConfig.tools` |
+
+GPUI 窗口自检：启动后 12s 内 stderr 若没有
+`工具桥握手超时（5.0s）…` 即说明 pi 侧扩展已连上桥、清单已取走；再让模型
+「调用 test_msgbox，text 填任意内容」，窗口弹出消息框，Enter/Esc 关闭后
+模型收到 `已弹出`。
+
+真实链路冒烟（需要 `pi` 已登录 + 可用模型，会真实调用一次模型）：
+
+```bash
+cargo test --test tool_bridge_live -- --ignored --nocapture
+```
+
+该文件含两条用例：
+
+| 用例 | 验证 |
+|---|---|
+| `live_model_calls_injected_tool` | 起桥 → pi 加载 `bridge-extension/bridge.ts` → 取清单 → 模型调用 `host_echo` → 宿主 executor 收到参数 → `host-echo-ok` 回到会话 |
+| `unreachable_bridge_does_not_block_startup` | 带 `-e` 但桥地址无人监听 → pi 启动与 `get_state` 探活照常（静默降级） |
+
+在 GPUI 宿主里做手工冒烟时：
+
+1. 构造 `EmbedConfig { tools: Some(ToolInjection { tools, executor }), .. }`
+   并 `EmbeddedApp::spawn`。
+2. 宿主日志出现 `<工具名>` 相关行、且会话里模型能列出该工具 = 清单注入成功。
+3. 让模型调用它，executor 被触发 = 执行路由成功；返回 `ToolExecResult` 后
+   assistant 继续 = 结果回传成功。
+4. 若 5 秒内桥没被连上，宿主 stderr 会出现
+   `工具桥握手超时（5.0s）：pi 侧扩展未连接，本会话注入工具将缺席`，
+   会话其余功能不受影响。
+
 ## 排查
 
 - **启动报"无法启动 pi"**：检查 `which pi` / `PI_BIN`，或先用原生 pi 登录。

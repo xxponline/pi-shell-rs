@@ -384,6 +384,9 @@ pub struct GPUIAgentTerminal {
     /// （`Elapsed …` 走字）；渲染点按 `has_running_tool` 对账起停（Drop
     /// 即取消），weak 实体升级失败自行退出。
     timer_task: Option<Task<()>>,
+    /// standalone 窗口的测试消息框（tool-bridge `test_msgbox`）：`Some` 时
+    /// 全窗接管按键（Enter/Esc 关闭）；嵌入形态不设置（上游自带 executor）。
+    message_box: Option<crate::gpui_agent::message_box::MessageBoxState>,
 }
 
 /// 组件侧归约状态：`App`（内含唯一 `SessionState`）+ 连接标志（与渲染解耦，可离线回放测试）。
@@ -664,6 +667,16 @@ impl GPUIAgentTerminal {
             }
             if let Some(entity) = intercept_entity.upgrade() {
                 entity.update(cx, |term, cx| {
+                    // 测试消息框（tool-bridge `test_msgbox`）：模态，先于一切
+                    // 路由——Enter/Esc 关闭并放行阻塞中的 executor，其余键丢弃。
+                    if term.message_box.is_some() {
+                        if matches!(keystroke.key.as_str(), "enter" | "escape") {
+                            term.dismiss_message_box(cx);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     let route = route_keystroke(
                         term.state.app.overlay.is_some(),
                         term.state.app.completion.open,
@@ -778,6 +791,7 @@ impl GPUIAgentTerminal {
             #[cfg(test)]
             sub_rx,
             timer_task: None,
+            message_box: None,
         }
     }
 
@@ -897,6 +911,37 @@ impl GPUIAgentTerminal {
 
     /// 处理一次键击（keystroke 拦截层的纯逻辑核心，可无 TTY 单测）。
     ///
+    /// 显示测试消息框（tool-bridge `test_msgbox`，standalone 窗口专用）。
+    ///
+    /// 输入: text — 框内文本；done — 关框通知发送端（桥线程上的 executor
+    ///       阻塞等待）；cx — 实体上下文
+    /// 输出: 无返回值；副作用为置位消息框状态并重绘（此后按键由它独占，
+    ///       Enter/Esc 关闭）。已存在打开中的消息框时覆盖（只保留最新一条）
+    pub(crate) fn show_message_box(
+        &mut self,
+        text: String,
+        done: std::sync::mpsc::Sender<()>,
+        cx: &mut Context<Self>,
+    ) {
+        // 覆盖旧框：先放行旧 executor，避免其永久阻塞。
+        if let Some(mut old) = self.message_box.take() {
+            old.close();
+        }
+        self.message_box = Some(crate::gpui_agent::message_box::MessageBoxState::new(text, done));
+        cx.notify();
+    }
+
+    /// 关闭测试消息框并放行阻塞中的 executor。
+    ///
+    /// 输入: cx — 实体上下文；输出: 无返回值；副作用为清空状态、发关框通知
+    ///       并重绘。未打开时为无操作（幂等）
+    pub(crate) fn dismiss_message_box(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut state) = self.message_box.take() {
+            state.close();
+            cx.notify();
+        }
+    }
+
     /// 功能: gpui 键击 → crossterm 键事件（`input` 翻译层）→ 逐条喂
     ///       `App::handle_key`（编辑/滚动/补全/提交语义与 ratatui 同源），
     ///       随后清一次回报通道；
@@ -1525,6 +1570,13 @@ impl Render for GPUIAgentTerminal {
         // gpui 树序后画者在上，故挂在根的最后。
         let root = match crate::gpui_agent::overlay::overlay_layer(&self.state.app, viewport, cx) {
             Some(layer) => root.child(layer),
+            None => root,
+        };
+        // 测试消息框（tool-bridge `test_msgbox`）：模态置顶，盖住浮层。
+        let root = match self.message_box.as_ref() {
+            Some(state) => root.child(crate::gpui_agent::message_box::message_box_layer(
+                state, viewport, cx,
+            )),
             None => root,
         };
         if let Some(t0) = probe_t0 {

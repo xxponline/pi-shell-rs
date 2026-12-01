@@ -23,6 +23,7 @@ use crate::app::event::{spawn_event_sources, UiEvent};
 use crate::app::terminal::TerminalGuard;
 use crate::app::virtual_terminal::{AnsiBuffer, VirtualBackend};
 use crate::app::App;
+use pi_shell_rs::rpc::bridge::{BridgeConfig, LaunchBridge, prepare_launch};
 use pi_shell_rs::rpc::{ResponsePolicy, RpcClient};
 
 /// 嵌入会话配置。
@@ -45,6 +46,10 @@ pub struct EmbedConfig {
     /// 输出与未注入逐字节一致。语法主题名无效时渲染回退默认（不 panic，
     /// 宿主可经 [`TuiTheme::is_syntax_theme_valid`] 预检）。
     pub theme: Option<crate::app::theme::TuiTheme>,
+    /// 工具注入（tool-bridge）：清单 + 执行器，与 `set_title`/`theme` 同为
+    /// 「上游给内容、pi-shell-rs 送达」模式。`None` = 不注入：不起桥、
+    /// 不加 `-e`、不加 env，行为与本能力引入前逐字节一致。
+    pub tools: Option<crate::rpc::ToolInjection>,
 }
 
 /// 嵌入会话句柄：宿主持有它来注入输入、取帧、关闭会话。
@@ -67,8 +72,28 @@ impl EmbeddedApp {
             .pi_bin
             .clone()
             .unwrap_or_else(pi_shell_rs::rpc::resolve_binary);
-        let mut client = RpcClient::spawn_in(&binary, &config.pi_args, config.cwd.as_deref())
-            .map_err(|e| format!("无法启动 pi ({binary}): {e}"))?;
+
+        // 工具桥（tool-bridge）：有注入才起桥、才加 `-e`/env；None 时
+        // env 与参数均为空，spawn 行为与本能力引入前一致。
+        let bridge: Option<LaunchBridge> = match config.tools.clone() {
+            Some(injection) => Some(
+                prepare_launch(injection, BridgeConfig::default())
+                    .map_err(|e| format!("工具桥启动失败: {e}"))?,
+            ),
+            None => None,
+        };
+        let mut extra_args = config.pi_args.clone();
+        let env: Vec<(String, String)> = match &bridge {
+            Some(b) => {
+                extra_args.extend(b.args.iter().cloned());
+                b.env.clone()
+            }
+            None => Vec::new(),
+        };
+
+        let mut client =
+            RpcClient::spawn_with(&binary, &extra_args, config.cwd.as_deref(), &env)
+                .map_err(|e| format!("无法启动 pi ({binary}): {e}"))?;
 
         let mut app = App::new();
         app.set_terminal_sinks(crate::app::terminal::TerminalSinks {
@@ -121,6 +146,8 @@ impl EmbeddedApp {
         let events = sources.events;
         let report = sources.report;
         let thread = thread::spawn(move || {
+            // 桥服务端随会话存活（drop 即停监听），会话结束后不再接纳连接。
+            let _bridge = bridge;
             let _ = app.event_loop(&mut terminal, &events, &commander, &report);
             // 会话结束（宿主关闭或 pi 自行退出）：确保子进程被杀并回收。
             client.shutdown();
@@ -224,6 +251,251 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         path
+    }
+
+    /// 写一个假 pi：把 argv 与桥环境变量记到文件，并对每个请求回 success。
+    fn write_arg_dump_stub(dir: &std::path::Path) -> PathBuf {
+        let dump = dir.join("argv.txt");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{dump}'\nprintf '%s|%s\\n' \"$PI_SHELL_TOOL_BRIDGE_ADDR\" \"$PI_SHELL_TOOL_BRIDGE_TOKEN\" >> '{dump}'\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n  printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{{}}}}\\n' \"$id\"\ndone\n",
+            dump = dump.display()
+        );
+        let path = dir.join("fake-pi-argv.sh");
+        let mut f = fs::File::create(&path).unwrap();
+        f.write_all(script.as_bytes()).unwrap();
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    /// 等待文件出现并返回内容（超时 panic）。
+    fn wait_file(path: &std::path::Path) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(text) = fs::read_to_string(path)
+                && text.lines().count() >= 2
+            {
+                return text;
+            }
+            assert!(Instant::now() < deadline, "{path:?} 未写出");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// 工具注入接线：`EmbedConfig.tools` 有值 → 子进程得到 `-e <文件>` 与
+    /// 桥 env；无值 → argv 无 `-e`、桥 env 为空（行为与本能力引入前一致）。
+    #[test]
+    fn tool_injection_reaches_child_argv_and_env() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("bridge-embed-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let stub = write_arg_dump_stub(&dir);
+
+        // 1) 不注入：argv 无 -e，env 两变量为空。
+        let plain = EmbeddedApp::spawn(EmbedConfig {
+            pi_bin: Some(stub.to_str().unwrap().to_string()),
+            cwd: Some(dir.clone()),
+            cols: 40,
+            rows: 10,
+            ..Default::default()
+        })
+        .expect("embed spawn");
+        let dump = wait_file(&dir.join("argv.txt"));
+        let plain_lines: Vec<&str> = dump.lines().collect();
+        assert_eq!(
+            &plain_lines[..2],
+            ["--mode", "rpc"],
+            "不注入时命令行只有 --mode rpc: {dump:?}"
+        );
+        assert!(
+            !plain_lines[..plain_lines.len() - 1].contains(&"-e"),
+            "默认不得加载桥扩展: {dump:?}"
+        );
+        assert_eq!(
+            plain_lines[plain_lines.len() - 1],
+            "|",
+            "桥 env 必须为空（ADDR|TOKEN 均为空）: {dump:?}"
+        );
+        plain.shutdown();
+
+        // 2) 注入：argv 含 `-e <存在的文件>`，env 给出回环地址与 token。
+        let _ = fs::remove_file(dir.join("argv.txt"));
+        let injection = crate::rpc::ToolInjection {
+            tools: vec![crate::rpc::ToolSpec {
+                name: "show_dialog".to_string(),
+                label: None,
+                description: "上游工具".to_string(),
+                parameters: serde_json::json!({"type": "object", "properties": {}}),
+                prompt_snippet: None,
+                prompt_guidelines: None,
+            }],
+            executor: std::sync::Arc::new(|_, _| crate::rpc::ToolExecResult::ok("x")),
+        };
+        let with_tools = EmbeddedApp::spawn(EmbedConfig {
+            pi_bin: Some(stub.to_str().unwrap().to_string()),
+            cwd: Some(dir.clone()),
+            cols: 40,
+            rows: 10,
+            tools: Some(injection),
+            ..Default::default()
+        })
+        .expect("embed spawn with tools");
+        let dump = wait_file(&dir.join("argv.txt"));
+        let lines: Vec<&str> = dump.lines().collect();
+        // argv 形如 `--mode rpc -e <tmp>.ts`（前两段与既有行为一致）。
+        assert_eq!(&lines[..3], ["--mode", "rpc", "-e"], "argv: {dump:?}");
+        assert!(
+            std::path::Path::new(lines[3]).is_file(),
+            "-e 指向的扩展文件必须已写出: {dump:?}"
+        );
+        assert!(lines[3].ends_with(".ts"), "扩展必须是 TS: {dump:?}");
+        let (addr, token) = lines[4].split_once('|').expect("addr|token 行");
+        assert!(addr.starts_with("127.0.0.1:"), "只监听回环: {addr}");
+        assert!(!token.is_empty(), "token 必须非空");
+        assert!(
+            !dump.contains("show_dialog"),
+            "清单不得经 env/argv 传递: {dump:?}"
+        );
+        with_tools.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 写一个假 pi（bun 脚本）：连上工具桥取清单写入文件，同时应答 RPC。
+    fn write_bun_stub(dir: &std::path::Path, bun: &std::path::Path) -> PathBuf {
+        let manifest = dir.join("manifest.json");
+        let script = r#"
+import net from "node:net";
+const addr = process.env.PI_SHELL_TOOL_BRIDGE_ADDR;
+const token = process.env.PI_SHELL_TOOL_BRIDGE_TOKEN;
+const sock = net.createConnection({ host: addr.split(":")[0], port: Number(addr.split(":")[1]) });
+sock.setEncoding("utf8");
+let buf = "";
+sock.on("connect", () => sock.write(JSON.stringify({ method: "hello", token }) + "
+"));
+sock.on("data", (chunk) => {
+  buf += chunk;
+  let i;
+  while ((i = buf.indexOf("
+")) >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    const frame = JSON.parse(line);
+    if (frame.hello === true) {
+      sock.write(JSON.stringify({ method: "manifest", id: "m" }) + "
+");
+    } else if (frame.id === "m") {
+      const names = (frame.manifest ?? []).map((t) => t.name);
+      require("node:fs").writeFileSync(process.argv[2], JSON.stringify(names));
+    }
+  }
+});
+let stdin = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  stdin += chunk;
+  let i;
+  while ((i = stdin.indexOf("
+")) >= 0) {
+    const line = stdin.slice(0, i).trim();
+    stdin = stdin.slice(i + 1);
+    if (!line) continue;
+    let id = null;
+    try { id = JSON.parse(line).id ?? null; } catch { continue; }
+    process.stdout.write(JSON.stringify({ type: "response", id, success: true, data: {} }) + "
+");
+  }
+});
+"#;
+        let ts = dir.join("fake-pi.ts");
+        fs::write(&ts, script).unwrap();
+        // 包一层 sh：pi 会传 `--mode rpc`，bun 脚本自己解析不到那两个参数。
+        let wrapper = dir.join("fake-pi.sh");
+        let body = format!(
+            "#!/bin/sh\nexec '{}' '{}' '{}'\n",
+            bun.display(),
+            ts.display(),
+            manifest.display()
+        );
+        fs::write(&wrapper, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        wrapper
+    }
+
+    /// 上游注入的清单原样到达桥（standalone 内置工具不参与 embed 模式）。
+    #[test]
+    fn upstream_tools_replace_builtin_manifest() {
+        let Some(bun) = which("bun") else {
+            eprintln!("bun 不在 PATH 上, 跳过");
+            return;
+        };
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("bridge-embed2-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let stub = write_bun_stub(&dir, &bun);
+        let manifest_file = dir.join("manifest.json");
+
+        let upstream = crate::rpc::ToolSpec {
+            name: "host_widget".to_string(),
+            label: None,
+            description: "上游工具".to_string(),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+            prompt_snippet: None,
+            prompt_guidelines: None,
+        };
+        let app = EmbeddedApp::spawn(EmbedConfig {
+            pi_bin: Some(stub.to_string_lossy().into_owned()),
+            cwd: Some(dir.clone()),
+            cols: 40,
+            rows: 10,
+            tools: Some(crate::rpc::ToolInjection {
+                tools: vec![upstream],
+                executor: std::sync::Arc::new(|_, _| crate::rpc::ToolExecResult::ok("x")),
+            }),
+            ..Default::default()
+        });
+
+        let Ok(app) = app else {
+            eprintln!("bun 脚本启动失败, 跳过");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !manifest_file.exists() {
+            assert!(Instant::now() < deadline, "桥清单未取回: {manifest_file:?}");
+            thread::sleep(Duration::from_millis(30));
+        }
+        let names: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(&manifest_file).unwrap()).unwrap();
+        assert_eq!(
+            names,
+            vec!["host_widget".to_string()],
+            "embed 模式清单完全来自上游"
+        );
+        app.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// PATH 上找可执行文件（测试用；找不到返回 None → 跳过）。
+    fn which(bin: &str) -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .map(|d| d.join(bin))
+            .find(|p| p.is_file())
     }
 
     #[test]
