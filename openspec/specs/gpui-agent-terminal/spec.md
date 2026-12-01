@@ -113,6 +113,21 @@ GPUIAgentTerminal MUST 优先以宿主框架内建控件渲染：消息区 MUST 
 - **WHEN** 会话有流式内容且输入区为多行
 - **THEN** 消息区可见、状态行显示 model 与 tokens，输入区不遮挡消息区
 
+### Requirement: 状态行恒为单行高度
+状态行 MUST 恒为单行高：瞬时提示显示在状态行右端，提示文本含换行或超出可用宽度时 MUST 折叠为单行并按可用宽度截断（截断处带省略标记），MUST NOT 撑高状态行、MUST NOT 遮挡输入区；左段（phase、会话名、model、用量等）MUST NOT 因提示被挤出视口。提示文案与颜色仍来自共享层 notice，GPUI 侧 MUST NOT 另存语义副本；无提示时状态行布局与既有行为一致。
+
+#### Scenario: 多行提示不撑高状态行
+- **WHEN** 扩展 notify 推送含换行的多行提示（如 `MCP servers need attention:\n  <server>: failed\nRun /mcp to fix.`）
+- **THEN** 状态行以单行显示该提示（换行被折叠为行内衔接），状态行高度与无提示时一致，输入区不被遮挡
+
+#### Scenario: 超宽提示按可用宽度截断
+- **WHEN** 单行提示宽度超过状态行在左段与栏内边距之外的可用宽度
+- **THEN** 提示在可用宽度内截断并带省略标记，状态行仍是单行，左段内容不被挤出视口
+
+#### Scenario: 无提示时状态行不变
+- **WHEN** 当前没有瞬时提示
+- **THEN** 状态行照常单行显示左段内容，三分区布局与改动前一致
+
 ### Requirement: 消息区渲染面（P0）
 组件 MUST 渲染 assistant markdown（含代码块高亮）、thinking 折叠态、read/bash/edit 工具卡片与未知工具通用卡（不 panic）、错误与重试提示；MUST 支持消息区滚动回看。
 
