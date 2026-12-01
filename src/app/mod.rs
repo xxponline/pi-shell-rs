@@ -4254,13 +4254,25 @@ impl App {
     ///
     /// 功能: 直转切换链后半段同一实现（`AsyncKind::Messages` 臂）——
     ///       transcript 整体替换 + 输入历史重建 + 预览清 + 滚动复位 +
-    ///       thinking 覆盖表清 + 选区清（单点语义，不复制）；叠加工具卡
-    ///       展开表清——切换链不清它（uuid 键跨会话不撞），但恢复契约是
-    ///       瞬时客户端态一律不恢复（回默认）；
+    ///       thinking 覆盖表清 + 选区清 + 本地压缩排队清（单点语义，
+    ///       不复制）；叠加工具卡展开表清——切换链不清它（uuid 键跨会话
+    ///       不撞），但恢复契约是瞬时客户端态一律不恢复（回默认）；
+    ///       再叠加 pi 侧运行态保持（design D2）：快照不携带流式/压缩/
+    ///       待处理计数，注入后回写注入前值（切换链直调共享臂不走此
+    ///       路径，保持既有重置语义）；
     /// 输入: data — get_messages 的原始响应载荷（`{messages: [...]}`）；
-    /// 输出: 无返回值；副作用为状态整体重建（幂等：整体替换）。
+    /// 输出: 无返回值；副作用为状态整体重建（幂等：整体替换）与
+    ///       pi 侧运行态回写。
     pub fn restore_messages(&mut self, data: &serde_json::Value) {
+        // get_messages 快照不携带 pi 侧运行态（design D2）：先存后回写，
+        // 与 user_tool_expanded.clear() 同为恢复入口的叠加层。
+        let keep_phase = self.state.phase;
+        let keep_compacting = self.state.compacting;
+        let keep_pending = self.state.pending_count;
         self.handle_async_data(AsyncKind::Messages, 0, data);
+        self.state.phase = keep_phase;
+        self.state.compacting = keep_compacting;
+        self.state.pending_count = keep_pending;
         self.user_tool_expanded.clear();
     }
 
@@ -4379,6 +4391,9 @@ impl App {
                 // 被替换，滚动恢复贴底跟随——钉住态切到更长会话时 clamp
                 // 救不了（top 不越界、不恢复跟随），必须显式重置。
                 self.scroll = ChatScroll::default();
+                // 本地压缩排队属旧会话运行态（tui-app：任何改变当前会话的
+                // 操作重置旧队列状态）；与服务端队列同点清，防陈旧补发。
+                self.compact_queue.clear();
                 // thinking 单块键是全局渲染序号，跨会话必撞（不同于 uuid
                 // 工具 id）；load_messages 又是 transcript 唯一整体重写点，
                 // 在此单点清表防旧覆盖错块（design D6）。
@@ -6369,6 +6384,24 @@ mod input_tests {
             "重建后单块覆盖全部失效"
         );
         assert!(app.state.entries().len() >= 2, "transcript 已被替换");
+    }
+
+    /// fix-host-restore-entry 2.1：会话重建清空本地压缩排队——旧会话
+    /// 运行态不带入新会话（tui-app：旧队列状态被重置）。
+    #[test]
+    fn session_reload_clears_compact_queue() {
+        let mut app = App::new();
+        app.compact_queue.push("stale queued".into());
+
+        app.handle_async_data(
+            AsyncKind::Messages,
+            0,
+            &serde_json::json!({"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "new session"}]}
+            ]}),
+        );
+
+        assert!(app.compact_queue.is_empty(), "重建后本地压缩排队清空");
     }
 
     #[test]
@@ -8666,6 +8699,7 @@ done
         app.scroll.following = false; // 预置偏离默认（贴底跟随关）
         app.user_tool_expanded.insert("t1".to_string(), true);
         app.thinking_overrides.insert(0, true);
+        app.compact_queue.push("stale compact".into());
 
         app.restore_messages(&serde_json::json!({"messages": [
             {"role":"user","content":[{"type":"text","text":"q1"}]},
@@ -8690,6 +8724,42 @@ done
             "输入历史重建自 transcript（旧 push 覆盖）"
         );
         assert_eq!(app.editor.history_entry(0), Some("q1"));
+        assert!(app.compact_queue.is_empty(), "本地压缩排队清空");
+    }
+
+    /// fix-host-restore-entry 3.1：恢复入口保持 pi 侧运行态——快照不携带
+    /// 流式/压缩/待处理计数，注入后回写注入前值；切换链（共享臂直调）
+    /// 既有重置语义不变（spec: 恢复注入的 pi 侧运行态保持 4 场景）。
+    #[test]
+    fn restore_messages_keeps_pi_side_runtime() {
+        let mut app = App::new();
+        // 构造探活：流式 + 压缩中 + 待处理计数 3
+        app.state.apply_get_state(&serde_json::json!({
+            "isStreaming": true,
+            "isCompacting": true,
+            "pendingMessageCount": 3
+        }));
+
+        app.restore_messages(&serde_json::json!({"messages": [
+            {"role":"user","content":[{"type":"text","text":"q"}]},
+            {"role":"assistant","content":[{"type":"text","text":"a"}]}
+        ]}));
+
+        assert_eq!(app.state.phase, Phase::Streaming, "流式中注入后仍流式");
+        assert!(app.state.compacting, "压缩中注入后仍压缩");
+        assert_eq!(app.state.pending_count, 3, "探活计数不被注入清掉");
+
+        // 切换链语义不变：直调共享臂回 Idle、清压缩与计数
+        app.handle_async_data(
+            AsyncKind::Messages,
+            0,
+            &serde_json::json!({"messages": [
+                {"role":"user","content":[{"type":"text","text":"q2"}]}
+            ]}),
+        );
+        assert_eq!(app.state.phase, Phase::Idle, "切换链仍回 Idle");
+        assert!(!app.state.compacting, "切换链仍清压缩标志");
+        assert_eq!(app.state.pending_count, 0, "切换链仍清计数");
     }
 
     /// edit 预览状态机（task3.1）：迟到回填丢弃、结果到达移除、重建清空。

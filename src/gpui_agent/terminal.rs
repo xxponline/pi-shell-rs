@@ -535,6 +535,12 @@ impl GPUIAgentTerminal {
         // sessionName——状态行 model 显示依赖，task 5.3）。
         let mut state = TerminalState::new();
         state.app.state.apply_get_state(probe);
+        // 探活会话文件落地（fix-host-restore-entry 5.1）：宿主形态
+        // /export、会话列表当前标记与删除保护依赖，与启动探活同源。
+        state.app.session_file = probe
+            .get("sessionFile")
+            .and_then(|f| f.as_str())
+            .map(String::from);
         // 内建虚拟滚动（task 5.2）：初始行数 = 打开时条目数（fresh 会话为 0，
         // 随后由渲染点对账 append/reset 追平）。
         let scroller = cx.new(|cx| {
@@ -786,15 +792,25 @@ impl GPUIAgentTerminal {
     }
 
     /// 宿主恢复链注入（add-host-restore-entry）：`get_messages` 响应载荷
-    /// 整体重建 transcript（幂等），客户端态复位默认。
+    /// 整体重建 transcript（幂等），客户端态复位默认、pi 侧运行态保持。
     ///
     /// 功能: 直转 [`crate::app::App::restore_messages`]（切换链后半段
-    ///       同一实现）——transcript 整体替换 + 输入历史重建 + 预览清 +
-    ///       滚动复位 + thinking 覆盖表清；不动事件订阅与归约泵；
+    ///       同一实现 + 运行态保持叠加）；随后组件级渲染收尾
+    ///       （fix-host-restore-entry 6.1）——补全重算、虚拟滚动行数
+    ///       对账、贴底跟随复位、实体重绘：注入即呈现，不依赖后续按键
+    ///       或新会话事件；不动事件订阅与归约泵；
     /// 输入: data — get_messages 的原始响应载荷（`{messages: [...]}`）；
-    /// 输出: 无返回值；副作用为状态整体重建（宿主重连恢复链的注入面）。
-    pub fn restore_messages(&mut self, data: &serde_json::Value) {
+    ///       cx — 实体重上下文（滚动复位与重绘需要）；
+    /// 输出: 无返回值；副作用为状态整体重建 + 滚动贴底跟随 + 触发重绘
+    ///       （BREAKING：签名新增 cx，宿主调用点需同步）。
+    pub fn restore_messages(&mut self, data: &serde_json::Value, cx: &mut Context<Self>) {
         self.state.app.restore_messages(data);
+        self.state.app.refresh_completion();
+        // 行数对账（同数也重测）→ 无条件贴底跟随（同数时 reset 不触发，
+        // 必须显式 scroll_to_end——spec: 滚动贴底跟随）→ 注入即重绘。
+        self.sync_scroller(cx, true);
+        self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        cx.notify();
     }
 
     /// 内建编辑器 → App 镜像（task 4.3 文本桥接：全文 + 光标同步）。
@@ -6271,6 +6287,40 @@ done
         );
     }
 
+    /// fix-host-restore-entry 5.1：探活 sessionFile 落地——宿主形态构造后
+    /// /export 可定位当前会话文件，缺字段按 None 不 panic（spec: 构造即带
+    /// 会话文件）。
+    ///
+    /// 功能: (a) probe 携带 sessionFile → 构造即落地 App::session_file；
+    ///       (b) probe 缺字段 → None；
+    /// 输入: 无（write_stub fake pi）；
+    /// 输出: 断言通过。
+    #[gpui_kit::test]
+    fn from_parts_probe_lands_session_file(cx: &mut TestAppContext) {
+        let path = write_stub("probe-sfile");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+
+        // (a) 携带 sessionFile → 构造即落地
+        let (_h1, t1) = open_from_parts_with_probe(
+            cx,
+            &session,
+            serde_json::json!({"sessionFile": "/tmp/pi-restore-session.jsonl"}),
+        );
+        let file = cx.update(|cx| {
+            t1.read(cx).state.app.session_file.clone()
+        });
+        assert_eq!(
+            file.as_deref(),
+            Some("/tmp/pi-restore-session.jsonl"),
+            "探活 sessionFile 落地（/export、当前标记与删除保护依赖）"
+        );
+
+        // (b) 缺字段 → None，不 panic
+        let (_h2, t2) = open_from_parts_with_probe(cx, &session, serde_json::json!({}));
+        let file2 = cx.update(|cx| t2.read(cx).state.app.session_file.clone());
+        assert!(file2.is_none(), "缺字段按 None");
+    }
+
     /// add-host-restore-entry 1.1：宿主恢复链注入——40 条历史全量重建
     /// （进程未重启）、同一载荷二次注入幂等（spec: 历史全量重建/幂等注入）。
     #[gpui_kit::test]
@@ -6290,7 +6340,7 @@ done
             .collect();
         let data = serde_json::json!({"messages": msgs});
 
-        cx.update(|cx| term.update(cx, |term, _| term.restore_messages(&data)));
+        cx.update(|cx| term.update(cx, |term, cx| term.restore_messages(&data, cx)));
         cx.run_until_parked();
         cx.update(|cx| {
             let st = term.read(cx).state().session();
@@ -6298,7 +6348,7 @@ done
         });
 
         // 幂等：同一载荷二次注入不重复（整体替换语义）
-        cx.update(|cx| term.update(cx, |term, _| term.restore_messages(&data)));
+        cx.update(|cx| term.update(cx, |term, cx| term.restore_messages(&data, cx)));
         cx.run_until_parked();
         cx.update(|cx| {
             let st = term.read(cx).state().session();
@@ -6331,7 +6381,7 @@ done
             {"role":"assistant","content":[{"type":"text","text":"a"}]},
         ]});
         cx.update(|cx| {
-            term.update(cx, |term, _| {
+            term.update(cx, |term, cx| {
                 // 在途 turn 的漏前缀 delta（重建窗口误入的暂态）
                 term.state.reduce(
                     &ClientEvent::Event(serde_json::json!({
@@ -6342,7 +6392,7 @@ done
                     &term.ui_tx,
                 );
                 // 注入快照 —— 在途增量随整体替换抹平
-                term.restore_messages(&data);
+                term.restore_messages(&data, cx);
                 // message_end 全量内容（自愈收束）
                 term.state.reduce(
                     &ClientEvent::Event(serde_json::json!({
@@ -6368,6 +6418,150 @@ done
             assert!(texts.contains("full final"), "自愈后内容全量: {texts}");
             assert!(!texts.contains("tail"), "暂态增量被快照抹平: {texts}");
         });
+    }
+
+    /// fix-host-restore-entry 6.1：注入即重绘——40 条注入后仅渲染一帧即
+    /// 呈现尾部内容与全量行数，无需按键或新事件（spec: 注入即重绘）。
+    #[gpui_kit::test]
+    fn restore_messages_renders_immediately(cx: &mut TestAppContext) {
+        let path = write_stub("restore-render");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (handle, term) = open_from_parts(cx, &session);
+
+        let msgs: Vec<serde_json::Value> = (0..20)
+            .flat_map(|i| {
+                [
+                    serde_json::json!({"role":"user","content":[{"type":"text","text":format!("q{i}")}]}),
+                    serde_json::json!({"role":"assistant","content":[{"type":"text","text":format!("a{i}")}]}),
+                ]
+            })
+            .collect();
+        let data = serde_json::json!({"messages": msgs});
+        cx.update(|cx| term.update(cx, |term, cx| term.restore_messages(&data, cx)));
+        cx.run_until_parked();
+
+        // 不喂任何新事件，仅渲染一帧
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render");
+        let msg = msg_texts(cx, handle);
+        assert!(
+            msg.contains("q19") && msg.contains("a19"),
+            "注入即重绘（贴底可见尾部）: {msg}"
+        );
+        let rows = cx.update(|cx| term.read(cx).scroller.read(cx).item_count());
+        assert_eq!(rows, 40, "虚拟列表行数对账到 40");
+    }
+
+    /// fix-host-restore-entry 6.1：滚动贴底跟随——滚动停在顶部后注入同数
+    /// 载荷（前后条目数相同），注入后视口贴底恢复尾随（spec: 滚动贴底
+    /// 跟随）。
+    #[gpui_kit::test]
+    fn restore_messages_rescrolls_to_tail(cx: &mut TestAppContext) {
+        let path = write_stub("restore-tail");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (_handle, term) = open_from_parts(cx, &session);
+
+        let msgs: Vec<serde_json::Value> = (0..20)
+            .flat_map(|i| {
+                [
+                    serde_json::json!({"role":"user","content":[{"type":"text","text":format!("q{i}")}]}),
+                    serde_json::json!({"role":"assistant","content":[{"type":"text","text":format!("a{i}")}]}),
+                ]
+            })
+            .collect();
+        let data = serde_json::json!({"messages": msgs});
+
+        // 首次注入（0 → 40 行）
+        cx.update(|cx| term.update(cx, |term, cx| term.restore_messages(&data, cx)));
+        cx.run_until_parked();
+
+        // 滚动停在历史半空（顶部）→ 跟随关闭
+        cx.update(|cx| {
+            term.update(cx, |term, cx| {
+                term.scroller.update(cx, |s, cx| {
+                    s.scroll_to_item(0, cx);
+                });
+            });
+        });
+        let following = cx.update(|cx| term.read(cx).scroller.read(cx).is_following_tail());
+        assert!(!following, "预置：滚动停在顶部、跟随关闭");
+
+        // 注入同数载荷（前后行数相同）→ 恢复贴底跟随
+        cx.update(|cx| term.update(cx, |term, cx| term.restore_messages(&data, cx)));
+        cx.run_until_parked();
+        let following = cx.update(|cx| term.read(cx).scroller.read(cx).is_following_tail());
+        assert!(following, "注入后视口贴底并恢复尾随");
+    }
+
+    /// fix-host-restore-entry 6.2：构造即知流式与压缩——probe
+    /// isStreaming/isCompacting 构造即生效，不等首个事件（spec: 构造即知
+    /// 流式与压缩）。
+    #[gpui_kit::test]
+    fn from_parts_probe_applies_streaming_and_compacting(cx: &mut TestAppContext) {
+        let path = write_stub("probe-rt");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (_h, t) = open_from_parts_with_probe(
+            cx,
+            &session,
+            serde_json::json!({"isStreaming": true, "isCompacting": true}),
+        );
+        let (streaming, compacting) = cx.update(|cx| {
+            let st = t.read(cx).state();
+            (
+                st.app.state.phase == Phase::Streaming,
+                st.app.state.compacting,
+            )
+        });
+        assert!(streaming, "构造即知流式");
+        assert!(compacting, "构造即知压缩中");
+    }
+
+    /// fix-host-restore-entry 6.2：压缩中注入后仍本地排队——恢复不丢压缩
+    /// 标志，随后普通提交走本地压缩排队、队列条可见（spec: 压缩中注入后
+    /// 仍本地排队）。
+    #[gpui_kit::test]
+    fn restore_during_compaction_keeps_local_queueing(cx: &mut TestAppContext) {
+        let path = write_stub("restore-compact");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (handle, term) = open_from_parts(cx, &session);
+
+        // 置压缩中（探活/事件同源）
+        cx.update(|cx| {
+            term.update(cx, |term, _| {
+                term.state.app.state.compacting = true;
+            });
+        });
+
+        // 注入快照（恢复链）
+        let data = serde_json::json!({"messages": [
+            {"role":"user","content":[{"type":"text","text":"q"}]},
+            {"role":"assistant","content":[{"type":"text","text":"a"}]}
+        ]});
+        cx.update(|cx| term.update(cx, |term, cx| term.restore_messages(&data, cx)));
+        cx.run_until_parked();
+
+        // 普通提交 → 本地压缩排队（不发 pi）
+        cx.update_window(handle, |_, window, cx| window.input("wait for compact", cx))
+            .unwrap_or_else(|e| panic!("input: {e}"));
+        cx.update_window(handle, |_, window, cx| window.press("enter", cx))
+            .expect("enter");
+        cx.run_until_parked();
+
+        let q = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+            })
+            .expect("texts");
+        let queue_text = q
+            .iter()
+            .filter(|t| t.path().contains(&ElementId::Name("gpui-queue".into())))
+            .map(|t| t.text().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            queue_text.contains("[queued] wait for compact"),
+            "压缩中注入后提交仍本地排队: {queue_text:?}"
+        );
     }
 
     /// 单卡点击切换（task 2.2）：完成态卡点击翻转共享覆盖表、再点翻回；

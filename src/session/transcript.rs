@@ -102,6 +102,8 @@ pub struct SessionState {
     pub model: Option<String>,
     pub steering_queue: Vec<String>,
     pub follow_up_queue: Vec<String>,
+    /// 探活得知的 pi 侧待处理消息计数（内容队列未达时供队列条计数呈现）。
+    pub pending_count: u64,
     pub usage: Option<Usage>,
     pub transcript: Vec<Entry>,
     /// 手动压缩进行中（供上层拦截输入提交）。
@@ -122,6 +124,10 @@ pub struct SessionState {
     pending_tools: std::collections::HashMap<String, crate::session::blocks::ToolExecution>,
     /// in-flight assistant 是否已并入当前轮追加的条目。
     inflight_appended: bool,
+    /// 本 epoch（load/turn_start/assistant message_start 之后）是否已有
+    /// assistant 条目落盘——turn_end 归属判定用（fix-host-restore-entry
+    /// D4：false 时 turn_end 不得改写末条，只能等价回填或追加补回）。
+    msg_flushed: bool,
 
     /// 布局失效检测（design D7）：变异事件计数——`handle()` 出口统一递增，
     /// 与 `dirty_from` 构成 draw 对账安全网（只 bump 不标 = 漏标，降级
@@ -145,7 +151,7 @@ impl SessionState {
     ///
     /// 输入: data — get_messages 的 data 对象 {messages: [...]}；缺失按空数组处理
     /// 输出: 无返回值；transcript 被整体替换，phase=Idle、inflight/队列/
-    ///       compacting/usage 清空；system 与无法解析的消息跳过，不 panic
+    ///       待处理计数/compact/usage 清空；system 与无法解析的消息跳过，不 panic
     /// 标记用户 bash 开始（App 发送 `bash` RPC 时调用）。
     ///
     /// 输入: command — 命令文本；excluded — 是否 `!!`（不进上下文）
@@ -304,9 +310,11 @@ impl SessionState {
         self.bash_excluded = false;
         self.inflight.clear();
         self.inflight_appended = false;
+        self.msg_flushed = false;
         self.pending_tools.clear();
         self.steering_queue.clear();
         self.follow_up_queue.clear();
+        self.pending_count = 0;
         self.compacting = false;
         self.usage = None;
         self.current_turn = turn;
@@ -352,9 +360,11 @@ impl SessionState {
 
     /// 把 `get_state` 响应（RpcSessionState）应用到状态。
     ///
-    /// 输入: v — get_state 的 data 对象（model/thinkingLevel/sessionName 等）
-    /// 输出: 无返回值；设置 model/thinking_level/session_name，
-    ///       字段缺失时保留既有值
+    /// 输入: v — get_state 的 data 对象（model/thinkingLevel/sessionName/
+    ///       isStreaming/isCompacting/pendingMessageCount 等）
+    /// 输出: 无返回值；设置 model/thinking_level/session_name，并应用
+    ///       流式相位、压缩标志与待处理计数；字段缺失或类型不符时
+    ///       保留既有值
     pub fn apply_get_state(&mut self, v: &Value) {
         if let Some(model) = v.get("model") {
             // Model 形状: { id, name, ... }；优先 name，退回 id。
@@ -372,6 +382,16 @@ impl SessionState {
         }
         if let Some(name) = v.get("sessionName").and_then(|x| x.as_str()) {
             self.session_name = Some(name.to_string());
+        }
+        // pi 侧运行态：探活即真相（wire 有序，事件与响应不乱序）。
+        if let Some(b) = v.get("isStreaming").and_then(|x| x.as_bool()) {
+            self.phase = if b { Phase::Streaming } else { Phase::Idle };
+        }
+        if let Some(b) = v.get("isCompacting").and_then(|x| x.as_bool()) {
+            self.compacting = b;
+        }
+        if let Some(n) = v.get("pendingMessageCount").and_then(|x| x.as_u64()) {
+            self.pending_count = n;
         }
     }
 
@@ -498,6 +518,7 @@ impl SessionState {
             "turn_start" => {
                 self.phase = Phase::Streaming;
                 self.current_turn += 1;
+                self.msg_flushed = false;
                 self.mark_tail();
             }
             "turn_end" => {
@@ -533,6 +554,10 @@ impl SessionState {
                     self.follow_up_queue =
                         q.iter().filter_map(|x| x.as_str().map(String::from)).collect();
                 }
+                // 内容即真相（fix-host-restore-entry D3）：计数随内容走，
+                // 内容空则归零——计数行只在“探活后内容未达”窗口出现。
+                self.pending_count =
+                    (self.steering_queue.len() + self.follow_up_queue.len()) as u64;
                 self.mark_tail(); // 队列只进状态行，不入聊天区（design D7 良性）
             }
             "thinking_level_changed" => {
@@ -651,6 +676,7 @@ impl SessionState {
             Some("assistant") => {
                 self.inflight = Vec::new();
                 self.inflight_appended = false;
+                self.msg_flushed = false;
             }
             Some("user") => {
                 if let Some(text) = extract_user_text(message) {
@@ -773,19 +799,39 @@ impl SessionState {
     /// 额外追加一条 error 通知，避免运行级错误静默丢失。
     ///
     /// 输入: message — 权威完整消息（System/User/Assistant 等）；None 直接忽略
-    /// 输出: 无返回值；副作用为更新 in-flight/transcript，
-    ///       且当 assistant 消息含非空 errorMessage 时追加 Notice{kind:"error"}
+    /// 输出: 无返回值；副作用为更新 in-flight/transcript，且当 assistant
+    ///       消息含非空 errorMessage 时追加 Notice{kind:"error"}；
+    ///       注入后迟到的 message_end 若与本 turn 快照条目等价则原地
+    ///       收束（不新增条目/通知，fix-host-restore-entry D4）
     fn on_message_end(&mut self, message: Option<&Value>) {
         // flush 落盘 + error 通知 push 均在此函数内（design D7 先落尾部脏）。
         self.mark_tail();
         let Some(message) = message else { return };
         if message.get("role").and_then(|r| r.as_str()) == Some("assistant") {
             self.replace_inflight_from_message(message);
+            // 迟到收束（fix-host-restore-entry D4）：本 turn 的 assistant
+            // 条目已在快照里 → 原地收束，不新增重复条目、不重复推通知。
+            if self.tail_is_current_turn_dup() {
+                if self.usage.is_some()
+                    && let Some(pos) = self
+                        .transcript
+                        .iter()
+                        .rposition(|e| matches!(e, Entry::Assistant { .. }))
+                    && let Entry::Assistant { usage, .. } = &mut self.transcript[pos]
+                {
+                    *usage = self.usage.clone(); // 收束路径补 usage（快照条目无）
+                }
+                self.inflight.clear();
+                self.mark_tail();
+                return;
+            }
             self.flush_inflight();
             // 运行级错误（如模型 400/订阅失效）：content 可能为空，
-            // 但 errorMessage 携带原因，必须呈现给用户。
+            // 但 errorMessage 携带原因，必须呈现给用户；尾部已有同文
+            // 错误通知（快照 load_messages 推过）时不重复推。
             if let Some(err) = message.get("errorMessage").and_then(|e| e.as_str())
                 && !err.is_empty()
+                && !self.tail_is_error_notice(err)
             {
                 self.transcript.push(Entry::Notice {
                     kind: "error".to_string(),
@@ -793,6 +839,61 @@ impl SessionState {
                 });
             }
         }
+    }
+
+    /// 迟到收束判据（fix-host-restore-entry D4）：末条 assistant 是否就是
+    /// 本 turn 即将 flush 的条目——turn 标签等于本次 flush 将写入的标签
+    /// （归属），且 inflight 内容与之全等（等价）。保守判定：任一不满足
+    /// 就走正常 flush，宁重复不误吞。
+    ///
+    /// 输入: 无（读 inflight/transcript/current_turn）
+    /// 输出: 是重复条目 true / 否则 false
+    fn tail_is_current_turn_dup(&self) -> bool {
+        if self.inflight_appended {
+            return false; // 本 turn 正在流式写入 → 属正常在途，非重复
+        }
+        let turn = self.current_turn.max(1);
+        self.transcript
+            .iter()
+            .rposition(|e| matches!(e, Entry::Assistant { .. }))
+            .is_some_and(|pos| {
+                matches!(
+                    &self.transcript[pos],
+                    Entry::Assistant { turn: t, blocks, .. }
+                        if *t == turn && Self::blocks_equivalent(blocks, &self.inflight)
+                )
+            })
+    }
+
+    /// 尾条是否为与给定文本相同的错误通知（快照重建已推过 → 迟到
+    /// message_end 不重复推；同文才去重，信息无损）。
+    ///
+    /// 输入: text — 本条消息的 errorMessage 文本
+    /// 输出: 是同文错误通知 true / 否则 false
+    fn tail_is_error_notice(&self, text: &str) -> bool {
+        matches!(
+            self.transcript.last(),
+            Some(Entry::Notice { kind, text: t }) if kind == "error" && t == text
+        )
+    }
+
+    /// 内容等价判定（fix-host-restore-entry D4）：类型序列与逐块关键内容
+    /// 全等才算等价——Text/Thinking 比文本、ToolCall 比 id+name；执行态、
+    /// 结果与 usage 差异不参与（快照条目结果由 toolResult 并入，天然不同）。
+    ///
+    /// 输入: a/b — 两组待比对的内容块
+    /// 输出: 等价 true / 否则 false
+    fn blocks_equivalent(a: &[Block], b: &[Block]) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b.iter()).all(|(x, y)| match (x, y) {
+                (Block::Text { text: t1 }, Block::Text { text: t2 }) => t1 == t2,
+                (Block::Thinking { text: t1 }, Block::Thinking { text: t2 }) => t1 == t2,
+                (
+                    Block::ToolCall { id: i1, name: n1, .. },
+                    Block::ToolCall { id: i2, name: n2, .. },
+                ) => i1 == i2 && n1 == n2,
+                _ => false,
+            })
     }
 
     fn on_tool_start(&mut self, event: &Value) {
@@ -1045,17 +1146,45 @@ impl SessionState {
         }) || self.pending_tools.contains_key(id)
     }
 
-    /// Apply a turn_end assistant message onto an already-flushed entry:
-    /// update text/thinking content and preserve attached tool executions.
+    /// Apply a turn_end assistant message with归属判定（fix-host-restore-
+    /// entry D4）：本 epoch 已落盘（msg_flushed）或内容与末条全等（快照
+    /// 已含）→ 原地权威回填（含空化改写）；否则（迟到跨 turn / 首条）
+    /// 追加为新条目，绝不改写不相关末条；空内容 no-op。
+    ///
+    /// 输入: message — turn_end 携带的权威 assistant 消息
+    /// 输出: 无返回值；副作用为改写末条或追加新条目（均精确记脏）
     fn correct_existing_from_message(&mut self, message: &Value) {
         let Some(content) = message.get("content").and_then(|c| c.as_array()) else {
             return;
         };
-        let Some(pos) = self
+        if content.is_empty() {
+            return; // 空内容 no-op（分支 4）
+        }
+        let pos = self
             .transcript
             .iter()
-            .rposition(|e| matches!(e, Entry::Assistant { .. }))
-        else {
+            .rposition(|e| matches!(e, Entry::Assistant { .. }));
+        // 归属可确定：本 epoch 落过盘（本 turn 的 message_end 已处理）
+        // 或内容与末条全等（该消息已在快照里）→ 原地回填。
+        let owned = self.msg_flushed
+            || pos.is_some_and(|p| match &self.transcript[p] {
+                Entry::Assistant { blocks, .. } => {
+                    Self::blocks_equivalent(blocks, &Self::blocks_from_content(content))
+                }
+                _ => false,
+            });
+        let Some(pos) = pos.filter(|_| owned) else {
+            // 无归属：迟到跨 turn 或首条 → 追加补回，不改写旧条目。
+            let blocks = Self::blocks_from_content(content);
+            if blocks.is_empty() {
+                return; // 无可显示块 → no-op
+            }
+            self.mark_tail(); // push 前取 len → 落在新条目下标（design D7）
+            self.transcript.push(Entry::Assistant {
+                turn: self.current_turn.max(1),
+                blocks,
+                usage: self.usage.clone(),
+            });
             return;
         };
         // 命中即精确记条目级脏（design D7）。
@@ -1171,6 +1300,7 @@ impl SessionState {
                 *u = self.usage.clone();
             }
         }
+        self.msg_flushed = true; // 本 epoch 已落盘 → turn_end 归属可判（D4）
         self.inflight_appended = false;
     }
 }
@@ -1576,6 +1706,18 @@ mod tests {
         assert_eq!(s.session_name.as_deref(), Some("my session"));
     }
 
+    /// fix-host-restore-entry 5.2：queue_update 内容即真相——计数随内容
+    /// 走，空内容归零（计数行随队列状态收放）。
+    #[test]
+    fn queue_update_syncs_pending_count() {
+        let mut s = SessionState::new();
+        s.pending_count = 5; // 探活计数
+        s.handle(&json!({"type":"queue_update","steering":["a"],"followUp":["b","c"]}));
+        assert_eq!(s.pending_count, 3, "内容到达 → 计数随内容");
+        s.handle(&json!({"type":"queue_update","steering":[],"followUp":[]}));
+        assert_eq!(s.pending_count, 0, "空内容 → 计数归零");
+    }
+
     #[test]
     fn multi_turn_keeps_all_assistants() {
         let mut s = SessionState::new();
@@ -1649,6 +1791,138 @@ mod tests {
         },"toolResults":[]}));
         let count = s.entries().iter().filter(|e| matches!(e, Entry::Notice { kind, .. } if kind == "error")).count();
         assert_eq!(count, 1, "notice must not duplicate on turn_end");
+    }
+
+    /// fix-host-restore-entry 4.1：注入后迟到的 message_end 收束——与快照
+    /// 同 turn 同内容不新增条目、错误通知不重复，真新消息仍正常落条目。
+    #[test]
+    fn late_message_end_after_restore_does_not_duplicate() {
+        let mut s = SessionState::new();
+        // 快照：user + 带错误的 assistant（load 推 assistant 条目 + 错误通知）
+        s.load_messages(&json!({"messages": [
+            {"role":"user","content":[{"type":"text","text":"q"}]},
+            {"role":"assistant","content":[{"type":"text","text":"answer"}],
+             "errorMessage":"boom"}
+        ]}));
+        assert_eq!(s.entries().len(), 3, "user + assistant + 错误通知");
+
+        // 迟到 message_end 与快照末条等价 → 收束不新增、通知不重复
+        s.handle(&json!({"type":"message_end","message":{
+            "role":"assistant",
+            "content":[{"type":"text","text":"answer"}],
+            "errorMessage":"boom"
+        }}));
+        assert_eq!(s.entries().len(), 3, "迟到 message_end 不产生重复条目/通知");
+
+        // 真新消息（turn_start 后不同内容）→ 正常落条目（不误吞）
+        s.handle(&json!({"type":"turn_start"}));
+        s.handle(&json!({"type":"message_end","message":{
+            "role":"assistant","content":[{"type":"text","text":"next answer"}]
+        }}));
+        let assistants = s
+            .entries()
+            .iter()
+            .filter(|e| matches!(e, Entry::Assistant { .. }))
+            .count();
+        assert_eq!(assistants, 2, "真新消息正常落条目");
+        assert_eq!(s.entries().len(), 4);
+    }
+
+    /// fix-host-restore-entry 4.1：快照含空 content 错误消息（load 只推
+    /// 通知）→ 迟到 message_end 不重复推同文错误通知。
+    #[test]
+    fn late_message_end_error_notice_not_repushed() {
+        let mut s = SessionState::new();
+        s.load_messages(&json!({"messages": [
+            {"role":"assistant","content":[],"errorMessage":"400: InvalidSubscription"}
+        ]}));
+        assert_eq!(s.entries().len(), 1, "空 content 错误 → 仅通知");
+
+        s.handle(&json!({"type":"message_end","message":{
+            "role":"assistant","content":[],"errorMessage":"400: InvalidSubscription"
+        }}));
+        let notices = s
+            .entries()
+            .iter()
+            .filter(|e| matches!(e, Entry::Notice { .. }))
+            .count();
+        assert_eq!(notices, 1, "同文错误通知不重复");
+    }
+
+    /// fix-host-restore-entry 4.1：快照含工具调用消息（toolResult 已并入）
+    /// → 迟到 message_end 同 id 同名不新增（等价判定覆盖 ToolCall）。
+    #[test]
+    fn late_message_end_tool_message_not_duplicated() {
+        let mut s = SessionState::new();
+        s.load_messages(&json!({"messages": [
+            {"role":"assistant","content":[
+                {"type":"text","text":"checking"},
+                {"type":"toolCall","id":"call_1","name":"read","arguments":{"path":"/x"}}
+            ]},
+            {"role":"toolResult","toolCallId":"call_1",
+             "content":[{"type":"text","text":"body"}]}
+        ]}));
+        assert_eq!(s.entries().len(), 1, "assistant（工具结果已并入）");
+
+        s.handle(&json!({"type":"message_end","message":{
+            "role":"assistant","content":[
+                {"type":"text","text":"checking"},
+                {"type":"toolCall","id":"call_1","name":"read","arguments":{"path":"/x"}}
+            ]
+        }}));
+        assert_eq!(s.entries().len(), 1, "工具消息迟到收束不新增");
+    }
+
+    /// fix-host-restore-entry 4.2：turn_end 归属四分支——本 epoch 落盘
+    /// 权威回填（含空化）、快照等价回填不新增、跨 turn 迟到追加补回且
+    /// 不改写快照末条、空内容 no-op。
+    #[test]
+    fn turn_end_attribution_branches() {
+        // 分支 1：本 epoch 落盘 → 权威回填（空化改写，不新增）
+        let mut s = SessionState::new();
+        s.handle(&json!({"type":"turn_start"}));
+        s.handle(&json!({"type":"message_start","message":{"role":"assistant","content":[]}}));
+        s.handle(&json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"b1"}]}}));
+        s.handle(&json!({"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":""}]},"toolResults":[]}));
+        assert_eq!(s.entries().len(), 1, "回填不新增");
+        match &s.entries()[0] {
+            Entry::Assistant { blocks, .. } => {
+                assert!(matches!(&blocks[0], Block::Text { text } if text.is_empty()), "权威空化改写生效");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // 分支 2：快照已含（load 后无 message_end，内容全等）→ 回填不新增
+        let mut s2 = SessionState::new();
+        s2.load_messages(&json!({"messages": [
+            {"role":"assistant","content":[{"type":"text","text":"done"}]}
+        ]}));
+        s2.handle(&json!({"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}]},"toolResults":[]}));
+        assert_eq!(s2.entries().len(), 1, "等价回填不新增");
+
+        // 分支 3：跨 turn 迟到（窗口吞掉）→ 追加补回，不改写快照末条
+        let mut s3 = SessionState::new();
+        s3.load_messages(&json!({"messages": [
+            {"role":"assistant","content":[{"type":"text","text":"old"}]}
+        ]}));
+        s3.handle(&json!({"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"lost in window"}]},"toolResults":[]}));
+        assert_eq!(s3.entries().len(), 2, "被吞消息补回为新条目");
+        match (&s3.entries()[0], &s3.entries()[1]) {
+            (Entry::Assistant { blocks: b0, .. }, Entry::Assistant { blocks: b1, .. }) => {
+                assert!(matches!(&b0[0], Block::Text { text } if text == "old"), "快照末条不被改写");
+                assert!(matches!(&b1[0], Block::Text { text } if text == "lost in window"));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // 分支 4：空内容 → no-op（已有 assistant_error 测试钉通知面，
+        // 这里钉条目面）
+        let mut s4 = SessionState::new();
+        s4.load_messages(&json!({"messages": [
+            {"role":"assistant","content":[{"type":"text","text":"keep"}]}
+        ]}));
+        s4.handle(&json!({"type":"turn_end","message":{"role":"assistant","content":[]},"toolResults":[]}));
+        assert_eq!(s4.entries().len(), 1, "空内容不追加不改写");
     }
 
     #[test]
@@ -1749,11 +2023,39 @@ mod tests {
     }
 
     #[test]
+    fn apply_get_state_runtime_flags() {
+        let mut s = SessionState::new();
+        // 三字段齐备：流式相位、压缩标志、待处理计数一并应用
+        s.apply_get_state(&json!({
+            "isStreaming": true,
+            "isCompacting": true,
+            "pendingMessageCount": 3
+        }));
+        assert_eq!(s.phase, Phase::Streaming);
+        assert!(s.compacting);
+        assert_eq!(s.pending_count, 3);
+        // 全字段缺失 → 保留既有值
+        s.apply_get_state(&json!({}));
+        assert_eq!(s.phase, Phase::Streaming);
+        assert!(s.compacting);
+        assert_eq!(s.pending_count, 3);
+        // 显式 false → 置空闲；其余字段仍缺、保持既有值
+        s.apply_get_state(&json!({"isStreaming": false}));
+        assert_eq!(s.phase, Phase::Idle);
+        assert!(s.compacting);
+        assert_eq!(s.pending_count, 3);
+        // 数值字段类型不符 → 视同缺失，保留既有值
+        s.apply_get_state(&json!({"pendingMessageCount": "many"}));
+        assert_eq!(s.pending_count, 3);
+    }
+
+    #[test]
     fn load_messages_rebuilds_full_conversation() {
         let mut s = SessionState::new();
         // 先有旧状态，验证被替换
         s.handle(&json!({"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"OLD"}]}}));
         s.steering_queue.push("stale".into());
+        s.pending_count = 3;
 
         s.load_messages(&json!({"messages": [
             {"role":"system","content":"sys"},
@@ -1803,6 +2105,7 @@ mod tests {
         // 重建后状态复位
         assert_eq!(s.phase, Phase::Idle);
         assert!(s.steering_queue.is_empty(), "旧队列被清");
+        assert_eq!(s.pending_count, 0, "待处理计数随队列清零");
         assert!(s.in_flight().is_empty());
         assert!(!s.compacting);
     }

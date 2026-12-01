@@ -212,10 +212,14 @@ pub fn paint_selection(
     }
 }
 
-/// 构建队列带行：`[steer]`/`[queue]` 前缀，最多 2 行，超出显示 `…N more`。
+/// 构建队列带行：`[steer]`/`[queue]` 前缀，最多 2 行，超出显示 `…N more`；
+/// 内容队列全空而探活计数 >0 时以 `…N pending` 计数行呈现
+/// （fix-host-restore-entry 5.2）。
 ///
-/// 输入: state — 含 steering_queue/follow_up_queue 的会话状态
-/// 输出: 空队列返回空 vec（不占布局行）
+/// 输入: state — 含 steering/follow_up 队列与 pending_count 的会话状态；
+///       local_queue — 本地压缩排队文本
+/// 输出: 无内容且无计数返回空 vec（不占布局行）；计数行只在内容全空
+///       且计数 >0 时出现（内容非空时内容行为准）
 pub(crate) fn queue_lines(state: &SessionState, local_queue: &[String]) -> Vec<Line<'static>> {
     let mut items: Vec<String> = Vec::new();
     for text in local_queue {
@@ -228,6 +232,14 @@ pub(crate) fn queue_lines(state: &SessionState, local_queue: &[String]) -> Vec<L
         items.push(format!("[queue] {text}"));
     }
     if items.is_empty() {
+        // 探活计数（spec: 队列条可见）：内容未达时以计数呈现；
+        // queue_update 到达后内容为真相（非空 → 内容行；空 → 计数已归零）。
+        if state.pending_count > 0 {
+            return vec![Line::from(Span::styled(
+                format!("… {} pending", state.pending_count),
+                Style::default().fg(Color::DarkGray),
+            ))];
+        }
         return Vec::new();
     }
     let total = items.len();
@@ -1256,6 +1268,32 @@ mod render_tests {
         assert!(last.contains("… 2 more"), "{last}");
         let first: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(first.contains("[steer] s1"), "{first}");
+    }
+
+    /// fix-host-restore-entry 5.2：探活计数行——内容全空且计数 >0 →
+    /// `…N pending`；内容非空 → 内容行为准（计数行让位）；计数 0 → 无行
+    /// （spec: 探活计数呈现/内容到达取代计数）。
+    #[test]
+    fn queue_strip_pending_count_line() {
+        // 计数 3、内容空 → 计数行
+        let mut counting = SessionState::new();
+        counting.pending_count = 3;
+        let lines = queue_lines(&counting, &[]);
+        assert_eq!(lines.len(), 1);
+        let text: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.contains("… 3 pending"), "{text}");
+
+        // 内容到达 → 内容行呈现，计数行让位
+        counting.follow_up_queue.push("arrived".into());
+        let lines = queue_lines(&counting, &[]);
+        assert_eq!(lines.len(), 1);
+        let text: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.contains("[queue] arrived"), "{text}");
+
+        // 计数 0、内容空 → 无行
+        counting.follow_up_queue.clear();
+        counting.pending_count = 0;
+        assert!(queue_lines(&counting, &[]).is_empty());
     }
 
     #[test]
