@@ -12,7 +12,7 @@ use crate::app::chat::RenderFlags;
 use crate::app::layout_cache::LayoutCache;
 use crate::app::scroll::ChatScroll;
 use crate::app::wrap::wrap_for_viewport_windowed;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// 一帧所需的全部 UI 附加输入（与会话状态解耦，便于测试构造）。
 #[derive(Default)]
@@ -625,6 +625,47 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+/// 瞬时提示单行化（GPUI 状态行右槽用，纯函数）。
+///
+/// 功能: 把含换行的提示折叠为单行再按显示宽度截断——逐行 trim 后以
+///       单个空格衔接（`\r\n`、`\n`、空行一律覆盖），然后按 cell 宽度
+///       （unicode-width，CJK 按 2 计）截到 `max_w`，超宽时留 1 列给 `…`；
+/// 输入: text — 提示原文（可含任意换行与首尾空白）；max_w — 可用显示
+///       宽度（cell 列数；0 = 不显示）；
+/// 输出: 单行且不含任何换行的字符串，显示宽度 ≤ `max_w`；空输入与全
+///       空白输入返回空串，恰在预算内的文本原样返回（不加省略标记）。
+#[allow(dead_code)] // 默认构建无调用方（GPUI 状态行右槽，fix-gpui-notice-status-height）
+pub(crate) fn notice_single_line(text: &str, max_w: usize) -> String {
+    if max_w == 0 {
+        return String::new();
+    }
+    let flat = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if flat.is_empty() {
+        return String::new();
+    }
+    if flat.width() <= max_w {
+        return flat;
+    }
+    // 超宽：留 1 列给省略标记，按显示宽度取前缀（宽字符不越界）。
+    let budget = max_w - 1;
+    let mut taken = String::new();
+    let mut used = 0usize;
+    for ch in flat.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if used + cw > budget {
+            break;
+        }
+        used += cw;
+        taken.push(ch);
+    }
+    format!("{taken}…")
+}
+
 /// 按可见宽度截断 Span 序列（design D4——纯函数，转义残留不占预算）。
 ///
 /// 输入: spans — 已解析的样式段序列（内容可含任意可见文本）；max — 可用
@@ -685,6 +726,53 @@ mod tests {
         assert_eq!(truncate("abcdef", 0), "");
         // CJK-safe: no panic, respects char boundaries
         assert_eq!(truncate("中文测试", 3), "中文…");
+    }
+
+    /// 多行 MCP 警告同形输入折叠为单行（逐行 trim、空格衔接、无换行）。
+    #[test]
+    fn notice_single_line_folds_newlines_into_one_row() {
+        let msg = "MCP servers need attention:\n  alpha: failed: boom\n  beta: needs sign-in\nRun /mcp to fix.";
+        let one = notice_single_line(msg, 200);
+        assert!(!one.contains('\n'), "不应残留换行: {one:?}");
+        assert!(
+            one.starts_with("MCP servers need attention: alpha: failed: boom"),
+            "逐行 trim 后空格衔接: {one:?}"
+        );
+        assert!(one.ends_with("Run /mcp to fix."), "尾行须保留: {one:?}");
+        // 未超预算：原样（只折叠），不加省略标记
+        assert!(!one.ends_with('…'), "未超预算不截断: {one:?}");
+    }
+
+    /// 超宽按显示宽度截断：`…` 占 1 列、CJK 不越界、总宽 ≤ max_w。
+    #[test]
+    fn notice_single_line_truncates_by_display_width() {
+        let long = "x".repeat(80);
+        let cut = notice_single_line(&long, 20);
+        assert!(cut.ends_with('…'), "截断处应有省略标记: {cut:?}");
+        assert!(
+            unicode_width::UnicodeWidthStr::width(cut.as_str()) <= 20,
+            "总显示宽须 ≤ 20: {cut:?}"
+        );
+        let cjk = notice_single_line("中文提示信息需要截断处理", 8);
+        assert!(cjk.ends_with('…'), "CJK 截断应有省略标记: {cjk:?}");
+        assert!(
+            unicode_width::UnicodeWidthStr::width(cjk.as_str()) <= 8,
+            "CJK 总显示宽须 ≤ 8: {cjk:?}"
+        );
+    }
+
+    /// 边界：\r\n 与孤立 \n、空行/全空白、恰在预算内、max_w=0。
+    #[test]
+    fn notice_single_line_edge_cases() {
+        assert_eq!(notice_single_line("a\r\nb", 10), "a b");
+        assert_eq!(notice_single_line("a\nb", 10), "a b");
+        assert_eq!(notice_single_line("\n\n  \n", 10), "");
+        assert_eq!(notice_single_line("", 10), "");
+        // 恰在预算内（5 列）不截断
+        assert_eq!(notice_single_line("abcde", 5), "abcde");
+        // 超 1 列即截断，省略标记占最后 1 列
+        assert_eq!(notice_single_line("abcdef", 5), "abcd…");
+        assert_eq!(notice_single_line("anything", 0), "");
     }
 
     /// 拼接 header_line 全部片段的可见文本（断言用）。

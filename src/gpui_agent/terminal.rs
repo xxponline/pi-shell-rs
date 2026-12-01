@@ -315,6 +315,15 @@ fn probe_card_bg() -> u32 {
 /// 网格字号（px）——与宿主 AgentTerminal 同值（13px），保证度量口径一致。
 const GRID_FONT_SIZE_PX: f32 = 13.;
 
+/// 状态行右槽占位余量（px）：内建 StatusBar 的左右内边距 `px_2`×2（16px）
+/// + 分区间隙 `gap_2`×2（16px）+ 字体度量取整余量（8px）。
+///
+/// 功能: 瞬时提示右槽宽度预算的固定扣除项；
+/// 输入: 无（常量，与单元格宽相除向上取整成列数）；
+/// 输出: 折算后从「视口列数 − 左段占用」里扣掉，保证左段与提示都不被
+///       挤出状态行（右槽定高裁剪另作布局兜底）。
+const NOTICE_SLACK_PX: f32 = 40.;
+
 /// 网格等宽字体候选表（按平台优先级取宿主实际安装的第一个；
 /// 全部缺失退回首候选，度量退化由后续任务的等宽校验暴露）。
 const GRID_FONT_FALLBACKS: &[&str] = &[
@@ -1222,12 +1231,35 @@ impl Render for GPUIAgentTerminal {
         // 状态行内容（task 5.3）：与 ratatui render_header 同源装配（左段）；
         // 瞬时提示单独走 status_bar 右槽（红/黄/绿同 ratatui notice 色）。
         let status_line = self.state.app.status_grid_line(cols);
-        let notice_right = self.state.app.notice.as_ref().map(|(text, color)| {
-            div()
-                .text_color(to_hsla(*color))
-                .test_text(text.clone())
-                .child(text.clone())
-        });
+        // 右槽宽度预算（fix-gpui-notice-status-height）：视口列数 − 左段占用
+        // − StatusBar 自身占位（内边距+分区间隙，见 NOTICE_SLACK_PX 换算成列）。
+        // 提示先折叠为单行再按预算截断，右槽另定高裁剪兜底——多行/超宽提示
+        // 都不撑高状态行、不遮挡输入区（spec: 状态行恒为单行高度）。
+        let slack_cells = (NOTICE_SLACK_PX / f32::from(cell_w)).ceil() as usize;
+        let notice_budget = (cols as usize)
+            .saturating_sub(status_line.width())
+            .saturating_sub(slack_cells);
+        let notice_right = self
+            .state
+            .app
+            .notice
+            .as_ref()
+            .map(|(text, color)| {
+                (
+                    crate::app::view::notice_single_line(text, notice_budget),
+                    *color,
+                )
+            })
+            .filter(|(text, _)| !text.is_empty())
+            .map(|(text, color)| {
+                div()
+                    .text_color(to_hsla(color))
+                    // 定高 + 裁剪：预算偏差时的布局兜底（单行提示不触发）。
+                    .h(px(line_h_px))
+                    .overflow_hidden()
+                    .test_text(text.clone())
+                    .child(text)
+            });
         // 消息区（task 5.2）：内建虚拟滚动承载条目，行渲染按索引回调。
         // thinking 全局序号前缀（共享规则 `thinking_seqs`：空块也消耗、
         // 跨条目穿透；每帧一次前缀扫描，行回调 O(1) 取基值，design D2）。
@@ -7956,6 +7988,104 @@ done
         assert!(
             status.contains("[parse_error] boom"),
             "瞬时提示（右段）应在场: {status:?}"
+        );
+    }
+
+    /// 状态行恒为单行高度（fix-gpui-notice-status-height：多行/超宽瞬时
+    /// 提示不撑高状态行、不遮挡输入区）。
+    ///
+    /// 功能: 无头渲染记录基线 → 注入 MCP 警告同形多行 notify → 断言提示
+    ///       单行渲染、状态区文本不越输入区顶边、状态区高度与基线一致；
+    ///       再注入超宽单行提示 → 断言按可用宽度截断（省略标记）且左段
+    ///       phase 仍在场；
+    /// 输入: 空会话窗口（open_focused）+ 两条 extension notify 注入；
+    /// 输出: 断言通过（测试结束实体 Drop 回收 fake pi）。
+    #[gpui_kit::test]
+    fn multiline_notice_keeps_status_single_line(cx: &mut TestAppContext) {
+        let (handle, term) = open_focused(cx, "notice-ml");
+        let render = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                .expect("render");
+            cx.run_until_parked();
+        };
+        let inject = |cx: &mut TestAppContext, message: &str| {
+            cx.update(|cx| {
+                term.update(cx, |term, _| {
+                    term.state.reduce(
+                        &ClientEvent::Event(serde_json::json!({
+                            "type": "extension_ui_request",
+                            "id": "n1",
+                            "method": "notify",
+                            "message": message,
+                            "notifyType": "warning"
+                        })),
+                        &term.commander,
+                        &term.ui_tx,
+                    );
+                });
+            });
+        };
+        // 状态区快照：(高度, 输入区顶边, 区内文本+其 bounds)——断言共用。
+        let snapshot = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, _| {
+                let status = window.find("gpui-status").bounds();
+                let input_top = f32::from(window.find("gpui-input").bounds().origin.y);
+                let rows = gpui_kit::base::test_support::texts(window)
+                    .iter()
+                    .filter(|t| t.path().contains(&ElementId::Name("gpui-status".into())))
+                    .map(|t| (t.text().to_string(), t.bounds()))
+                    .collect::<Vec<_>>();
+                (f32::from(status.size.height), input_top, rows)
+            })
+            .expect("status snapshot")
+        };
+
+        render(cx);
+        let (base_h, _, _) = snapshot(cx);
+
+        // 多行 MCP 警告（notify 同形）：单行渲染、不遮挡输入区、高度不变。
+        inject(
+            cx,
+            "MCP servers need attention:\n  alpha: failed: boom\n  beta: needs sign-in\nRun /mcp to fix.",
+        );
+        render(cx);
+        let (h, input_top, rows) = snapshot(cx);
+        let joined = rows
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(
+            joined.contains("MCP servers need attention:"),
+            "提示首段应在场: {joined:?}"
+        );
+        for (text, bounds) in &rows {
+            assert!(!text.contains('\n'), "提示应单行渲染: {text:?}");
+            let bottom = f32::from(bounds.origin.y) + f32::from(bounds.size.height);
+            assert!(
+                bottom <= input_top + 1.,
+                "状态区文本不得遮挡输入区: {text:?} (bottom={bottom}, input_top={input_top})"
+            );
+        }
+        assert!(
+            (h - base_h).abs() < 1.,
+            "状态区高度不应随提示变化: base={base_h}, now={h}"
+        );
+
+        // 超宽单行提示：按可用宽度截断（带省略标记），左段仍在场。
+        inject(cx, &format!("MCP warning {}", "x".repeat(600)));
+        render(cx);
+        let (h2, _, rows) = snapshot(cx);
+        let joined = rows
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(joined.contains('…'), "超宽提示应截断带省略标记: {joined:?}");
+        assert!(joined.contains("○ idle"), "左段 phase 应仍在场: {joined:?}");
+        assert!(
+            (h2 - base_h).abs() < 1.,
+            "超宽提示也不得改变状态区高度: base={base_h}, now={h2}"
         );
     }
 
