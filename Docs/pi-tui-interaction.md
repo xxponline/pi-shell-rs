@@ -201,3 +201,39 @@ macOS 实现）。
   只应用不提交、主列按 label 渲染——差异 #15）。
 - **明确不做**：扩展命令参数补全（需上游 RPC，违反“不入侵 pi 源码”约束）、
   树内标签编辑（差异 #14 三重排除）。
+
+## 8. 独立窗口运行形态（GPUI，`set-host-form-contract` 6.1/6.2）
+
+独立窗口 = **form 3a**：形态本身跑通两条构造路径、保持产品功能冻结
+（不新增功能，只补可驱动性与可观测性）。
+
+### 8.1 两条构造路径（会话所有权）
+
+| 路径 | 命令 | 会话所有权 | 关窗/释放后 |
+|---|---|---|---|
+| **默认（接管）** | `pi-shell-gpui` | 组件 `session: Some`（按值移交） | 组件 Drop → `client.shutdown()` → **pi 被回收** |
+| **宿主形态** | `pi-shell-gpui --host-form` | 窗口进程外持（`from_parts`，组件三件可复制值） | 组件释放 → 会话**存活**，可**再次挂载**；由宿主回收 |
+
+- 两条路径渲染/输入/归约语义完全一致（in-crate `both_forms_render_identically` 逐字快照钉住）。
+- 行为验证：`tests/gpui_embed_contract.rs`
+  `takeover_form_component_release_recycles_session`（默认路径释放即回收）与
+  `host_form_release_allows_remount`（宿主路径释放后存活 + 重挂出历史）。
+
+### 8.2 启动注入（`--prompt`）
+
+`--prompt "<文本>"` 启动即提交初始输入——走与回车**完全相同**的提交通路
+（`GPUIAgentTerminal::submit_prompt` → 共享编辑器写入 → `App::handle_key(Enter)`），
+因此会真正发起对话而非仅预填。配合 `--cwd`（会话工作目录）与 `--pi-bin`
+（pi 二进制），可**无需人工输入**复现指定目录下的对话场景。
+
+```bash
+pi-shell-gpui --cwd /path/to/project --pi-bin /path/to/pi --prompt "把 README 拆成三节"
+pi-shell-gpui --host-form --prompt "..."   # 宿主构造路径 + 注入
+pi-shell-gpui --help                        # 全部参数
+```
+
+### 8.3 已知边界
+
+- 参数错误（未知参数/缺值）→ stderr 打印用法 + **退出码 2**；启动探活失败 → 退出码 1。
+- 假 pi（无工具桥扩展）启动会打印「工具桥握手超时」告警——预期内，非崩溃。
+- 关窗退出：默认路径由组件的 `on_app_quit` + Drop 回收；`--host-form` 由窗口进程在事件循环退出后回收（宿主形态不注册退出钩子）。

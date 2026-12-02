@@ -245,3 +245,38 @@ kill-ring/yank/undo）。其余小项见差异表（#11 扩展快捷键——无
 - 可执行文件名是 `pi`（v1.5.0），命令为 `pi --mode rpc`，用 `PI_BIN` 覆盖。
 - fixture 扩展通过 `pi -e <path>` 注入，不安装到 `~/.pi/agent/extensions/`。
 - 原始探针产物 `probe-out/` 与时间戳 run 不入库；截断后的 snapshot 入库供离线测试。
+
+## 8. 阶段 5：形态分层与承诺面（`set-host-form-contract`）
+
+> 对应规格 `openspec/specs/embedder-contract`「运行形态分级与承诺面」：分级**必须**
+> 成文在本定位文档里，不能只留在代码注释里。变更流程：要改判先改本节分级记录，
+> 再动代码。
+
+### 8.1 三级：一等 / 基线 / 资产
+
+| 级 | 含义 | 演进策略 |
+|---|---|---|
+| **一等** | 随消费方需求演进的承诺面 | 可新增产品特性与 API |
+| **基线** | 既有能力的稳定基线 | **只修缺陷，不新增产品特性** |
+| **资产** | 为观测/测试而保留的能力 | 不承诺产品能力，但**用途照常受支持**（不得因不承诺而移除） |
+
+### 8.2 五类形态逐项
+
+| 形态 | 级 | 地位与承诺面 | 由谁验证 | 冻结清单 |
+|---|---|---|---|---|
+| **一等组件**（form 3b：`GPUIAgentTerminal` 嵌入宿主窗口） | 一等 | 宿主可见的挂载/恢复/输入/归约语义；`SinkMode` 注入、`advance*` 推进、`HostApi` 控制面 | `tests/gpui_embed_contract.rs`（依赖方形态）+ in-crate 单测 | 无（演进面） |
+| **一等控制面**（form 4：`HostApi` headless backend + `EmbeddedApp`） | 一等 | 脱离界面实体的会话查询/切换/新建/闸门/等待/交付；同步阻塞 + 自带上界 | `src/app/host_api.rs` 单测（无 UI 实体）+ `tests/thread_budget.rs` | 无（演进面）；未列入 `HostApi::SURFACE` 的公开项**不承诺稳定** |
+| **基线终端**（form 1：ratatui TUI，`cargo run`） | 基线 | 与原生 pi 对齐的交互基线；产品能力的既有全集 | PTY 手工验证（`Docs/tui-usage.md`）+ `cargo test` | 只修缺陷；新交互特性不在此加 |
+| **资产观测口**（form 2：渲染观测口 / render oracle） | 资产 | 无头取得**整帧取格**的渲染输出，作为唯一 headless e2e 观测口 | `tests/*_live.rs` + 整帧 Backend 装饰器单测 | 门面冻结：**新增宿主能力一律落控制面**，不往 `EmbeddedApp` 加方法 |
+| **夹具窗口**（form 3a：`pi-shell-gpui` 独立窗口） | 基线（夹具） | 本仓自证宿主形态语义的运行壳：两条构造路径、启动注入、调试台 | 手工冒烟（[`gpui-window-bench.md`](gpui-window-bench.md)）+ `tests/gpui_embed_contract.rs` | **产品特性冻结为现状**（外观/主题/剪贴板/键位/滚动/卡片一律不动）；只允许可驱动性与可观测性改进 |
+
+### 8.3 新特性请求的去处
+
+收到"给某形态加一项产品特性"的请求时，按本节判定：
+
+1. 先看该形态的**级**——基线/资产 → 默认不做，引导到对应一等形态；
+2. 一等形态 → 走 OpenSpec 提案流程；
+3. 夹具窗口 → **一律引去宿主组件（form 3b）或一等形态**，不追加到窗口；
+4. 要改判级 → 先改本节表格（分级记录），再动代码。
+
+窗口用途冻结的成文位置：本节 + [`gpui-window-bench.md`](gpui-window-bench.md) §5。

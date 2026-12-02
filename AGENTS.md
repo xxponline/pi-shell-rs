@@ -15,8 +15,10 @@
 | `Docs/library-and-replay.md` | `rpc` / `session` 库模块 API 与离线回放用法 |
 | `Docs/tui-usage.md` | TUI 启动方式、键位、与原生 pi 的已知差异 |
 | `Docs/probe-usage.md` | 协议探针用法（抓取真实事件流归档） |
-| `Docs/embedder-testing-notes.md` | **宿主嵌入方**的测试注意事项：`cfg(test)` 门对依赖方失效的已知缺陷与规避（`allow_parking`） |
+| `Docs/embedder-testing-notes.md` | **宿主嵌入方**的测试契约：`SinkMode` 注入缝、显式推进入口、控制面脱离界面用法（缺陷已根治，留档说明） |
 | `Docs/pi-tui-interaction.md` | pi TUI 操作逻辑整理（分发模型/键位全表/差异清单——复刻基准） |
+| `Docs/gpui-window-bench.md` | 独立 GPUI 窗口**夹具**手册（两条构造路径 / 启动注入 / 调试台 8 入口 / 用途冻结） |
+| `Docs/embedding-usage.md` | 《受支持嵌入用法》：注入点、控制面、等待/交付、装配顺序、线程预算 |
 | `openspec/specs/` | 持久能力规格（rpc-probe / rpc-client / session-state / tui-app） |
 
 ## 编码规范
@@ -46,7 +48,9 @@ pub fn replay_jsonl<R: Read>(reader: R) -> std::io::Result<SessionState> { ... }
 
 ### 其它 Rust 约定
 
-- 提交前：`cargo test` 全绿 + `cargo clippy --all-targets` 零告警。
+- 提交前：`cargo test --features gpui-support` 全绿 + `cargo clippy --all-targets
+  --features gpui-support` 零告警。**必须带该特性**：`gpui-support` 不在 default，
+  裸 `cargo test` 根本不编译 `gpui_agent`（宿主形态所在的那棵树），等于漏检。
 - 弱类型边界（`serde_json::Value` 进）集中判别，输出用强类型；协议演进不改归约语义。
 - session 层不依赖终端；app 层不做状态归约——`app → session → rpc → pi` 单向依赖。
 - 纯逻辑（状态映射、编辑缓冲、文本截断）抽成无 TTY 可测的函数并配单测；
@@ -64,7 +68,10 @@ pub fn replay_jsonl<R: Read>(reader: R) -> std::io::Result<SessionState> { ... }
 ```bash
 cargo run                        # 启动 TUI（default-run）
 cargo run --bin probe -- --list  # 协议探针
-cargo test                       # 全部测试（含 fixture 离线回放）
-cargo clippy --all-targets       # 静态检查
+cargo test --features gpui-support        # 全部测试（含 fixture 离线回放 + 宿主形态树）
+cargo clippy --all-targets --features gpui-support   # 静态检查（同上，必须带特性）
+cargo run --bin pi-shell-gpui --features gpui-support  # GPUI 独立窗口（夹具）
+# 窗口夹具参数：--host-form 宿主路径 / --cwd / --pi-bin / --prompt 启动注入
+# 操作手册：Docs/gpui-window-bench.md（含调试台 8 入口与用途冻结）
 PI_BIN=/path/to/pi cargo run     # 指定 pi 可执行文件
 ```

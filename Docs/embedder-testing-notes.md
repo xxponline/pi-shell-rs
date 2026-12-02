@@ -1,93 +1,97 @@
-# 宿主嵌入方的测试注意事项（GPUI 组件）
+# 宿主嵌入方的测试契约（GPUI 组件）
 
 面向**把 GPUI 组件当依赖用**的宿主仓（`GPUIAgentTerminal::new` /
-`from_parts` 的调用方），不是本仓自己的测试。本仓测试绿 ≠ 依赖方测试绿，
-原因见下。
+`from_parts_with_sink` 的调用方），不是本仓自己的测试。本页只陈**本仓事实**与
+**本仓定义的用法**：接口形状以本仓规格与 `Docs/embedding-usage.md` 为唯一来源。
 
-> 现状：**已知缺陷，暂以规避为准**（2026-12-02 记录）。根治方案见
-> 「建议修法（待办）」，未排期。
+> 状态：**已修**（change `set-host-form-contract`）。历史上的「`cfg(test)` 门对
+> 依赖方失效」缺陷已由运行期注入缝根治，规避手段不再是契约的一部分。
 
-## 现象
+## 契约（依赖方现在拿到什么）
 
-依赖方的 gpui 测试里，断言全部通过，测试却报 FAILED，panic 出自
-`gpui_pre_scheduler::test_scheduler::assert_correct_thread`：
+### 1. 宿主可见形状不随内部编译配置改变
 
-```
-Detected activity on thread None ThreadId(23), but test scheduler is running on
-Some("my_crate::tests::some_test") ThreadId(2). Your test is not deterministic.
-```
+组件的类型形状、导出符号集合与运行期装配（事件泵、订阅接管、构造器）**不因
+内部测试编译配置而分叉**。同一构造入口在本仓测试构建与依赖方构建下产出**形状
+一致**的组件：字段同类型、泵是否安装由**运行期入参**决定，不由 `cfg` 决定。
 
-特征：
-- 只在**会真正拉起会话**的测试出现（构造了组件、起了后端命令/事件流）；
-- 同一测试**有时绿有时红**，与并发负载相关；
-- 调用栈穿过 `GPUIAgentTerminal::build::{closure#N}` → `std::thread` →
-  `tokio::sync::mpsc::UnboundedSender::send`；
-- panic 发生在 `end_test()`，即**断言之后**——看起来"测试过了却失败"。
+- 本仓 `src/gpui_agent/terminal.rs` 内 `cfg(not(test))` 计数为 **0**；
+- 结构体不含任何 `cfg(test)` 字段；
+- 依赖方**不会**再遇到「生产态泵 + 测试调度器」被判定为非确定性的 panic。
 
-## 根因：`cfg(test)` 的门是反的
-
-组件把「后台线程唤醒前台任务」这件事用 `cfg` 挡在测试之外：
-
-| 位置（`4893e87`） | 写法 | 意图 |
-|---|---|---|
-| `terminal.rs:669` 起 `ui_task` | `#[cfg(not(test))]` | 测试不装回报泵，改手动 `pump_ui_events` |
-| `terminal.rs:802` 起 `reduce_task` | `#[cfg(not(test))]` | 测试不装归约泵，直接注入事件 |
-| `terminal.rs:1463` `pump_ui_events` | `#[cfg(test)]` | 只给本仓测试用 |
-
-**但 `cfg(test)` 只对 `cargo test` 直接构建的那个 crate 成立。** 依赖永远
-以非测试态编译：`cfg(test)` 恒为 false。于是对依赖方，这三行恰好**全部
-反过来**：
-
-- 回报泵与归约泵**照常安装** —— `std 线程 → tokio → cx.spawn` 唤醒 gpui
-  前台任务，`TestScheduler` 判为非确定性并记错；
-- `pump_ui_events` **连符号都不存在**（`#[cfg(test)]` 项在依赖方不参与
-  编译），宿主想走确定性的手动泵也做不到。
-
-结果：依赖方被强制进入"生产态泵 + 测试调度器"的组合，而这一组合正是
-测试调度器专门要报错的形态。
-
-## 现状规避：`allow_parking()`
-
-宿主在测试里（**首个后台唤醒之前**）调用一次：
+### 2. 唤醒方式由调用方选择（`SinkMode`）
 
 ```rust
-cx.executor().allow_parking();
+pub enum SinkMode {
+    /// 自动泵（生产）：std → tokio → `cx.spawn` 批量应用并重绘。
+    Auto,
+    /// 显式推进（测试 / 无 UI）：只入队不唤醒，由调用方调 `advance*`。
+    Manual,
+}
 ```
 
-这是 gpui 官方给 I/O 测试的口径：置 `parking_allowed_once` 后
-`assert_correct_thread` 直接放行，且 `block_until` 改用真实等待语义（配合
-`run_until_parked()` + 有限次 `sleep` 轮询即可）。
+- `GPUIAgentTerminal::new(session, window, cx)` / `from_parts(...)` 默认 `Auto`；
+- 需要确定性时用 `new_with_sink(..., SinkMode::Manual, ...)` /
+  `from_parts_with_sink(..., SinkMode::Manual, ...)`；
+- 该选择是**运行期入参**，不涉及 cargo feature，也不要求调用方改自己的构建配置。
 
-代价：**放弃该测试的确定性调度**（随机 tick 序、时钟快进、parking 禁止
-全部失效）。对"真实子进程 + 真时序"的集成测试可接受，对纯逻辑测试是
-不应有的降级。
+### 3. 显式推进入口对外可达
 
-## 建议修法（待办）
+```rust
+term.advance(cx);                // 会话事件 + 回报事件，按序各取空一轮
+term.advance_session_events(cx); // 只推进会话事件
+term.advance_ui_events(cx);      // 只推进回报事件
+```
 
-按代价从小到大：
+`Manual` 形态下事件只入队不唤醒；调 `advance*` 后**全部已到达事件按序生效**，
+推进前后状态都可断言。本仓不再存在任何「只给本仓测试用」的测试专用符号。
 
-1. **运行期判定，保留 `cfg` 的生产快路径**：`gpui_pre_scheduler` 已导出
-   `test_scheduler_created() -> bool`（`TestScheduler::new` 里置位）。把
-   `#[cfg(not(test))] let ui_task = …` 改成运行期 `if !test_scheduler_created() { … }`，
-   测试态则不装泵、接收端留在组件里。
-2. **`pump_ui_events` 去掉 `#[cfg(test)]`，改 `pub`（或 `pub(crate)` →
-   `pub`）**：宿主才能在上游设计的位置手动泵，走确定性路径。
-3. 若要显式开关：用 cargo feature（如 `testing`）而非 `cfg(test)`；注意
-   feature 是全图统一的，宿主 `[dev-dependencies]` 打开也会污染自身 lib
-   构建，故优先 1+2。
+### 4. 控制面可脱离界面实体使用
 
-配套：本仓测试仍走 `cfg(test)` 快路径或改 `pump_ui_events`，两不冲突。
+`HostApi` 只依赖数据面句柄，**不要求**组件或窗口已存在：
+
+```rust
+let host = HostApi::headless(commander, path_slot);  // 无任何界面实体
+host.session_id();
+host.list_session();
+host.wait_state()?;              // 无需组件即可查询等待
+host.deliver(&wait_id, "正文")?; // 无需组件即可交付
+```
+
+会话切换与新建是**同步阻塞**调用并自带等待上界：超时返回失败与原因，**不**在
+本层内起线程——线程调度归调用方。
+
+## 依赖方如何做确定性测试（本仓口径）
+
+1. 构造组件时选 `SinkMode::Manual`；
+2. 驱动会话 / 注入输入后，调 `term.advance(cx)` 推进；
+3. 断言 `term.state()`、`term.session()`、`term.is_closed()` 等公开读点；
+4. 需要整屏渲染时走渲染观测口（`app::render_oracle`，见
+   `Docs/embedding-usage.md` §8），断言以最终格子为准。
+
+整套口径**只用本仓可见的公开 API** 描述，不要求调用方关闭其测试调度器的
+确定性检测（`allow_parking()` 之类的开关不再是、也不应是契约的一部分）。
+
+**照抄可跑的样例**：`tests/gpui_embed_contract.rs` 以**依赖方形态**编译
+（独立集成测试目标，本仓内部测试配置恒为否），覆盖宿主形态挂载 → 恢复注入 →
+输入提交 → 会话存活/重挂/断开态的完整路径。
+
+## 历史缺陷（已根治，仅留档）
+
+过去组件把「后台线程唤醒前台任务」用 `#[cfg(not(test))]` 挡在本仓测试之外。
+`cfg(test)` 只对 `cargo test` 直接构建的那个 crate 成立，依赖永远以非测试态
+编译——于是对依赖方，泵照常安装而手动推进入口**连符号都不存在**，依赖方被
+强制进入「生产态泵 + 测试调度器」的组合，panic 出自
+`gpui_pre_scheduler::test_scheduler::assert_correct_thread`，且发生在断言之后
+（表现为「测试过了却 FAILED」）。
+
+根治方式（不是规避）：**单一运行期注入缝 `SinkMode`** 同时决定回报泵、归约泵
+与事件源是否安装，显式推进入口改为 `pub`。原「建议修法（待办）」里的三条
+（运行期判定、推进入口去 `cfg(test)`、cargo feature 开关）中，前两条已落地，
+第三条按设计**不做**——feature 会污染全图构建，运行期入参已足够。
 
 ## 影响面
 
 - 所有宿主嵌入方（`add-host-embed` / `add-host-session-api` 的使用者）；
-- 尤其会做「拉起真实后端 + 等流式落地」的集成测试——即 gpui 组件最值得
-  被测的那类路径。
-
-## 实测背景
-
-`balabala-agent-gui`（宿主仓，pin `7dc431e`）三条测试因此红/假绿，记录见该
-仓 `Docs/pending-decisions.md`「三条 GUI 测试的不确定性 — 已消解」：
-`embed_attach_mounts_component`（必红）、
-`worktree_button_click_creates_session_with_worktree_root`（并发下 2/3 红）、
-以及一条被上游"迟到收束复用末条 assistant 条目"连带影响的选区测试。
+- 尤其做「拉起真实后端 + 等流式落地」的集成测试——gpui 组件最值得被测的
+  那类路径。如今这类测试可以在**不放弃确定性调度**的前提下通过。

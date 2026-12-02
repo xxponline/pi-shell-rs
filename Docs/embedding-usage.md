@@ -1,0 +1,213 @@
+# 受支持嵌入用法（Embedding Contract）
+
+> 本页是本项目作为**被嵌入依赖**时的唯一接口定义处。本项目是上级依赖：接口集合、
+> 装配顺序、阻塞责任全部由本页与 `openspec/specs/` 成文规定。本页不依赖任何
+> 调用方的现状用法——未列入本页的公开项不承诺稳定。
+
+## 1. 形态分级
+
+| 形态 | 地位 | 由谁验证 | 承诺面 |
+|---|---|---|---|
+| GPUI 宿主组件（`gpui_agent::terminal`） | **一等** | 依赖方形态集成测试 + 独立窗口自证 | 随需求演进 |
+| 宿主控制面（`app::host_api::HostApi`） | **一等** | 调试台逐项入口 + 控制面单测 | 随需求演进 |
+| 独立终端 TUI（`main`） | 基线 | 渲染观测口 + PTY 手验 | 只修缺陷，不加产品特性 |
+| ANSI 渲染观测口（`app::embed` / `virtual_terminal`） | 资产 | 3 条 live 测试 | 门面冻结，不加新方法 |
+| GPUI 独立窗口（`pi-shell-gpui`） | 夹具 | 人眼 + 调试台 | 已完成能力冻结为现状 |
+
+## 2. 回流注入点：后台事件如何进入前台
+
+`GPUIAgentTerminal` 的两条构造路径各有 `*_with_sink` 变体，`SinkMode` 决定唤醒方式：
+
+```rust
+use pi_shell_rs::gpui_agent::terminal::{GPUIAgentTerminal, SinkMode};
+
+// 自动唤醒（默认；生产码路）
+let term = GPUIAgentTerminal::new(session, window, cx);
+let term = GPUIAgentTerminal::from_parts(actor, commander, probe, window, cx);
+
+// 显式推进（确定性测试、无界面宿主）
+let term = GPUIAgentTerminal::new_with_sink(session, SinkMode::Manual, window, cx);
+let term = GPUIAgentTerminal::from_parts_with_sink(
+    actor, commander, probe, SinkMode::Manual, window, cx,
+);
+```
+
+- `SinkMode::Auto`（默认）：后台转发线程 → 前台任务批量应用并重绘，事件到达即生效。
+- `SinkMode::Manual`：不建转发线程、不装泵；事件只入队，由调用方在等待点显式推进。
+
+**字段形状与 `mode` 无关**——两条泵任务与接收端都是 `Option`，依赖方不需要知道
+本 crate 是以测试态还是常态编译的（这正是历史缺陷的根因）。
+
+## 3. 依赖方如何做确定性测试（本仓口径）
+
+在 `Manual` 形态下，测试可以在**不关闭调度器非确定性检测**的前提下推进事件：
+
+```rust
+// 等待点：取空已到达的会话事件与回报事件
+term.update(cx, |term, cx| term.advance(cx));
+
+// 或分步推进
+term.update(cx, |term, cx| term.advance_session_events(cx)); // 会话事件 → 归约
+term.update(cx, |term, cx| term.advance_ui_events(cx));       // 回报事件 → apply
+```
+
+规则：
+
+1. **只用公开 API**：`SinkMode::Manual` + `advance*`。不需要任何"放弃确定性调度"
+   类开关，不需要访问 `cfg(test)` 专用符号（本 crate 已无此类符号）。
+2. **`Auto` 形态下调用 `advance*` 是无操作**（接收端已交转发线程），不会重复消费。
+3. **通道关闭时 `advance*` 静默返回**，不 panic。
+4. 时序上先 `advance_session_events` 再 `advance_ui_events`，与"会话事件 → 回报回填"
+   的自然因果一致；`advance` 已按该顺序封装。
+
+## 4. 宿主控制面（`HostApi`）
+
+控制面**只依赖数据面句柄**即可构造与使用，不要求界面组件已存在或存活。
+
+```rust
+// 无界面构造：三件原料（命令句柄 + 稳定会话路径槽），不碰任何界面实体
+let host = HostApi::headless(commander, session_handle);
+// 或带界面构造（组件内已给）：HostApi::new(commander, path_slot, sink)
+let host = host.with_session_dir(dir);    // 可选：指定会话目录作用域
+
+host.session_id()                        // 当前会话标识（纯读，零 RPC）
+host.list_session()                      // 可切换会话列表（与 /resume 同口径）
+host.switch_session(&id) -> (bool, String) // 阻塞：三连 RPC + 本地同步上界
+host.new_session() -> (bool, String)     // 阻塞：同上
+host.set_input_locked(on)                // 业务接管 / 解除（单向入队）
+host.wait_state()                        // 见 §5
+host.deliver(&wait_id, body)             // 见 §5
+host.commander()                         // 数据面命令句柄（直连 RPC）
+```
+
+**成文集合**：上列 7 个动作即 [`HostApi::SURFACE`]（`session_id` / `list_session` /
+`switch_session` / `new_session` / `set_input_locked` / `wait_state` / `deliver`），
+另有 `headless` / `with_session_dir` / `commander` 三个构造与取句柄辅助。
+调试台逐项入口与该集合**双向对齐**（缺任一即单测红）。**未列入本节的公开项
+不承诺稳定。**
+
+**阻塞责任**：`switch_session` / `new_session` 为同步阻塞并自带等待上界（超时返回
+`false` + 原因）。本层不引入 async 运行时，也**不替调用方起线程**——线程调度归
+调用方。界面线程上直接调用会阻塞渲染，消费方应在自己的工作线程调用。
+
+等待入口与逐项动作集合见 §5。
+
+## 5. 等待状态与交付
+
+```rust
+host.wait_state()                          // 同步查询等待状态，不改变状态
+host.deliver(&wait_id, body) -> Result     // 校验 → write-ahead → 注入 → 清账
+```
+
+交付**不依赖界面消息框**：业务接管输入期间（人无法操作界面）必须仍能仅凭控制面
+交付并清除等待，否则会话会永久滞留等待态。语义与人机路径同源：校验失败不注入、
+会话忙时排队为 followUp、重启按 transcript 幂等补齐。
+
+## 6. 宿主构造路径（会话外持）的装配顺序
+
+```
+1. 宿主自行 spawn 会话（RpcSession / RpcActor），持有其生死
+2. 取三件可复制值：actor 引用、命令句柄、探活快照
+3. GPUIAgentTerminal::from_parts[_with_sink](actor, commander, probe, …) 挂入窗口
+4. （有桥形态）register_session_handle(共享会话句柄)
+5. 窗口关闭 / 组件释放  →  会话存活，可再次挂载
+   会话被外部关闭      →  组件呈现断开态
+```
+
+`Auto` 形态下组件不持有会话所有权、不注册退出钩子；会话生死归调用方。
+
+## 7. 线程预算
+
+本项目自行创建的线程**一律经 `pi_shell_rs::thread_budget::spawn` 起并计数**
+（按类别 `Session` / `Transient` / `Global`；spawn 时 +1、线程结束含 panic 时
+-1），数值与 `src/thread_budget.rs` 的成文常量**同源**——断言直接引用常量，
+不存在"大概 5 条"式的口述值。
+
+| 常量 | 数值 | 用途与构成 |
+|---|---|---|
+| `SESSION_DATA_BOUND` | **5** | 数据面每会话常驻上界：pi 写线程、stdout 读、stderr 读、RPC 泵、事件泵 |
+| `SESSION_UPPER_BOUND` | **10** | 全形态最坏上界 = 数据面 5 + UI 泵 3（GPUI 回报/归约泵 + 独立窗口消息框泵）+ 工具桥 2（监听 + 连接处理） |
+| `GLOBAL_THREADS` | **0** | 进程级常驻自建线程数；当前为 0 |
+
+形态差异（均 ≤ `SESSION_UPPER_BOUND`）：独立终端 TUI 与 embed 形态为 6
+（RPC 4 + 键盘轮询与 RPC 事件源 / RPC 事件源与 embed 事件循环）；GPUI 组件
+宿主形态为 7（数据面 5 + 回报泵 + 归约泵）；独立窗口为 8（再加消息框泵）。
+
+多会话核对公式：`N × SESSION_UPPER_BOUND + GLOBAL_THREADS`。契约测试
+`tests/thread_budget.rs` 断言「建立一个会话 == `SESSION_DATA_BOUND`」「3 个会话
+线性增长且 ≤ 3×上界 + 全局数」「关闭后有限时间内归零」。
+
+**不计入本计数**：gpui、tokio 等外部框架自行创建的线程——其线程数随框架版本
+变化，属框架口径而非本仓契约；本仓只对**自己 spawn 的**线程负责。
+
+## 8. 渲染观测口（整帧取格，`render-oracle`）
+
+无 tty、无图形界面、无外部终端模拟器时，终端渲染结果在**进程内**即可被机器读取：
+观测口挂在 ratatui 绘制链路上，在 `draw` 收到的 `(x, y, &Cell)` 序列上**重建整帧**，
+断言以最终格子为准——不是把增量绘制流剥转义拼成文本（那只是绘制顺序，滚动、覆盖、
+重绘都会让它偏离真实屏幕）。
+
+### 8.1 用法
+
+```rust
+use pi_shell_rs::app::embed::{EmbedConfig, EmbeddedApp};
+use pi_shell_rs::app::render_oracle::FrameOracle;
+
+// 1) 建句柄并注入（不注入 = 不叠帧，绘制链路纯透传）
+let frame = FrameOracle::new(100, 30);
+let app = EmbeddedApp::spawn(EmbedConfig {
+    cols: 100, rows: 30,
+    frame: Some(frame.clone()),
+    ..Default::default()
+})?;
+
+// 2) 随时取当前完整屏幕（逐格字符与样式）
+assert!(frame.contains("[反馈 w-…]"));          // 整屏子串
+let rows: Vec<String> = frame.rows();            // 逐格行（按格子行比较）
+let snap = frame.snapshot();                     // 不可变副本，可做值相等断言
+assert_eq!(snap.width(), 100);                   // 形状由内层后端给出
+```
+
+要点：
+
+- **句柄与终端一一对应**：`FrameCapture::new` 构造时会把句柄重置为空白帧
+  （新终端的前帧是空白的，首帧只发非空格子）。跨终端复用同一句柄不会串屏。
+- **宽字符**：占 2 列的字符只占一个符号格，其尾列在 ratatui 缓冲里是空格；
+  `Frame::row()` 会跳过尾列，`cell()` 读到的尾列在叠格时被清空。
+- **尺寸**：每次 `draw` 前按内层 `size()` 同步帧形状，改列行数后下一帧即按新尺寸
+  排布，不查询真实终端。
+- 断言建议用 `rows()` / `snapshot()`；CJK内容如需容忍空白差异，可自行按空白归一。
+
+### 8.2 门面冻结（不新增 `EmbeddedApp` 方法）
+
+观测口的**方法集合是冻结面**：`EmbeddedApp` 的公开方法自本变更加入整帧观测后
+**未新增任何一条**（本变更加的是 `EmbedConfig.frame` 句柄字段与独立的
+`app::render_oracle` 模块）。规则：
+
+- **新增宿主能力一律落控制面**（`HostApi`，见 §4），不在观测口上长第二份门面；
+- 观测口既有方法只随控制面同步、不自行扩张；
+- 某消费方完全不使用观测口渲染输出也不受影响——它仅是本仓验证设施。
+
+## 9. 逐条样例对照（照抄可跑）
+
+本页每节都有本仓内可执行的对应物——不是"文档说能用"，而是**测试就在跑**：
+
+| 本页章节 | 执行它的测试 | 覆盖点 |
+|---|---|---|
+| §2 注入点 `SinkMode` | `tests/gpui_embed_contract.rs` | `from_parts_with_sink(Manual)` 构造与推进 |
+| §3 确定性推进 `advance*` | `tests/gpui_embed_contract.rs` | 不关调度器确定性检查即通过 |
+| §4 控制面方法与集合 | `src/app/host_api.rs` 单测 + `tests/gpui_embed_contract.rs` | 无界面实体可构造、可查询、可交付；`SURFACE` 与调试台按钮逐项对齐 |
+| §5 等待与交付 | `src/wait.rs` 单测 + `tests/session_wait_live.rs` | 校验失败不注入 / 忙时排队 / 重启幂等 / 真链路交付 |
+| §6 宿主构造路径装配顺序 | `tests/gpui_embed_contract.rs` | 挂载 → 恢复注入 → 输入提交 → 释放后存活与重挂 → 外部关闭呈断开态 |
+| §7 线程预算 | `tests/thread_budget.rs` | 单会话 == `SESSION_DATA_BOUND`、3 会话线性、关闭归零 |
+| §8 渲染观测口 | `src/app/render_oracle.rs` 单测 + `tests/session_wait_live.rs` | 同状态两帧一致 / 滚动不残留 / 行覆盖取末值 / 尺寸跟随 / 真链路按格子行断言 |
+| 独立窗口两条路径 | `tests/gpui_embed_contract.rs` + `Docs/gpui-window-bench.md` §4 | 接管路径释放即回收、宿主路径释放后存活可重挂 |
+
+运行：
+
+```bash
+cargo test --offline --features gpui-support
+# 真实链路（需 pi + 已登录，会真实调模型）
+PI_BIN=/path/to/pi cargo test --offline --features gpui-support \
+  --test session_wait_live -- --ignored --test-threads=1
+```

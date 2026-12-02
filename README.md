@@ -47,7 +47,7 @@ Most everyday features match native pi. The items below are **deliberately unsup
 | Windows / Linux 专属键位 | ❌ 未做 | 目前只按 macOS 键位实现（个人项目，按需再补）。<br>Only macOS keybindings are implemented for now. |
 | 右键粘贴文件列表 | ❌ 不支持 | 无右键粘贴入口；文本选区已对齐（拖选 / 双击词 / 三击行，选中自动复制）。<br>No right-click paste entry; text selection now matches (drag / double-click word / triple-click line, copy-on-select). |
 | `@路径` 解析为附件 | ⚠️ 略有差异 | 在消息里按纯文本送入上下文（pi 会解析成附件）。<br>Sent as plain text into context (pi would resolve it as an attachment). |
-| `/copy` 剪贴板 | ⚠️ 略有差异 | 走终端的 OSC52 协议；终端禁用 OSC52 时无法复制。<br>Uses the terminal's OSC52 protocol; won't work if the terminal disables it. |
+| `/copy` 剪贴板 | ⚠️ 略有差异 | 走终端的 OSC52 协议；终端禁用 OSC52 时无法复制。GPUI 独立窗口形态优先用注入 sink，回退 OSC52。<br>Uses the terminal's OSC52 protocol (won't work if the terminal disables it); the GPUI window prefers an injected sink and falls back to OSC52. |
 
 此外还有一些小的简化（如部分选择器不支持 PageUp/PageDown 分页、`/export` 无参默认导出 JSONL 而非 HTML 等），细节见 [`Docs/`](Docs/) 下的文档。
 
@@ -82,4 +82,6 @@ Requires the `pi` CLI to be installed. For keybindings, bash mode, external edit
 | [`Docs/rpc-protocol-notes.md`](Docs/rpc-protocol-notes.md) | RPC 协议实测笔记 / RPC protocol field notes |
 | [`Docs/library-and-replay.md`](Docs/library-and-replay.md) | rpc/session 库模块 API 与离线回放 / library API & offline replay |
 | [`Docs/probe-usage.md`](Docs/probe-usage.md) | 协议探针用法 / protocol probe usage |
-| [`openspec/specs/`](openspec/specs/) | 持久能力规格（9 项）/ durable capability specs |
+| [`Docs/embedding-usage.md`](Docs/embedding-usage.md) | 受支持嵌入用法（注入点 / 控制面 / 阻塞责任 / 装配顺序）/ supported embedding contract |
+| [`Docs/gpui-window-bench.md`](Docs/gpui-window-bench.md) | GPUI 独立窗口夹具手册（两条构造路径 / 启动注入 / 调试台）/ standalone window fixture manual |
+| [`openspec/specs/`](openspec/specs/) | 持久能力规格（**12 项**；change `set-host-form-contract` 归档后 +2 = 14 项）/ durable capability specs |

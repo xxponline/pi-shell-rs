@@ -245,3 +245,41 @@ transcript 幂等补齐三条现有单测先迁移再改调用方），避免"�
 - 接口文档在 `Docs/` 下的文件名与是否同时在 `AGENTS.md` 开一行登记（外部仓是否镜像
   不在本仓范围）。
 - 整帧观测口的取格 API 是否对外（还是仅 `pub(crate)` + 测试内可用）。
+
+## 附录 A：改造前 `cfg(test)` 站点基线（任务 1.2，收口对照用）
+
+清点时间：改造前（HEAD `a4b9fe7`）。`src/gpui_agent/terminal.rs` 共
+7 处 `cfg(not(test))` + 17 处 `#[cfg(test)]` 属性（另有 2 处注释提及）。
+
+### A.1 改变依赖方可见形状 —— 第 2 组必须归零（14 处，7 对）
+
+| 行号 | 属性 | 内容 | 类别 |
+| --- | --- | --- | --- |
+| 403 / 406 | `not(test)` / `test` | 结构体字段 `_ui_task: Task<()>` vs `ui_rx: Receiver<UiEvent>` | 字段 |
+| 422 / 426 | `not(test)` / `test` | 结构体字段 `_reduce_task: Task<()>` vs `sub_rx: Option<Receiver<ClientEvent>>` | 字段 |
+| 538 / 540 | `not(test)` / `test` | `new()` 内 `events` = `Some(session.take_events())` vs `None` | 事件源接管 |
+| 668 | `not(test)` | 回报泵 `ui_task` 构建（std → tokio → `cx.spawn`） | 泵 |
+| 801 | `not(test)` | 归约泵 `reduce_task` 构建（同上） | 泵 |
+| 843 | `test` | `let sub_rx = events;`（泵不装时留存接收端） | 装配 |
+| 873 / 875、882 / 884 | `not(test)` / `test` | `Self { … }` 字面量里两组字段分叉 | 字段 |
+| 1464 | `test` | `fn pump_ui_events`（私有，依赖方不可达） | 方法 |
+
+判定口径：这些站点使**同一构造入口在本仓测试构建与依赖方构建下产出不同形状**，
+直接违反 `embedder-contract`「宿主可见形状不随内部编译配置改变」。
+
+### A.2 不改变对外形状 —— 本次保留（20 处）
+
+| 位置 | 内容 | 保留理由 |
+| --- | --- | --- |
+| `terminal.rs` 210 / 285 / 326 / 333 / 343 / 349 / 355 / 3020 | `#[cfg(test)] mod …` 测试容器 | 仅本 crate 参与编译，对外无形状影响 |
+| `terminal.rs` 1566、2442 | `render()` 与工具卡渲染内的测试探针写入（`PROBE_*` thread-local） | 纯副作用观测点，不改类型/签名 |
+| `gpui_agent/actor.rs` 190、193 | `#[cfg(test)] pub struct SubscriberCount` + `impl Message` | 测试观测消息：依赖方少一项能力，非形状分叉 |
+| `gpui_agent/{scroll,window,theme,overlay,input,message_box}.rs`、`debug/{subsystem,view}.rs` | 各自 `#[cfg(test)] mod tests` | 同上 |
+| `app/mod.rs` 649、1930 | `handle_ctrl_c_for_test` 等私有测试辅助 | 私有项，不对外 |
+| `app/*.rs`（25 处）与 `app/view.rs` 746/979 | `#[cfg(test)] mod tests` 容器 | 同上 |
+
+### A.3 归入其它任务处理的对外测试专用项
+
+- `src/app/host_api.rs:68` `#[cfg(test)] pub fn with_session_dir` → 任务 4.6 归置。
+- 本表 A.1 的 14 处在第 2 组完成后 MUST 全部消失，`grep -c "cfg(not(test))"
+  src/gpui_agent/terminal.rs` MUST 为 0。

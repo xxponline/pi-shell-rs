@@ -302,6 +302,13 @@ cargo clippy --all-targets --features gpui-support
 # 独立窗口（仅特性构建存在；PI_BIN 可指定 pi 二进制）
 PI_BIN=/path/to/pi cargo run --bin pi-shell-gpui --features gpui-support
 
+# 独立窗口启动参数（set-host-form-contract 6.1/6.2；--help 看全部）
+#   --host-form         宿主构造路径：会话留在窗口进程，组件不持有会话所有权
+#   --pi-bin <路径>     覆盖 pi 二进制（等价 PI_BIN 环境变量）
+#   --cwd <目录>        会话工作目录（pi 在该目录下运行）
+#   --prompt <文本>     启动即提交初始输入（无需人工输入即可复现场景）
+pi-shell-gpui --host-form --cwd /path/to/project --pi-bin /path/to/pi --prompt "..."
+
 # 渲染探针：打印每帧构帧耗时与行数（定位卡顿）
 PI_GPUI_RENDER_PROBE=1 cargo run --bin pi-shell-gpui --features gpui-support
 ```
@@ -310,6 +317,16 @@ PI_GPUI_RENDER_PROBE=1 cargo run --bin pi-shell-gpui --features gpui-support
 但列 A 不下载、不编译、不链接它们（`cargo tree -e normal` 无该两系条目）。
 
 窗口形态要点（`add-gpui-support`，与 ratatui 路径并存）：
+
+- **独立窗口的两条构造路径与启动注入**（`set-host-form-contract` 6.1/6.2）：
+  默认路径 `new()` 把会话按值移交组件（关窗由组件 `on_app_quit` + Drop
+  回收 pi）；`--host-form` 走 `from_parts()`——会话留在窗口进程、组件只取
+  三件可复制值（actor/commander/probe），组件释放后会话**存活且可再次挂载**，
+  事件循环退出后由窗口进程回收（宿主形态不注册退出钩子）。`--prompt` 经
+  `GPUIAgentTerminal::submit_prompt` 走与回车相同的提交通路发起对话，
+  配合 `--cwd`/`--pi-bin` 可零人工输入复现场景。行为验证见
+  `tests/gpui_embed_contract.rs`（`takeover_form_*` / `host_form_*`），
+  真机冒烟用法见 §「独立窗口启动参数」与 `Docs/pi-tui-interaction.md` §8。
 
 - 独立窗口主题三模式（`add-gpui-theme-modes`）：`light | dark | system`
   三态，默认 **system**——启动按 OS 外观解析、运行中随系统外观热切换
