@@ -69,6 +69,16 @@ pub enum UiEvent {
     OpenExternalEditor,
     /// 一次性线程取回的异步数据（选择器加载/模型与级别应用结果）。
     AsyncData { kind: AsyncKind, seq: u64, data: serde_json::Value },
+    /// 宿主交付反馈（embed `EmbeddedApp::deliver`）：主线程在 App 上执行
+    /// 校验 → 注入 → 清账，经一次性通道回传结果（`add-session-wait` D6）。
+    Deliver {
+        /// 期望交付的等待标识（与当前不符即拒绝）。
+        wait_id: String,
+        /// 业务反馈正文（原样保留在 `[反馈 <id>]` 前缀之后）。
+        body: String,
+        /// 结果回传通道（宿主阻塞至主线程处理完）。
+        reply: Sender<std::result::Result<crate::wait::DeliverOutcome, String>>,
+    },
 }
 
 /// 异步数据类别（决定主线程如何消费）。

@@ -11,6 +11,8 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
+use crate::wait::clear_wait;
+
 /// 会话列表项（选择器渲染单元）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionItem {
@@ -247,6 +249,8 @@ fn truncate(text: &str, max: usize) -> String {
 
 /// 删除会话文件（安全校验：canonical 在会话目录内、.jsonl、非活跃会话）。
 ///
+/// 删除成功时联动清除伴生等待文件（会话消亡则等待消亡，不留孤儿）。
+///
 /// 输入: path — 目标文件；sessions_dir — 会话目录；current — 当前会话路径（可空）
 /// 输出: Ok(()) 删除成功；Err(原因) 拒绝或失败（原因可直接展示）
 pub fn delete_session_file(
@@ -273,9 +277,22 @@ pub fn delete_session_file(
         }
     }
     if try_trash(&canon) {
+        clear_wait_best_effort(&canon);
         return Ok(());
     }
-    std::fs::remove_file(&canon).map_err(|e| format!("删除失败: {e}"))
+    std::fs::remove_file(&canon).map_err(|e| format!("删除失败: {e}"))?;
+    clear_wait_best_effort(&canon);
+    Ok(())
+}
+
+/// 联动清除伴生等待文件（会话已删，等待随之消亡，不留孤儿）。
+///
+/// 输入: session — 已删除的会话文件路径
+/// 输出: 无返回值；失败只记一行日志（会话已不在，残留文件不可见且无害）
+fn clear_wait_best_effort(session: &Path) {
+    if let Err(e) = clear_wait(session) {
+        eprintln!("伴生等待文件清除失败（会话已删，无害）: {e}");
+    }
 }
 
 /// 尝试用 `trash` 命令移入废纸篓（对齐 pi）；不可用返回 false 走 unlink。
@@ -636,5 +653,34 @@ mod tests {
         assert!(!victim.exists());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// 删除会话时联动清除伴生等待文件；非 .jsonl 目标仍被既有校验拒绝。
+    #[test]
+    fn delete_session_clears_companion_wait_file() {
+        use crate::wait::{WaitMarker, WaitState, read_wait, wait_file_path, write_wait};
+
+        let dir = temp_dir("del-wait");
+        let victim = write_file(&dir, "victim.jsonl", r#"{"type":"session","id":"v"}"#);
+        write_wait(&victim, &WaitState::waiting(&WaitMarker::new("w1"), "t", "c"))
+            .expect("写等待状态");
+        assert!(wait_file_path(&victim).exists(), "前置：等待文件存在");
+        assert!(read_wait(&victim).is_some(), "前置：能读到等待");
+
+        // 非 .jsonl 目标 → 既有校验仍拒绝，等待文件不受影响
+        let txt = write_file(&dir, "note.txt", "x");
+        let err = delete_session_file(&txt, &dir, None).unwrap_err();
+        assert!(err.contains(".jsonl"), "{err}");
+        assert!(txt.exists());
+
+        delete_session_file(&victim, &dir, None).expect("删除成功");
+        assert!(!victim.exists(), "会话已删");
+        assert!(
+            !wait_file_path(&victim).exists(),
+            "伴生等待文件随之清除，不留孤儿"
+        );
+        assert_eq!(read_wait(&victim), None, "读不到即未处于等待");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

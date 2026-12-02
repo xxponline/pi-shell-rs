@@ -11,6 +11,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::wait::WaitMarker;
+
 /// 一条要注入 pi 的工具声明（对应 pi 扩展 API 的 `ToolDefinition` 子集）。
 ///
 /// 只承载「模型可见面」所需字段：名称、描述、参数 schema 与提示词片段；渲染与
@@ -47,6 +49,18 @@ pub struct ToolExecResult {
     /// 是否失败（true 时 pi 把该调用标为错误，assistant 继续生成）。
     #[serde(default)]
     pub is_error: bool,
+    /// 等待标记（`add-session-wait` design D2）：宿主据此写入伴生等待文件。
+    ///
+    /// 只在宿主侧消费，不随应答回传 pi；`None`（缺省）时与既有行为逐字节一致。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<WaitMarker>,
+    /// 工具批后提前收束（pi `AgentToolResult.terminate` 透传）：同批结果
+    /// **全部**为 true 时 agent-loop 不再发起下一次模型请求，会话直接进空闲
+    ///（`add-session-wait` Q1——省掉「等待确认中」那轮生成）。
+    ///
+    /// 缺省 false，且不序列化（无标记时应答帧与既有逐字节一致）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminate: bool,
 }
 
 impl ToolExecResult {
@@ -55,6 +69,8 @@ impl ToolExecResult {
         Self {
             text: text.into(),
             is_error: false,
+            wait: None,
+            terminate: false,
         }
     }
 
@@ -63,7 +79,21 @@ impl ToolExecResult {
         Self {
             text: text.into(),
             is_error: true,
+            wait: None,
+            terminate: false,
         }
+    }
+
+    /// 附上等待标记；输入 marker 为业务给定的等待标识与载荷；输出新结果。
+    pub fn with_wait(mut self, marker: WaitMarker) -> Self {
+        self.wait = Some(marker);
+        self
+    }
+
+    /// 标记「工具批后提前收束」；输出自身（链式）。同批结果全为 true 才生效。
+    pub fn with_terminate(mut self) -> Self {
+        self.terminate = true;
+        self
     }
 }
 
@@ -109,10 +139,18 @@ pub fn manifest_response(id: &Value, specs: &[ToolSpec]) -> Value {
 
 /// 构造执行结果应答帧：`{"id":..,"ok":true,"result":{"text":..,"isError":..}}`。
 ///
-/// 输入: id — 请求 id；result — executor 返回值
+/// 只取 `text` 与 `isError` 两个字段——等待标记不进应答帧，保证它不出现在
+/// pi 侧与模型上下文（`add-session-wait` spec「标记不进入模型与 pi」）。
+/// `terminate` 为 true 时才追加该键：无收束标记的应答帧与既有逐字节一致。
+///
+/// 输入: id — 请求 id；result — executor 返回值（其 `wait` 被忽略）
 /// 输出: 可序列化为一行 JSON 的对象
 pub fn result_response(id: &Value, result: &ToolExecResult) -> Value {
-    json!({ "id": id, "ok": true, "result": result })
+    let mut payload = json!({ "text": result.text, "isError": result.is_error });
+    if result.terminate {
+        payload["terminate"] = Value::Bool(true);
+    }
+    json!({ "id": id, "ok": true, "result": payload })
 }
 
 /// 构造错误应答帧：`{"id":..,"ok":false,"error":"<message>"}`。
@@ -198,9 +236,11 @@ pub fn encode_frame(frame: &Value) -> String {
     })
 }
 
-/// 纯路由：把一帧请求映射为应答帧（不含 I/O）。
+/// 纯路由：把一帧请求映射为应答帧（含「回包前落盘等待」这一副作用）。
 ///
-/// 输入: frame — 入站帧；specs — 已校验清单；exec — 工具执行器
+/// 输入: frame — 入站帧；specs — 已校验清单；exec — 工具执行器；session —
+///       当前会话文件路径（`None` = 尚未探活到会话，带标记的结果降级为
+///       不落盘并记日志）
 /// 输出: `Some(应答帧)` 需要回写；`None` = 不需要应答（`hello` 由服务端
 ///       鉴权阶段消化、`malformed` 无法配对）；未知方法名/未知工具都返回
 ///       显式错误应答而非断开连接（design D4）
@@ -208,6 +248,7 @@ pub fn route_frame(
     frame: &BridgeFrame,
     specs: &[ToolSpec],
     exec: &ToolExecutor,
+    session: Option<&std::path::Path>,
 ) -> Option<Value> {
     match frame {
         BridgeFrame::Hello { .. } | BridgeFrame::Malformed { .. } => None,
@@ -229,8 +270,36 @@ pub fn route_frame(
                     &ToolExecResult::error(format!("unknown tool: {name} (call {call_id})")),
                 ));
             }
-            Some(result_response(id, &exec(name, arguments.clone())))
+            let result = exec(name, arguments.clone());
+            // 回包前落盘：pi 随后才 emit tool_execution_end，UI 重读必见新状态。
+            record_wait(session, &result, name, call_id);
+            Some(result_response(id, &result))
         }
+    }
+}
+
+/// 结果带等待标记时，在把结果回给 pi 之前写入伴生等待文件（design D2）。
+///
+/// 输入: session — 当前会话文件路径；result — executor 返回值；tool / call_id —
+///       触发调用（写入等待状态供诊断与对账）
+/// 输出: 无返回值；无标记不做事，无会话路径或写入失败只记日志，
+///       结果照常回传（等待不生效，不阻断工具调用）
+fn record_wait(
+    session: Option<&std::path::Path>,
+    result: &ToolExecResult,
+    tool: &str,
+    call_id: &str,
+) {
+    let Some(marker) = &result.wait else {
+        return;
+    };
+    let Some(session) = session else {
+        eprintln!("工具 {tool} 携带等待标记，但尚未探活到会话文件，等待未落盘");
+        return;
+    };
+    let state = crate::wait::WaitState::waiting(marker, tool, call_id);
+    if let Err(e) = crate::wait::write_wait(session, &state) {
+        eprintln!("等待状态落盘失败（结果照常回传）: {e}");
     }
 }
 
@@ -347,9 +416,30 @@ pub struct BridgeServer {
     token: String,
     manifest_served: Arc<std::sync::atomic::AtomicBool>,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    /// 当前会话文件的共享句柄（写伴生等待文件时据此定位，design D2）。
+    ///
+    /// `None` = 尚未探活到会话或已切走；由宿主在探活后与会话切换时更新。
+    session: Arc<std::sync::RwLock<Option<std::path::PathBuf>>>,
 }
 
 impl BridgeServer {
+    /// 当前会话文件的共享句柄（供宿主在探活后/会话切换时写入）。
+    ///
+    /// 输入: 自身；输出: `Arc<RwLock<Option<PathBuf>>>` 克隆，读写两端共享
+    pub fn session_handle(
+        &self,
+    ) -> Arc<std::sync::RwLock<Option<std::path::PathBuf>>> {
+        self.session.clone()
+    }
+
+    /// 设置当前会话文件（`None` = 清空）。
+    ///
+    /// 输入: path — 会话文件路径；输出: 无副作用（更新共享句柄）
+    pub fn set_session_file(&self, path: Option<std::path::PathBuf>) {
+        let mut guard = self.session.write().unwrap_or_else(|e| e.into_inner());
+        *guard = path;
+    }
+
     /// 启动桥服务端：校验清单 → 绑定 `127.0.0.1:0` → 起接纳/握手超时线程。
     ///
     /// 输入: injection — 清单与执行器；cfg — 握手超时与告警出口
@@ -371,6 +461,7 @@ impl BridgeServer {
 
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let manifest_served = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let session = Arc::new(std::sync::RwLock::new(None::<std::path::PathBuf>));
         let (hs_tx, hs_rx) = std::sync::mpsc::channel::<()>();
 
         // 接纳线程：非阻塞轮询 + 停止位（不引入额外依赖）。
@@ -382,6 +473,7 @@ impl BridgeServer {
             let warn = warn.clone();
             let served = manifest_served.clone();
             let hs_tx = hs_tx.clone();
+            let session = session.clone();
             std::thread::spawn(move || {
                 // 保活发送端：否则无连接时 watch 端会立刻收到 Disconnected。
                 let _keep_alive = hs_tx.clone();
@@ -397,8 +489,11 @@ impl BridgeServer {
                             let warn = warn.clone();
                             let served = served.clone();
                             let hs_tx = hs_tx.clone();
+                            let session = session.clone();
                             std::thread::spawn(move || {
-                                handle_connection(stream, &token, specs, exec, warn, served, hs_tx)
+                                handle_connection(
+                                    stream, &token, specs, exec, warn, served, hs_tx, session,
+                                )
                             });
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -429,6 +524,7 @@ impl BridgeServer {
             token,
             manifest_served,
             stop,
+            session,
         })
     }
 
@@ -486,6 +582,16 @@ fn random_token() -> String {
     out
 }
 
+/// 现取当前会话文件路径（不跨阻塞的 executor 持读锁）。
+///
+/// 输入: session — 桥持有的共享句柄
+/// 输出: `Some(PathBuf)` = 已探活到会话；未设置或锁中毒 → `None`
+fn current_session_path(
+    session: &std::sync::RwLock<Option<std::path::PathBuf>>,
+) -> Option<std::path::PathBuf> {
+    session.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// 写一帧到连接（加锁串行化：多个在途调用的应答互不穿插）。
 ///
 /// 输入: write — 共享写半；frame — 应答帧
@@ -507,9 +613,11 @@ fn send_frame(write: &std::sync::Mutex<std::net::TcpStream>, frame: &Value) -> b
 ///
 /// 输入: stream — 已接纳的 TCP 连接；token — 合法共享 token；specs/exec —
 ///       已校验清单与执行器；warn — 告警出口；served — 握手完成标志；
-///       hs_tx — 握手完成信号
+///       hs_tx — 握手完成信号；session — 当前会话文件共享句柄（每次 call
+///       现取现用，不跨阻塞的 executor 持锁）
 /// 输出: 无返回值；连接断开或鉴权失败时线程结束。断链时若有在途调用，
 ///       写告警（宿主侧无悬挂资源释放动作）
+#[allow(clippy::too_many_arguments)] // 逐参语义直白优于打包（与 render_chat 同取舍）
 fn handle_connection(
     stream: std::net::TcpStream,
     token: &str,
@@ -518,6 +626,7 @@ fn handle_connection(
     warn: WarnFn,
     served: Arc<std::sync::atomic::AtomicBool>,
     hs_tx: std::sync::mpsc::Sender<()>,
+    session: Arc<std::sync::RwLock<Option<std::path::PathBuf>>>,
 ) {
     use std::io::BufRead as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -556,7 +665,7 @@ fn handle_connection(
             BridgeFrame::Manifest { .. } => {
                 served.store(true, Ordering::SeqCst);
                 let _ = hs_tx.send(());
-                if let Some(reply) = route_frame(&frame, &specs, &exec) {
+                if let Some(reply) = route_frame(&frame, &specs, &exec, None) {
                     send_frame(&write, &reply);
                 }
             }
@@ -566,16 +675,22 @@ fn handle_connection(
                 let specs = specs.clone();
                 let exec = exec.clone();
                 let in_flight = in_flight.clone();
+                let session_path = current_session_path(&session);
                 in_flight.fetch_add(1, Ordering::SeqCst);
                 std::thread::spawn(move || {
-                    if let Some(reply) = route_frame(&frame, &specs, &exec) {
+                    if let Some(reply) = route_frame(
+                        &frame,
+                        &specs,
+                        &exec,
+                        session_path.as_deref(),
+                    ) {
                         send_frame(&write, &reply);
                     }
                     in_flight.fetch_sub(1, Ordering::SeqCst);
                 });
             }
             other => {
-                if let Some(reply) = route_frame(&other, &specs, &exec) {
+                if let Some(reply) = route_frame(&other, &specs, &exec, None) {
                     send_frame(&write, &reply);
                 }
             }
@@ -704,6 +819,69 @@ mod tests {
         assert!(!parsed.is_error, "isError 缺省视为成功");
     }
 
+    /// wait 字段：None 时序列化与引入前逐字节一致，Some 往返相等，
+    /// 且应答帧不携带 wait（标记不进 pi 侧）。
+    #[test]
+    fn exec_result_wait_field_serializes() {
+        // 无标记 → 与旧格式逐字节一致
+        assert_eq!(
+            serde_json::to_value(ToolExecResult::ok("ok")).unwrap(),
+            json!({"text": "ok", "isError": false})
+        );
+
+        // 带标记 → 往返相等，缺省 wait 的解析仍为 None
+        let marked = ToolExecResult::ok("waited")
+            .with_wait(WaitMarker {
+                id: "w1".into(),
+                payload: json!({"ticket": 7}),
+            });
+        let v = serde_json::to_value(&marked).unwrap();
+        assert_eq!(v["wait"]["id"], "w1");
+        assert_eq!(v["wait"]["payload"]["ticket"], 7);
+        let back: ToolExecResult = serde_json::from_value(v).unwrap();
+        assert_eq!(back, marked, "Some 往返相等");
+        let plain: ToolExecResult = serde_json::from_value(json!({"text": "x"})).unwrap();
+        assert_eq!(plain.wait, None, "缺省 wait 为 None");
+
+        // 应答帧只取 text/isError，标记不随结果回传 pi
+        let frame = result_response(&json!("c1"), &marked);
+        assert_eq!(frame["result"]["text"], "waited");
+        assert_eq!(frame["result"]["isError"], false);
+        assert!(
+            frame["result"].get("wait").is_none(),
+            "等待标记不得出现在应答帧里"
+        );
+    }
+
+    /// terminate 透传（add-session-wait Q1）：只有 true 才进应答帧，
+    /// 缺省不序列化（无收束标记时与既有应答帧逐字节一致）。
+    #[test]
+    fn terminate_only_enters_frame_when_set() {
+        let plain = ToolExecResult::ok("ok");
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({"text": "ok", "isError": false}),
+            "缺省不序列化 terminate"
+        );
+        let frame = result_response(&json!("c1"), &plain);
+        assert!(frame["result"].get("terminate").is_none(), "无标记不进帧");
+
+        let term = ToolExecResult::ok("done").with_terminate();
+        assert!(term.terminate, "with_terminate 置位");
+        assert_eq!(
+            serde_json::to_value(&term).unwrap()["terminate"],
+            true,
+            "true 时序列化"
+        );
+        let frame = result_response(&json!("c2"), &term);
+        assert_eq!(frame["result"]["terminate"], true, "有标记进帧");
+        assert_eq!(frame["result"]["text"], "done");
+
+        // 解析：缺省 false
+        let parsed: ToolExecResult = serde_json::from_value(json!({"text": "x"})).unwrap();
+        assert!(!parsed.terminate, "缺省不收束");
+    }
+
     /// 编解码往返：`encode_frame` 输出单行，`parse_frame` 读回等价帧。
     #[test]
     fn frames_roundtrip_through_jsonl() {
@@ -759,7 +937,7 @@ mod tests {
                 method: "abort".into()
             }
         );
-        let reply = route_frame(&frame, &specs, &exec).unwrap();
+        let reply = route_frame(&frame, &specs, &exec, None).unwrap();
         assert_eq!(reply["ok"], false);
         assert_eq!(reply["error"], "unknown method: abort");
         assert_eq!(reply["id"], "7");
@@ -769,7 +947,7 @@ mod tests {
             other => panic!("畸形行必须保留原文: {other:?}"),
         }
         // 无法配对 id 的畸形帧不回写（服务端继续读下一行）。
-        assert!(route_frame(&parse_frame("not json"), &specs, &exec).is_none());
+        assert!(route_frame(&parse_frame("not json"), &specs, &exec, None).is_none());
 
         // 缺 method 的 JSON 也走 Unknown 分支，不 panic。
         assert!(matches!(
@@ -786,14 +964,20 @@ mod tests {
         });
         let specs = vec![spec("echo")];
 
-        let m = route_frame(&parse_frame("{\"method\":\"manifest\",\"id\":1}"), &specs, &exec)
-            .unwrap();
+        let m = route_frame(
+            &parse_frame("{\"method\":\"manifest\",\"id\":1}"),
+            &specs,
+            &exec,
+            None,
+        )
+        .unwrap();
         assert_eq!(m["manifest"][0]["name"], "echo");
 
         let hit = route_frame(
             &parse_frame("{\"method\":\"call\",\"id\":2,\"name\":\"echo\",\"arguments\":{\"text\":\"hi\"}}"),
             &specs,
             &exec,
+            None,
         )
         .unwrap();
         assert_eq!(hit["result"]["text"], "echo:hi");
@@ -803,9 +987,97 @@ mod tests {
             &parse_frame("{\"method\":\"call\",\"id\":3,\"name\":\"nope\"}"),
             &specs,
             &exec,
+            None,
         )
         .unwrap();
         assert_eq!(miss["result"]["isError"], true, "清单外工具给失败结果而非协议错误");
+    }
+
+    /// 等待落盘：标记结果先写文件再回包；无标记不产生文件；写失败不影响回包。
+    #[test]
+    fn marked_result_writes_wait_file_before_reply() {
+        use crate::wait::{read_wait, wait_file_path};
+
+        let dir = std::env::temp_dir().join(format!(
+            "pi-shell-bridge-wait-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let session = dir.join("s.jsonl");
+        let specs = vec![spec("ticket")];
+
+        // 1) 带标记 → 回包时文件已在，内容含标识/工具/调用 id；回包不带 wait
+        let exec: ToolExecutor = Arc::new(|_, _| {
+            ToolExecResult::ok("已受理").with_wait(WaitMarker {
+                id: "t-9".into(),
+                payload: json!({"queue": "biz"}),
+            })
+        });
+        let reply = route_frame(
+            &parse_frame(
+                "{\"method\":\"call\",\"id\":1,\"callId\":\"c7\",\"name\":\"ticket\",\"arguments\":{}}",
+            ),
+            &specs,
+            &exec,
+            Some(&session),
+        )
+        .expect("有应答");
+        // 回包时点：文件已存在 → pi 收到结果时 UI 必能读到等待
+        let state = read_wait(&session).expect("回包前已落盘");
+        assert_eq!(state.wait_id, "t-9");
+        assert_eq!(state.tool, "ticket");
+        assert_eq!(state.tool_call_id, "c7");
+        assert_eq!(state.status, crate::wait::WaitStatus::Waiting);
+        // 应答帧不携带等待标记
+        assert!(reply["result"].get("wait").is_none());
+        assert_eq!(reply["result"]["text"], "已受理");
+        assert!(wait_file_path(&session).exists());
+
+        // 2) 无标记 → 不产生文件
+        let plain_session = dir.join("plain.jsonl");
+        let plain: ToolExecutor = Arc::new(|_, _| ToolExecResult::ok("ok"));
+        let reply = route_frame(
+            &parse_frame(
+                "{\"method\":\"call\",\"id\":2,\"callId\":\"c8\",\"name\":\"ticket\",\"arguments\":{}}",
+            ),
+            &specs,
+            &plain,
+            Some(&plain_session),
+        )
+        .expect("有应答");
+        assert_eq!(reply["result"]["text"], "ok");
+        assert!(read_wait(&plain_session).is_none(), "无标记不产生文件");
+
+        // 3) 写失败（父路径是文件，建目录必败）→ 结果照常回传、不 panic
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "x").expect("写阻挡文件");
+        let bad_session = blocker.join("s.jsonl");
+        let reply = route_frame(
+            &parse_frame(
+                "{\"method\":\"call\",\"id\":3,\"callId\":\"c9\",\"name\":\"ticket\",\"arguments\":{}}",
+            ),
+            &specs,
+            &exec,
+            Some(&bad_session),
+        );
+        let reply = reply.expect("写失败也要回包");
+        assert_eq!(reply["result"]["text"], "已受理");
+        assert_eq!(reply["ok"], true);
+
+        // 4) 无会话路径（未探活）→ 同样回包不崩
+        let reply = route_frame(
+            &parse_frame(
+                "{\"method\":\"call\",\"id\":4,\"callId\":\"ca\",\"name\":\"ticket\",\"arguments\":{}}",
+            ),
+            &specs,
+            &exec,
+            None,
+        )
+        .expect("无会话也要回包");
+        assert_eq!(reply["result"]["text"], "已受理");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 内置名与 `mcp__` 前缀被拒，普通名通过；拒绝理由可读。

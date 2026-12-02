@@ -81,6 +81,9 @@ function registerTool(pi, conn, spec) {
 				return {
 					content: [{ type: "text", text: String(result.text ?? "") }],
 					isError: result.isError === true,
+					// 工具批后提前收束（add-session-wait Q1）：仅在宿主显式要求时
+					// 透传，pi 侧整批全为 true 才停——不改变其它工具的续跑行为。
+					...(result.terminate === true ? { terminate: true } : {}),
 				};
 			} catch (err) {
 				// 断链或超时：作为工具失败返回，模型可继续，pi 不崩。

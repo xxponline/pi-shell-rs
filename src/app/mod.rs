@@ -44,6 +44,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::app::editor::EditorBuffer;
 use crate::app::event::AsyncKind;
+use crate::wait::{WaitState, read_wait};
 /// 核心事件回报通道载荷（GPUI 前端接 `handle_key` 回报，additive 导出）。
 pub use crate::app::event::UiEvent;
 /// 中性 cell 布局行/段（wrap 抽核产物，GPUI 渲染面直绘用，additive 导出）。
@@ -269,6 +270,14 @@ pub struct App {
     last_ctrl_c: Option<std::time::Instant>,
     /// 当前会话文件路径（get_state 刷新；选择器标记/删除校验用）。
     pub(crate) session_file: Option<String>,
+    /// 工具桥的会话文件共享句柄（仅有桥形态注册；`session_file` 变化时同步，
+    /// 供桥写伴生等待文件定位——`add-session-wait` design D2）。
+    session_handle: Option<std::sync::Arc<std::sync::RwLock<Option<std::path::PathBuf>>>>,
+    /// 当前会话的等待状态（伴生文件的缓存视图，与 `Phase` 正交——design D7）。
+    ///
+    /// 只在四个确定点重读（design D3）：探活/切会话、`tool_execution_end`、
+    /// 交付完成。终端 TUI 无桥时靠它实现只读禁入（design D6）。
+    pub(crate) wait: Option<WaitState>,
     /// compaction 进行中本地排队的提交文本（压缩结束按序补发）。
     compact_queue: Vec<String>,
     /// 斜杠补全菜单状态（spec：斜杠命令候选触发与过滤）。
@@ -387,6 +396,8 @@ impl App {
             overlay_seq: 0,
             last_ctrl_c: None,
             session_file: None,
+            session_handle: None,
+            wait: None,
             compact_queue: Vec::new(),
             completion: autocomplete::CompletionState::default(),
             models_cache: Vec::new(),
@@ -407,6 +418,179 @@ impl App {
             edit_previews: HashMap::new(),
             edit_preview_rev: 0,
         }
+    }
+
+    /// 注册工具桥的会话文件共享句柄（仅在有工具桥的形态调用一次）。
+    ///
+    /// 输入: handle — 桥侧的 `Arc<RwLock<Option<PathBuf>>>`
+    /// 输出: 无返回；副作用为立即把已落地的 `session_file` 同步进去
+    pub fn set_session_handle(
+        &mut self,
+        handle: std::sync::Arc<std::sync::RwLock<Option<std::path::PathBuf>>>,
+    ) {
+        self.session_handle = Some(handle);
+        self.sync_session_handle();
+    }
+
+    /// 把当前 `session_file` 同步进已注册的桥句柄。
+    ///
+    /// 输入: 无（读 self.session_file / session_handle）；输出: 无返回；
+    ///       未注册句柄时为无操作，锁中毒时取中毒值继续写（不 panic）
+    fn sync_session_handle(&self) {
+        let Some(handle) = &self.session_handle else {
+            return;
+        };
+        let path = self
+            .session_file
+            .as_ref()
+            .map(std::path::PathBuf::from);
+        let mut guard = handle.write().unwrap_or_else(|e| e.into_inner());
+        *guard = path;
+    }
+
+    /// 从 `get_state` 结果落地会话路径并同步桥句柄（探活与 StateApplied 同源）。
+    ///
+    /// 输入: data — `get_state` 响应对象（取 `sessionFile` 字段，可缺省）
+    /// 输出: 无返回；副作用为 `session_file` 更新与桥句柄同步
+    pub(crate) fn note_session_file(&mut self, data: &serde_json::Value) {
+        self.session_file = data
+            .get("sessionFile")
+            .and_then(|f| f.as_str())
+            .map(String::from);
+        self.sync_session_handle();
+        // 确定点①③：探活落地与会话切换都经此，一并重读等待状态。
+        self.refresh_wait();
+    }
+
+    /// 重读伴生等待文件，刷新 `wait`（design D3 的公共实现）。
+    ///
+    /// 输入: 无（读 self.session_file，写 self.wait）；输出: 无返回；
+    ///       无会话路径或文件缺失/损坏 → `wait` 置 None；不引入线程或通道
+    pub(crate) fn refresh_wait(&mut self) {
+        let next = self
+            .session_file
+            .as_deref()
+            .and_then(|p| read_wait(std::path::Path::new(p)));
+        if next.is_some() && self.wait.is_none() {
+            self.on_wait_set();
+        }
+        self.wait = next;
+    }
+
+    /// 等待置位时的界面副作用（design D5：否则浮层/补全先吃掉按键，
+    /// 等待闸门永远够不着，用户卡死）。
+    ///
+    /// 输入: 无（写 overlay / pending_overlays / completion）；输出: 无返回；
+    ///       关闭当前与排队中的浮层、关补全菜单。输入框的失焦表现归渲染层
+    ///       （gpui 输入区禁用态，task5.2）——App 层无焦点概念
+    fn on_wait_set(&mut self) {
+        self.overlay = None;
+        self.pending_overlays.clear();
+        self.completion.close();
+    }
+
+    /// 交付反馈：校验等待 → 写交付意向 → 注入 `[反馈 <id>] 正文` → 清账。
+    ///
+    /// 输入: wait_id — 期望交付的等待标识（与当前不符即拒绝）；body — 业务
+    ///       反馈正文（原样保留在前缀之后）；commander — 命令句柄
+    /// 输出: `Ok(`[`DeliverOutcome`]`)`；校验失败（无等待/标识不符）返回
+    ///       `Err` 且**不注入**；注入失败保持交付意向不清账（重启按 transcript
+    ///       幂等补齐，design D4）；副作用为写/清伴生文件与刷新 `self.wait`
+    pub fn deliver(
+        &mut self,
+        wait_id: &str,
+        body: &str,
+        commander: &CommandSender,
+    ) -> Result<crate::wait::DeliverOutcome, String> {
+        use crate::wait::{WaitStatus, clear_wait, read_wait, write_wait};
+
+        let path = self
+            .session_file
+            .clone()
+            .ok_or_else(|| "当前没有会话，无法交付".to_string())?;
+        let session = std::path::Path::new(&path);
+        // 校验：读文件而非缓存（交付以磁盘真相为准，缓存只供渲染）。
+        let state = read_wait(session)
+            .ok_or_else(|| format!("会话未处于等待（请求 waitId={wait_id}）"))?;
+        if state.wait_id != wait_id {
+            return Err(format!(
+                "等待标识不符：当前 {}，请求 {wait_id}",
+                state.wait_id
+            ));
+        }
+
+        // write-ahead：先记交付意向（含完整注入消息），注入中断也能在重启后
+        // 按 transcript 补齐（design D4）。
+        let message = crate::wait::feedback_message(wait_id, body);
+        let mut delivering = state.clone();
+        delivering.status = WaitStatus::Delivering;
+        delivering.message = Some(message.clone());
+        write_wait(session, &delivering).map_err(|e| format!("写交付意向失败: {e}"))?;
+
+        // 前缀由本层拼（幂等键），正文原样；followUp = 忙时排队、闲时开新轮。
+        let payload = serde_json::json!({
+            "type": "prompt",
+            "message": message,
+            "streamingBehavior": "followUp",
+        });
+        let resp = commander
+            .send_command(payload, Duration::from_secs(15), ResponsePolicy::RequireSuccess)
+            .map_err(|e| format!("注入反馈失败（等待保留，可重试）: {e}"))?;
+
+        if let Err(e) = clear_wait(session) {
+            return Err(format!("反馈已注入但清账失败（勿重复交付）: {e}"));
+        }
+        // 确定点④：交付完成后重读，输入随即解禁。
+        self.refresh_wait();
+        Ok(crate::wait::DeliverOutcome::from_disposition(&resp))
+    }
+
+    /// 启动补齐中断的交付（write-ahead 幂等恢复，design D4）。
+    ///
+    /// 输入: commander — 命令句柄（仅在需要重注时用到）
+    /// 输出: `Ok(None)` = 无待处理或已注入过（清账完成）；`Ok(Some(outcome))` =
+    ///       本次重注的结果；`Err` = 重注失败（交付意向保留，下次启动再补）。
+    ///       副作用为清账/重注与刷新 `self.wait`；不改变 `waiting` 状态
+    pub fn recover_pending_delivery(
+        &mut self,
+        commander: &CommandSender,
+    ) -> Result<Option<crate::wait::DeliverOutcome>, String> {
+        use crate::wait::{WaitStatus, clear_wait, read_wait, transcript_contains};
+
+        let Some(path) = self.session_file.clone() else {
+            return Ok(None);
+        };
+        let session = std::path::Path::new(&path);
+        let Some(state) = read_wait(session) else {
+            return Ok(None);
+        };
+        if state.status != WaitStatus::Delivering {
+            return Ok(None); // 还在等待，交付尚未开始
+        }
+
+        let needle = state
+            .message
+            .clone()
+            .unwrap_or_else(|| crate::wait::feedback_message(&state.wait_id, ""));
+        if transcript_contains(session, &needle) {
+            // 已注入过 → 只清账，不重复注入
+            clear_wait(session).map_err(|e| format!("清账失败: {e}"))?;
+            self.refresh_wait();
+            return Ok(None);
+        }
+
+        // 未注入 → 用存下的原文重注（与首次注入字节一致，查重才可靠）
+        let payload = serde_json::json!({
+            "type": "prompt",
+            "message": needle,
+            "streamingBehavior": "followUp",
+        });
+        let resp = commander
+            .send_command(payload, Duration::from_secs(15), ResponsePolicy::RequireSuccess)
+            .map_err(|e| format!("重注反馈失败（交付意向保留）: {e}"))?;
+        clear_wait(session).map_err(|e| format!("反馈已重注但清账失败: {e}"))?;
+        self.refresh_wait();
+        Ok(Some(crate::wait::DeliverOutcome::from_disposition(&resp)))
     }
 
     /// 取预览渲染上下文（task3.3；gpui 模块跨隐私访问用——TUI 产线在
@@ -526,10 +710,11 @@ impl App {
             // 探活成功：应用 model/sessionName/thinkingLevel 并记住会话路径。
             Ok(data) => {
                 self.state.apply_get_state(&data);
-                self.session_file = data
-                    .get("sessionFile")
-                    .and_then(|f| f.as_str())
-                    .map(String::from);
+                self.note_session_file(&data);
+                // 启动补齐中断的交付（write-ahead 幂等恢复，design D4）。
+                if let Err(e) = self.recover_pending_delivery(&client.command_sender()) {
+                    self.notice = Some((format!("反馈补发失败: {e}"), Color::Yellow));
+                }
             }
             Err(e) => Self::fail_early(
                 &mut guard,
@@ -778,6 +963,13 @@ impl App {
                     Ok(UiEvent::EditPreview { tool_id, result }) => {
                         // 预览回填（task3.1）：落表后重绘（Pending→Ready/Error）。
                         self.apply_edit_preview(&tool_id, result);
+                        need_draw = true;
+                    }
+                    Ok(UiEvent::Deliver { wait_id, body, reply }) => {
+                        // 宿主交付反馈：在 App 上执行（校验+注入+清账），
+                        // 结果经一次性通道回传（宿主阻塞等待）。
+                        let r = self.deliver(&wait_id, &body, commander);
+                        let _ = reply.send(r);
                         need_draw = true;
                     }
                     // Idle timeout：无状态变化不重绘；但运行中工具需要每秒走字
@@ -1612,6 +1804,8 @@ impl App {
                 {
                     self.edit_preview_rev += 1;
                 }
+                // 确定点②：桥先落盘、pi 后发此事件，此刻重读必见新等待状态。
+                self.refresh_wait();
             }
             Some("tool_execution_start") => {
                 self.begin_edit_preview(raw, report_tx);
@@ -2827,8 +3021,13 @@ impl App {
     #[cfg(feature = "gpui-support")] // 仅 GPUI 前端入口；默认构建不引入死代码
     pub(crate) fn status_grid_line(&self, width: u16) -> wrap::GridLine {
         let status = self.status_text_joined();
-        let line =
-            crate::app::view::header_line(&self.state, None, status.as_deref(), width);
+        let line = crate::app::view::header_line(
+            &self.state,
+            self.wait.as_ref().map(|w| w.wait_id.as_str()),
+            None,
+            status.as_deref(),
+            width,
+        );
         let mut grid = wrap::GridLine::from(&line);
         wrap::truncate_grid_width(&mut grid, width as usize);
         grid
@@ -2875,6 +3074,26 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.handle_ctrl_c();
             self.completion.close(); // 输入被清空，菜单随之失效
+            return;
+        }
+
+        // 意图先行算出（纯函数）：等待闸门要在浮层/补全消费之前拦截，
+        // 否则浮层先吞键、闸门永远够不着（design D5）。
+        let intent = Self::key_intent(key, self.state.phase == Phase::Streaming);
+
+        // 等待闸门（add-session-wait，Q1=c 全禁）：仅放行滚动与退出/中止，
+        // 其余（编辑/提交/斜杠/浮层/选择器/补全/双击 Esc）一律拦下并给黄条。
+        if self.wait.is_some() && !Self::wait_gate_allows(intent, self.editor.is_empty()) {
+            let id = self
+                .wait
+                .as_ref()
+                .map(|w| w.wait_id.as_str())
+                .unwrap_or_default();
+            self.notice = Some((
+                format!("等待反馈中（{id}）：输入已禁用，滚动/退出仍可用"),
+                Color::Yellow,
+            ));
+            self.log_event("key", "wait gate blocked");
             return;
         }
 
@@ -2970,8 +3189,6 @@ impl App {
                 _ => {}
             }
         }
-
-        let intent = Self::key_intent(key, self.state.phase == Phase::Streaming);
 
         // Tab 强制路径补全（spec：Tab 触发与 token 提取；design D2/D5）：斜杠
         // 上下文（trim 后 `/` 起始且无空白）不触发（斜杠菜单由 slash-autocomplete
@@ -3621,6 +3838,28 @@ impl App {
     /// 输出: true = 应重绘
     fn timer_redraw_due(has_running_tool: bool, since_last: Duration) -> bool {
         has_running_tool && since_last >= Duration::from_secs(1)
+    }
+
+    /// 等待闸门白名单（`add-session-wait` Q1=c）：仅放行滚动与退出/中止。
+    ///
+    /// 输入: intent — `key_intent` 产物；input_empty — 输入框是否为空
+    ///       （仅 `ExitIfEmpty` 用：空输入=退出放行，非空=删字符属编辑须拦）
+    /// 输出: `true` = 放行；编辑/提交/斜杠/浮层入口/补全/双击 Esc（`Ignore`）
+    ///       等一律拦截。`Ignore` 不在名单：`DoubleEscapeAction` 只有
+    ///       tree/fork/none（无 quit），Esc 的全部作用就是开树/分支入口
+    fn wait_gate_allows(intent: KeyIntent, input_empty: bool) -> bool {
+        match intent {
+            KeyIntent::Quit
+            | KeyIntent::Abort
+            | KeyIntent::ScrollPage(_)
+            | KeyIntent::ScrollHalfPage(_)
+            | KeyIntent::JumpPrompt(_)
+            | KeyIntent::ScrollTop
+            | KeyIntent::ScrollBottom => true,
+            // ctrl+d：空输入=退出（放行）；非空=删字符（编辑，拦）
+            KeyIntent::ExitIfEmpty => input_empty,
+            _ => false,
+        }
     }
 
     /// 纯按键 → 意图映射（不触碰状态，便于单测）。
@@ -4374,10 +4613,7 @@ impl App {
             }
             AsyncKind::StateApplied => {
                 self.state.apply_get_state(data);
-                self.session_file = data
-                    .get("sessionFile")
-                    .and_then(|f| f.as_str())
-                    .map(String::from);
+                self.note_session_file(data);
             }
             AsyncKind::Messages => {
                 self.state.load_messages(data);
@@ -4605,6 +4841,7 @@ impl App {
             input_cursor: Some((self.editor.row(), self.editor.col())),
             notice: self.notice.as_ref().map(|(t, c)| (t.as_str(), *c)),
             status_text: status_text.as_deref(),
+            wait_id: self.wait.as_ref().map(|w| w.wait_id.as_str()),
             widget_lines: &self.widget_lines,
             flags: crate::app::chat::RenderFlags {
                 show_thinking: self.show_thinking,
@@ -9013,6 +9250,53 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 等待期间双击 Esc（add-session-wait 4.2）：tree/fork 动作被拦且给说明，
+    /// none 保持无动作；退出路径（空输入 ctrl+d）始终可用。
+    #[test]
+    fn double_escape_during_wait_never_opens_tree() {
+        use crate::wait::{WaitMarker, WaitState, write_wait};
+
+        for action in ["tree", "fork", "none"] {
+            let (mut app, cmd, tx, dir, _) = double_escape_ctx(action);
+            let session = dir.join("s.jsonl");
+            write_wait(
+                &session,
+                &WaitState::waiting(&WaitMarker::new("w1"), "t", "c1"),
+            )
+            .expect("写等待文件");
+            app.note_session_file(&serde_json::json!({
+                "sessionFile": session.to_string_lossy()
+            }));
+            assert!(app.wait.is_some(), "{action}: 前置处于等待");
+
+            press_esc(&mut app, &cmd, &tx);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            press_esc(&mut app, &cmd, &tx);
+
+            assert!(
+                app.overlay.is_none(),
+                "{action}: 双击 Esc 不得打开会话树/分支入口"
+            );
+            assert!(
+                app.last_escape.is_none(),
+                "{action}: Esc 被闸门拦下，未进双击计时"
+            );
+            let notice = app.notice.clone().expect("应给等待状态说明");
+            assert!(notice.0.contains("等待反馈中"), "{action}: {}", notice.0);
+
+            // 退出路径仍可用：空输入 ctrl+d
+            app.editor.replace("");
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+                &cmd,
+                &tx,
+            );
+            assert!(app.should_quit, "{action}: 空输入 ctrl+d 照常退出");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn escape_priority_streaming_overlay_completion_not_counted() {
         let (mut app, cmd, tx, dir, _) = double_escape_ctx("tree");
@@ -9641,6 +9925,416 @@ done
             );
         }
         let _ = std::fs::remove_dir_all(&cdir);
+    }
+
+    /// 等待状态只在四个确定点重读（design D3）：探活①/切会话③经
+    /// `note_session_file`，工具结果②经 `tool_execution_end`，清账④经
+    /// `refresh_wait`；全程同步调用，不引入新线程或通道。
+    #[test]
+    fn wait_refreshes_at_deterministic_points() {
+        use crate::wait::{WaitMarker, WaitState, clear_wait, wait_file_path, write_wait};
+
+        let dir = std::env::temp_dir().join(format!(
+            "pi-shell-app-wait-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+
+        let waiting = dir.join("a.jsonl");
+        let plain = dir.join("b.jsonl");
+        write_wait(
+            &waiting,
+            &WaitState::waiting(&WaitMarker::new("w1"), "test_wait", "c1"),
+        )
+        .expect("写等待文件");
+        assert!(wait_file_path(&waiting).exists(), "前置：伴生文件就位");
+
+        let mut app = App::new();
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+
+        // ① 探活：会话带等待 → wait 就位
+        app.note_session_file(&serde_json::json!({
+            "sessionFile": waiting.to_string_lossy()
+        }));
+        assert_eq!(
+            app.wait.as_ref().map(|w| w.wait_id.as_str()),
+            Some("w1"),
+            "探活后恢复等待"
+        );
+
+        // ③ 切会话：新会话无等待 → 当前视图非等待（原文件不动，切回即恢复）
+        app.note_session_file(&serde_json::json!({
+            "sessionFile": plain.to_string_lossy()
+        }));
+        assert_eq!(app.wait, None, "切走即当前非等待");
+
+        // ② 工具结果落盘后，pi 发 tool_execution_end → 此刻重读才看到
+        write_wait(
+            &plain,
+            &WaitState::waiting(&WaitMarker::new("w2"), "t", "c2"),
+        )
+        .expect("写等待文件");
+        assert_eq!(app.wait, None, "未重读前看不到新等待");
+        app.after_session_event(
+            &serde_json::json!({"type": "tool_execution_end", "toolCallId": "c2"}),
+            &tx,
+        );
+        assert_eq!(
+            app.wait.as_ref().map(|w| w.wait_id.as_str()),
+            Some("w2"),
+            "tool_execution_end 后重读"
+        );
+
+        // ④ 清账后重读（deliver 内部走同一点）→ wait 消失
+        clear_wait(&plain).expect("清等待文件");
+        app.refresh_wait();
+        assert_eq!(app.wait, None, "清账后重读即非等待");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 等待置位的界面副作用（design D5）：关已开浮层与排队浮层、关补全菜单，
+    /// 否则等待期间按键被浮层吞掉、闸门永远够不着。
+    #[test]
+    fn wait_set_closes_overlay_and_completion() {
+        use crate::wait::{WaitMarker, WaitState, write_wait};
+
+        let dir = std::env::temp_dir().join(format!(
+            "pi-shell-app-waitfx-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let session = dir.join("s.jsonl");
+
+        let mut app = App::new();
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        app.note_session_file(&serde_json::json!({
+            "sessionFile": session.to_string_lossy()
+        }));
+        assert!(app.wait.is_none(), "前置：未处于等待");
+
+        // 开浮层（含排队一条）与补全菜单
+        app.overlay = Some(Overlay::Hotkeys { cursor: 0 });
+        app.pending_overlays
+            .push_back(Overlay::Hotkeys { cursor: 1 });
+        app.completion.open = true;
+
+        write_wait(
+            &session,
+            &WaitState::waiting(&WaitMarker::new("w9"), "test_wait", "c9"),
+        )
+        .expect("写等待文件");
+        app.after_session_event(
+            &serde_json::json!({"type": "tool_execution_end", "toolCallId": "c9"}),
+            &tx,
+        );
+
+        assert!(app.wait.is_some(), "等待已置位");
+        assert!(app.overlay.is_none(), "已开浮层被关（否则吞键卡死）");
+        assert!(
+            app.pending_overlays.is_empty(),
+            "排队浮层一并清除（否则等待期重新弹出）"
+        );
+        assert!(!app.completion.open, "补全菜单关闭");
+
+        // 未置位时不受影响：无等待的会话重读不碰浮层
+        app.overlay = Some(Overlay::Hotkeys { cursor: 0 });
+        app.completion.open = true;
+        app.note_session_file(&serde_json::json!({"sessionFile": ""}));
+        assert!(app.overlay.is_some(), "非等待重读不关浮层");
+        assert!(app.completion.open, "非等待重读不关补全");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 交付：校验失败不注入、成功后清账、连续交付只生效一次、标识不符拒绝。
+    #[test]
+    fn deliver_validates_clears_and_runs_once() {
+        use crate::wait::{DeliverOutcome, WaitMarker, WaitState, read_wait, write_wait};
+
+        let (client, dir, log) = selector_fake_pi("deliver");
+        let commander = client.command_sender();
+        let session = dir.join("s.jsonl");
+
+        let mut app = App::new();
+        app.note_session_file(&serde_json::json!({
+            "sessionFile": session.to_string_lossy()
+        }));
+
+        // 1) 无等待 → 校验失败且不注入
+        let before = std::fs::read_to_string(&log).unwrap_or_default();
+        let err = app.deliver("w1", "正文", &commander).unwrap_err();
+        assert!(err.contains("未处于等待"), "{err}");
+        let after = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(before, after, "校验失败不得发出任何命令");
+
+        // 2) 置位后交付成功
+        write_wait(
+            &session,
+            &WaitState::waiting(&WaitMarker::new("w1"), "test_wait", "c1"),
+        )
+        .expect("写等待文件");
+        app.refresh_wait();
+        assert!(app.wait.is_some(), "前置：已处于等待");
+
+        let outcome = app
+            .deliver("w1", "票已处理", &commander)
+            .expect("交付成功");
+        // 假 pi 应答不带 disposition → 保守记 Handled（注入已成功）
+        assert_eq!(outcome, DeliverOutcome::Handled);
+        assert!(read_wait(&session).is_none(), "成功后文件清除");
+        assert_eq!(app.wait, None, "交付后等待清除、输入解禁");
+
+        let sent = read_log_until(&log, "[反馈 w1]", 2000).expect("应发出反馈 prompt");
+        assert!(sent.contains("票已处理"), "正文原样保留: {sent}");
+        assert!(
+            sent.contains(r#""streamingBehavior":"followUp""#),
+            "必须带 followUp 排队语义: {sent}"
+        );
+
+        // 3) 连续第二次 → 校验失败（只生效一次）
+        let err = app.deliver("w1", "再来一次", &commander).unwrap_err();
+        assert!(err.contains("未处于等待"), "{err}");
+
+        // 4) 标识不符 → 拒绝且状态不变
+        write_wait(
+            &session,
+            &WaitState::waiting(&WaitMarker::new("w2"), "t", "c2"),
+        )
+        .expect("写等待文件");
+        let err = app.deliver("w1", "错的", &commander).unwrap_err();
+        assert!(err.contains("标识不符"), "{err}");
+        assert_eq!(
+            read_wait(&session).map(|s| s.wait_id),
+            Some("w2".to_string()),
+            "拒绝后状态不变"
+        );
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 交付幂等恢复（design D4）：已注入→只清账；未注入→用存下的原文重注；
+    /// transcript 读不到→保守重注（重注比丢反馈安全）。
+    #[test]
+    fn recover_pending_delivery_is_idempotent() {
+        use crate::wait::{
+            WaitMarker, WaitStatus, WaitState, feedback_message, read_wait, write_wait,
+        };
+
+        let (client, dir, log) = selector_fake_pi("recover");
+        let commander = client.command_sender();
+        let session = dir.join("s.jsonl");
+        let message = feedback_message("w1", "已处理");
+
+        /// 构造一个 `delivering` 状态（含注入原文）。
+        fn delivering(msg: &str) -> WaitState {
+            let mut st = WaitState::waiting(&WaitMarker::new("w1"), "test_wait", "c1");
+            st.status = WaitStatus::Delivering;
+            st.message = Some(msg.to_string());
+            st
+        }
+
+        let mut app = App::new();
+        app.note_session_file(&serde_json::json!({
+            "sessionFile": session.to_string_lossy()
+        }));
+
+        // 分支 A：transcript 已含该消息 → 只清账，不重复注入
+        write_wait(&session, &delivering(&message)).expect("写交付意向");
+        std::fs::write(&session, format!("{{\"type\":\"user\",\"message\":\"{message}\"}}\n"))
+            .expect("写 transcript");
+        let out = app
+            .recover_pending_delivery(&commander)
+            .expect("恢复成功");
+        assert_eq!(out, None, "已注入过 → 不重注");
+        assert!(read_wait(&session).is_none(), "清账完成");
+        let log_now = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(!log_now.contains(&message), "不得重复注入");
+        assert_eq!(app.wait, None, "等待随之清除");
+
+        // 分支 B：transcript 未含 → 用存下的原文重注
+        write_wait(&session, &delivering(&message)).expect("写交付意向");
+        std::fs::write(&session, "{\"type\":\"session\"}\n").expect("写 transcript");
+        let out = app
+            .recover_pending_delivery(&commander)
+            .expect("恢复成功");
+        assert!(out.is_some(), "未注入 → 重注");
+        assert!(read_wait(&session).is_none(), "重注后清账");
+        let sent = read_log_until(&log, &message, 2000).expect("应重注原文");
+        assert!(
+            sent.contains(r#""streamingBehavior":"followUp""#),
+            "重注同样带 followUp: {sent}"
+        );
+
+        // 分支 C：transcript 读不到（会话文件不存在）→ 保守重注
+        std::fs::remove_file(&session).expect("删会话文件");
+        write_wait(&session, &delivering(&message)).expect("写交付意向");
+        let out = app
+            .recover_pending_delivery(&commander)
+            .expect("恢复成功");
+        assert!(out.is_some(), "读不到 transcript → 保守重注");
+        assert!(read_wait(&session).is_none());
+
+        // waiting 状态（交付尚未开始）→ 不动
+        let waiting = WaitState::waiting(&WaitMarker::new("w9"), "t", "c9");
+        write_wait(&session, &waiting).expect("写等待状态");
+        let out = app
+            .recover_pending_delivery(&commander)
+            .expect("恢复成功");
+        assert_eq!(out, None, "waiting 不是待补齐的交付");
+        assert!(read_wait(&session).is_some(), "等待原样保留");
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 等待闸门白名单（纯函数）：只放行滚动与退出/中止。
+    #[test]
+    fn wait_gate_whitelist_is_scroll_and_exit_only() {
+        let allowed = [
+            KeyIntent::Quit,
+            KeyIntent::ExitIfEmpty,
+            KeyIntent::Abort,
+            KeyIntent::ScrollPage(1),
+            KeyIntent::ScrollPage(-1),
+            KeyIntent::ScrollHalfPage(1),
+            KeyIntent::JumpPrompt(-1),
+            KeyIntent::ScrollTop,
+            KeyIntent::ScrollBottom,
+        ];
+        for intent in allowed {
+            assert!(App::wait_gate_allows(intent, true), "{intent:?} 应放行");
+        }
+        // ctrl+d 非空输入 = 删字符（属编辑）→ 拦
+        assert!(
+            !App::wait_gate_allows(KeyIntent::ExitIfEmpty, false),
+            "非空 ctrl+d 应拦截"
+        );
+        let blocked = [
+            KeyIntent::Edit,
+            KeyIntent::Submit,
+            KeyIntent::SendFollowUp,
+            KeyIntent::Newline,
+            KeyIntent::ForcePath,
+            KeyIntent::OpenModelSelect,
+            KeyIntent::OpenThinkingSelect,
+            KeyIntent::CycleModelNext,
+            KeyIntent::CycleThinking,
+            KeyIntent::ToggleThinking,
+            KeyIntent::ToggleTools,
+            KeyIntent::Dequeue,
+            KeyIntent::ExternalEditor,
+            KeyIntent::CopyMessage,
+            KeyIntent::PasteClipboard,
+            KeyIntent::Ignore, // 双击 Esc 开树/分支入口的必经意图
+        ];
+        for intent in blocked {
+            assert!(!App::wait_gate_allows(intent, true), "{intent:?} 应拦截");
+        }
+    }
+
+    /// 等待闸门（Q1=c 全禁）：编辑/提交/斜杠/浮层入口被拦并给黄条说明；
+    /// 滚动与 ctrl+c、ctrl+d 退出照常；Esc（双击开树）被拦。
+    #[test]
+    fn wait_gate_blocks_input_but_allows_scroll_and_exit() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use crate::wait::{WaitMarker, WaitState, write_wait};
+
+        let (client, dir, log) = selector_fake_pi("waitgate");
+        let commander = client.command_sender();
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        let mut app = App::new();
+        let session = dir.join("s.jsonl");
+        write_wait(
+            &session,
+            &WaitState::waiting(&WaitMarker::new("w1"), "test_wait", "c1"),
+        )
+        .expect("写等待文件");
+        app.note_session_file(&serde_json::json!({
+            "sessionFile": session.to_string_lossy()
+        }));
+        assert!(app.wait.is_some(), "前置：处于等待");
+
+        let k = |code, mods| KeyEvent::new(code, mods);
+        let prompt_sent = || {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            text.contains(r#""type":"prompt""#) || text.contains("set_model")
+        };
+
+        // 1) 编辑：字符键（`inject_text` 逐字符转的正是这种事件）→ 输入不变 + 黄条
+        app.editor.replace("原有文本");
+        app.handle_key(
+            k(KeyCode::Char('a'), KeyModifiers::NONE),
+            &commander,
+            &tx,
+        );
+        assert_eq!(app.editor.text(), "原有文本", "编辑被拦、输入不清空");
+        let notice = app.notice.clone().expect("应给等待说明");
+        assert!(notice.0.contains("等待反馈中"), "{}", notice.0);
+        assert_eq!(notice.1, Color::Yellow, "黄条说明");
+
+        // 2) 提交与斜杠命令：均不发命令
+        app.handle_key(k(KeyCode::Enter, KeyModifiers::NONE), &commander, &tx);
+        app.editor.replace("/model");
+        app.handle_key(k(KeyCode::Enter, KeyModifiers::NONE), &commander, &tx);
+        // 3) 浮层入口 ctrl+l（OpenModelSelect）与双击 Esc（开树）
+        app.handle_key(
+            k(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            &commander,
+            &tx,
+        );
+        app.handle_key(k(KeyCode::Esc, KeyModifiers::NONE), &commander, &tx);
+        app.handle_key(k(KeyCode::Esc, KeyModifiers::NONE), &commander, &tx);
+        assert!(app.overlay.is_none(), "浮层/会话树均不打开");
+        assert!(!prompt_sent(), "无任何命令发出");
+        let sent = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(!sent.contains("set_model"), "斜杠命令未发出: {sent}");
+
+        // 4) 滚动放行（不产生拦截提示）
+        app.notice = None;
+        app.handle_key(k(KeyCode::PageUp, KeyModifiers::NONE), &commander, &tx);
+        assert!(app.notice.is_none(), "滚动不被拦");
+        app.notice = None;
+        app.handle_key(
+            k(KeyCode::Home, KeyModifiers::CONTROL),
+            &commander,
+            &tx,
+        );
+        assert!(app.notice.is_none(), "顶/底跳转不被拦");
+
+        // 4b) 非空 ctrl+d = 删字符（属编辑）→ 拦，仅空输入的退出放行
+        app.editor.replace("keepme");
+        app.handle_key(
+            k(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &commander,
+            &tx,
+        );
+        assert_eq!(app.editor.text(), "keepme", "非空 ctrl+d 不得删字符");
+
+        // 5) ctrl+c 单击清空输入（退出通路可用）
+        app.editor.replace("abc");
+        app.handle_key(
+            k(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &commander,
+            &tx,
+        );
+        assert_eq!(app.editor.text(), "", "ctrl+c 单击照常清空");
+        assert!(!app.should_quit, "单击不退出");
+
+        // 6) 空输入 ctrl+d 退出
+        app.handle_key(
+            k(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &commander,
+            &tx,
+        );
+        assert!(app.should_quit, "空输入 ctrl+d 照常退出");
+        assert!(!prompt_sent(), "全程未发命令");
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

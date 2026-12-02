@@ -28,6 +28,9 @@ pub struct ViewUi<'a> {
     pub notice: Option<(&'a str, Color)>,
     /// setStatus 的状态行附加文本。
     pub status_text: Option<&'a str>,
+    /// 等待标识（`add-session-wait`）：`Some` = 会话处于等待，状态行 phase
+    /// 段改显 `◐ waiting <id>`（空闲时；流式仍显 streaming）。
+    pub wait_id: Option<&'a str>,
     /// setWidget 的编辑器上方行（空切片=隐藏）。
     pub widget_lines: &'a [String],
     /// thinking/工具展开偏好。
@@ -128,12 +131,14 @@ pub fn render(
     }
     // 浮层打开时隐藏终端光标（避免光标漂在浮层上）
     let editor_ui = ViewUi {
+        wait_id: None,
         input_cursor: if ui.overlay.is_some() {
             None
         } else {
             ui.input_cursor
         },
         ..ViewUi {
+            wait_id: None,
             input: ui.input,
             input_lines: ui.input_lines,
             input_cursor: ui.input_cursor,
@@ -318,13 +323,18 @@ fn usage_spans(usage: &Usage) -> Vec<Span<'static>> {
 ///       渲染端裁剪。
 pub(crate) fn header_line(
     state: &SessionState,
+    wait_id: Option<&str>,
     notice: Option<(&str, Color)>,
     status_text: Option<&str>,
     width: u16,
 ) -> Line<'static> {
+    // 等待 ⊥ 相位（design D7）：流式优先显示流式，空闲才轮到等待标识。
     let (phase_label, color) = match state.phase {
-        Phase::Streaming => ("● streaming", Color::Yellow),
-        Phase::Idle => ("○ idle", Color::Green),
+        Phase::Streaming => ("● streaming".to_string(), Color::Yellow),
+        Phase::Idle => match wait_id {
+            Some(id) => (format!("◐ waiting {id}"), Color::Yellow),
+            None => ("○ idle".to_string(), Color::Green),
+        },
     };
     let mut spans = vec![
         Span::styled(phase_label, Style::default().fg(color).add_modifier(Modifier::BOLD)),
@@ -376,7 +386,7 @@ pub(crate) fn header_line(
 ///       notice — 瞬时提示（可空）
 /// 输出: 无返回值；副作用为向帧写入状态行（内容由 [`header_line`] 装配）
 fn render_header(frame: &mut Frame, area: ratatui::layout::Rect, state: &SessionState, ui: &ViewUi<'_>) {
-    let line = header_line(state, ui.notice, ui.status_text, area.width);
+    let line = header_line(state, ui.wait_id, ui.notice, ui.status_text, area.width);
     frame.render_widget(Paragraph::new(line), area);
 }
 
@@ -786,6 +796,7 @@ mod tests {
         let line = header_line(
             &state,
             None,
+            None,
             Some("\x1b[38;2;0;255;136m25.0 tok/s\x1b[0m"),
             120,
         );
@@ -815,13 +826,13 @@ mod tests {
         let long_esc = "\x1b[38;2;100;100;100m\u{1b}[2m";
         let status = format!("{long_esc}ok\x1b[0m");
         // width 紧到状态段只剩 8 列：仍应完整显示 "ok" 且无省略标记。
-        let used = header_line(&state, None, None, 100)
+        let used = header_line(&state, None, None, None, 100)
             .spans
             .iter()
             .map(|s| s.width())
             .sum::<usize>();
         let width = (used + 8) as u16;
-        let line = header_line(&state, None, Some(&status), width);
+        let line = header_line(&state, None, None, Some(&status), width);
         let visible = header_visible(&line);
         assert!(visible.contains("ok"), "{visible}");
         assert!(!visible.contains('…'), "可见文本未超宽不应截断: {visible}");
@@ -829,7 +840,7 @@ mod tests {
         // 超宽：截断发生在可见文本上，省略标记落在可见文本尾部。
         let long = "x".repeat(80);
         let status = format!("\x1b[38;2;0;255;136m{long}\x1b[0m");
-        let line = header_line(&state, None, Some(&status), width);
+        let line = header_line(&state, None, None, Some(&status), width);
         let visible = header_visible(&line);
         assert!(visible.contains('…'), "超宽应有省略标记: {visible}");
         let status_part = visible.split("cost").last().unwrap_or(&visible);
@@ -844,7 +855,7 @@ mod tests {
     #[test]
     fn header_status_zwsp_not_counted() {
         let state = SessionState::new();
-        let line = header_line(&state, None, Some("a\u{200b}b"), 120);
+        let line = header_line(&state, None, None, Some("a\u{200b}b"), 120);
         let visible = header_visible(&line);
         assert!(visible.contains("ab"), "{visible}");
         assert!(!visible.contains('\u{200b}'), "ZWSP 被剔除: {visible:?}");
@@ -856,6 +867,43 @@ mod tests {
             .map(|s| s.width())
             .sum();
         assert!(ab_width >= 2, "{ab_width}");
+    }
+
+    /// 状态行等待标识（add-session-wait 4.3）：三种相位/等待组合——
+    /// 空闲无等待、空闲等待中、流式（等待不掩盖相位区分）。
+    #[test]
+    fn header_line_shows_wait_only_when_idle() {
+        let mut state = SessionState::new();
+
+        // 1) 空闲无等待 → 照旧 ○ idle
+        state.phase = Phase::Idle;
+        let line = header_line(&state, None, None, None, 120);
+        let visible = header_visible(&line);
+        assert!(visible.contains("○ idle"), "{visible}");
+        assert!(!visible.contains("waiting"), "无等待不得出现 waiting: {visible}");
+
+        // 2) 空闲且等待 → ◐ waiting <id>（黄、加粗），取代 idle
+        let line = header_line(&state, Some("t-42"), None, None, 120);
+        let visible = header_visible(&line);
+        assert!(visible.contains("◐ waiting t-42"), "{visible}");
+        assert!(!visible.contains("○ idle"), "等待取代 idle: {visible}");
+        assert_eq!(
+            line.spans[0].style.fg,
+            Some(Color::Yellow),
+            "等待标识为黄"
+        );
+        assert!(
+            line.spans[0].style.add_modifier.contains(Modifier::BOLD),
+            "与既有 phase 段同样加粗"
+        );
+
+        // 3) 流式优先：等待已置位仍显 streaming（spec: 不掩盖相位区分）
+        state.phase = Phase::Streaming;
+        let line = header_line(&state, Some("t-42"), None, None, 120);
+        let visible = header_visible(&line);
+        assert!(visible.contains("● streaming"), "{visible}");
+        assert!(!visible.contains("waiting"), "流式时等待不显示: {visible}");
+        assert_eq!(line.spans[0].style.fg, Some(Color::Yellow));
     }
 
     #[test]
@@ -922,6 +970,7 @@ mod render_tests {
         terminal
             .draw(|frame| {
                 let ui = ViewUi {
+                    wait_id: None,
                     input,
                     ..ViewUi::default()
                 };
@@ -973,6 +1022,7 @@ mod render_tests {
             terminal
                 .draw(|frame| {
                     let ui = ViewUi {
+                        wait_id: None,
                         input: "",
                         scroll,
                         ..ViewUi::default()
@@ -1045,6 +1095,7 @@ mod render_tests {
         terminal
             .draw(|frame| {
                 let ui = ViewUi {
+                    wait_id: None,
                     input: "",
                     ..ViewUi::default()
                 };
@@ -1103,6 +1154,7 @@ mod render_tests {
         terminal
             .draw(|frame| {
                 let ui = ViewUi {
+                    wait_id: None,
                     input: "",
                     tool_expanded: Some(&map),
                     ..ViewUi::default()
@@ -1147,6 +1199,7 @@ mod render_tests {
         terminal
             .draw(|frame| {
                 let ui = ViewUi {
+                    wait_id: None,
                     input: "",
                     thinking_overrides: Some(&map),
                     ..ViewUi::default()
@@ -1191,6 +1244,7 @@ mod render_tests {
         terminal
             .draw(|frame| {
                 let ui = ViewUi {
+                    wait_id: None,
                     input: "",
                     scrollbar: Some(ScrollbarOverlay { hovered: false }),
                     ..ViewUi::default()
@@ -1219,6 +1273,7 @@ mod render_tests {
         terminal2
             .draw(|frame| {
                 let ui = ViewUi {
+                    wait_id: None,
                     input: "",
                     scrollbar: None,
                     ..ViewUi::default()
@@ -1404,6 +1459,7 @@ mod render_tests {
             terminal
                 .draw(|frame| {
                     let ui = ViewUi {
+                        wait_id: None,
                         input: "draft",
                         overlay,
                         ..ViewUi::default()
@@ -1444,6 +1500,7 @@ mod render_tests {
         terminal
             .draw(|frame| {
                 let ui = ViewUi {
+                    wait_id: None,
                     input: "",
                     status_text: Some("status-here"),
                     widget_lines: &["widget line 1".to_string(), "widget line 2".to_string()],
@@ -1503,6 +1560,7 @@ mod render_tests {
         terminal
             .draw(|frame| {
                 let ui = ViewUi {
+                    wait_id: None,
                     input,
                     input_lines: lines,
                     input_cursor: cursor,
@@ -1733,6 +1791,7 @@ mod render_tests {
         terminal
             .draw(|frame| {
                 let ui = ViewUi {
+                    wait_id: None,
                     input: "/",
                     input_cursor: Some((0, 1)),
                     completion: Some(comp),
@@ -1842,6 +1901,7 @@ mod render_tests {
         terminal
             .draw(|frame| {
                 let ui = ViewUi {
+                    wait_id: None,
                     input: "/",
                     input_cursor: Some((0, 1)),
                     completion: Some(&comp),
@@ -1912,6 +1972,7 @@ mod render_tests {
         terminal
             .draw(|frame| {
                 let ui = ViewUi {
+                    wait_id: None,
                     input: "!echo hi",
                     input_lines: 1,
                     input_cursor: Some((0, 9)),
@@ -1930,6 +1991,7 @@ mod render_tests {
         terminal
             .draw(|frame| {
                 let ui = ViewUi {
+                    wait_id: None,
                     input: "echo hi",
                     input_lines: 1,
                     input_cursor: Some((0, 7)),

@@ -9,7 +9,7 @@
 use gpui_kit::*;
 
 use crate::gpui_agent::actor::RpcSession;
-use crate::gpui_agent::message_box::{MsgBoxRequest, test_msgbox_injection};
+use crate::gpui_agent::message_box::{MsgBoxRequest, test_tools_injection};
 use crate::gpui_agent::terminal::GPUIAgentTerminal;
 use pi_shell_rs::rpc::bridge::{BridgeConfig, prepare_launch};
 
@@ -75,7 +75,7 @@ pub fn run() {
     // 桥线程 → 本进程 UI 线程：std 通道 + 前台任务泵（GPUI 非线程安全，
     // 不能在桥线程直接摸 App/实体）。
     let (req_tx, req_rx) = std::sync::mpsc::channel::<MsgBoxRequest>();
-    let injection = test_msgbox_injection(move |req| req_tx.send(req).is_ok());
+    let injection = test_tools_injection(move |req| req_tx.send(req).is_ok());
     let bridge = match prepare_launch(injection, BridgeConfig::default()) {
         Ok(bridge) => bridge,
         Err(e) => {
@@ -85,6 +85,8 @@ pub fn run() {
     };
     // 桥服务端随进程存活（drop 即停监听）：放在 run() 栈上，闭包只借不取。
     let (args, env) = (bridge.args.clone(), bridge.env.clone());
+    // 会话句柄先取出（伴生等待文件定位），桥本体随后留栈保活。
+    let session_handle = bridge.server.session_handle();
     let _bridge = bridge.server;
 
     let session = match RpcSession::spawn_with_env(&binary, &args, None, &env) {
@@ -126,6 +128,11 @@ pub fn run() {
                 window.observe_window_appearance(crate::gpui_agent::theme::on_appearance_changed);
             cx.set_global(crate::gpui_agent::theme::AppearanceSubscription(sub));
             let terminal = cx.new(|cx| GPUIAgentTerminal::new(session, window, cx));
+            // 注册桥会话句柄：探活/切会话时 App 同步路径，桥据此写等待文件。
+            terminal.update(cx, |term, cx| {
+                term.register_session_handle(session_handle.clone());
+                let _ = cx;
+            });
             // 开窗即聚焦输入窗（后续焦点由 gpui 焦点环/点击维护）。
             terminal.read(cx).input_focus().focus(window, cx);
             // 消息框泵：std 通道 → tokio → 前台任务逐条显示（与组件回报泵同法）。
@@ -164,9 +171,8 @@ fn spawn_message_box_pump(
     });
     cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
         while let Some(req) = async_rx.recv().await {
-            let MsgBoxRequest { text, done } = req;
             let shown = weak
-                .update(cx, |term, cx| term.show_message_box(text, done, cx))
+                .update(cx, |term, cx| term.show_message_box(req, cx))
                 .is_ok();
             if !shown {
                 // 组件已释放：让阻塞中的 executor 得到结果而不是永久等待。

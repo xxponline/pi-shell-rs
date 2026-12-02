@@ -199,6 +199,40 @@ label（条目名；`/` 菜单中 value==label 视觉不变）。
 
 流式期间按 q **不会**退出（会作为文本进入输入框），与 pi 的"esc 中断优先"语义一致。
 
+## 等待反馈状态（session-wait）
+
+工具结果携带等待标记后，会话进入**等待反馈**状态（业务用 ticket 换反馈的
+场景）。等待与空闲/流式**正交**，状态落在会话旁的伴生文件
+`<会话名>.wait.json`（pi 与本仓的会话列举都只认 `.jsonl`，该文件两边都看不见）。
+
+**外观**
+
+- 状态行 phase 段：空闲且等待时显示黄色 `◐ waiting <等待标识>`（取代
+  `○ idle`）；**流式时仍显示 `● streaming`**，等待不掩盖相位区分。
+- 黄条提示（每次被拦按键刷新）：
+  `等待反馈中（<等待标识>）：输入已禁用，滚动/退出仍可用`。
+
+**禁入范围**（等待期间全禁，只放行白名单）
+
+| 放行 | 拦截 |
+|---|---|
+| 消息区滚动：PageUp/PageDown、Shift+PageUp/Down 半页、Ctrl+↑/↓ 提示跳转、Ctrl+Home/End 顶底 | 字符编辑、退格、方向键/Home/End 光标移动、粘贴 |
+| 退出：`Ctrl+C` 双击、**空输入** `Ctrl+D` | 提交：Enter / Alt+Enter、Shift+Enter 换行 |
+| 中止生成：流式 `Esc` | 斜杠命令（`/...` 不发送）、`Ctrl+L` 模型选择器等浮层/选择器入口 |
+| 鼠标滚轮与选区（指针事件不经按键闸门） | 补全菜单、`Tab` 路径补全、双击 `Esc` 开会话树/分支入口 |
+
+细节：
+
+- 被拦截时**输入框内容保留不清空**，且不发出任何 RPC 命令。
+- `Ctrl+D` 仅**空输入**时放行（退出）；输入非空时它是删字符，属编辑，同样拦截。
+- 双击 `Esc` 在等待期一律不触发 `doubleEscapeAction`（`tree`/`fork`/`none`
+  均不打开入口，`tree`/`fork` 给出上述黄条说明）。
+- 等待置位时会**关闭已打开的浮层与补全菜单**，避免浮层先吃掉按键导致闸门
+  够不着。
+- **终端 TUI 无交付入口**：本形态不起工具桥，进不了新等待，只可能打开一个
+  已在等待的会话——此时同样禁入并给黄条说明，关掉即可；反馈交付由有桥的
+  形态（`pi-shell-gpui` 窗口 / 嵌入 `EmbeddedApp::deliver`）完成。
+
 ## 与原生 pi 的已知差异
 
 - **不支持的 markdown**：表格按原文纯文本显示；LaTeX/mermaid 不渲染
@@ -340,7 +374,7 @@ executor）；standalone 终端 TUI 保持零装配——命令行只有 `--mode
 | 形态 | 是否注入 | 谁提供工具 |
 |---|---|---|
 | 终端 TUI（`cargo run`） | 否 | —（命令行只有 `--mode rpc`） |
-| standalone GPUI 窗口（`cargo run --features gpui-support --bin pi-shell-gpui`） | 是，注入 `test_msgbox` | `gpui_agent/message_box`（窗口层，不入核心） |
+| standalone GPUI 窗口（`cargo run --features gpui-support --bin pi-shell-gpui`） | 是，注入 `test_msgbox` + `test_wait` | `gpui_agent/message_box`（窗口层，不入核心） |
 | 嵌入（`EmbeddedApp`） | 看上游 | 上游 `EmbedConfig.tools` |
 
 GPUI 窗口自检：启动后 12s 内 stderr 若没有
@@ -371,6 +405,57 @@ cargo test --test tool_bridge_live -- --ignored --nocapture
 4. 若 5 秒内桥没被连上，宿主 stderr 会出现
    `工具桥握手超时（5.0s）：pi 侧扩展未连接，本会话注入工具将缺席`，
    会话其余功能不受影响。
+
+## 等待反馈（session-wait）GPUI 冒烟步骤
+
+前置：`pi` 已登录 + 可用模型（会真实调用一次模型）。
+
+```bash
+cargo run --features gpui-support --bin pi-shell-gpui
+```
+
+**链路 A：调用 → 禁入 → 点掉 → 模型续跑**
+
+1. 输入「调用 `test_wait`，text 填“等你确认”，feedback 填“已确认”」回车。
+2. 等待出现（约 1–3s）：状态行 phase 段变为黄色 `◐ waiting <等待标识>`、
+   输入区变禁用态（1px 边框 + `等待反馈中…` 占位）、弹出消息框；
+   此时敲字/回车/`/` 命令均无效，并出现黄条
+   `等待反馈中（<id>）：输入已禁用，滚动/退出仍可用`；
+   PageUp/Down、Ctrl+Home/End 与 `Ctrl+C` 双击、空输入 `Ctrl+D` 仍可用。
+3. 在消息框上按 Enter 或 Esc → 框关闭，状态行出现绿色
+   `反馈已交付（<id>），模型继续`，模型收到 `[反馈 <id>] 已确认` 并继续生成，
+   输入恢复可编辑。
+4. 旁证：`ls ~/.pi/agent/sessions/**/` 下同名的 `*.wait.json` 在交付后消失。
+
+**链路 B：离线 → 恢复 → 交付（关窗重开的恢复路径）**
+
+1. 走完链路 A 的第 1 步、**在消息框未关时直接关窗**（等待文件保留，
+   `status: waiting`）。
+2. 重开 `pi-shell-gpui`，用 `/resume` 选回刚才那个等待中的会话。
+   ⚠️ 窗口每次启动都是**新会话**（不带 `--continue`，pi 走
+   `SessionManager.create`），不会自动续上——这是已知行为，不是链路故障。
+3. 切回后即复现：状态行 `◐ waiting <id>`、输入禁用、**自动弹出同一个消息框**
+   （会话切换也会补框，不只启动时——`maybe_replay_wait_box`）。
+4. 点掉 → 与链路 A 第 3 步相同：注入 `[反馈 <id>] …`、清等待、模型续跑。
+
+> 终端 TUI 打开一个已在等待的会话只会**禁入 + 黄条说明**（不起桥、没有
+> 交付入口）；交付请用 GPUI 窗口或嵌入形态的 `EmbeddedApp::deliver`。
+> 其余禁入范围见上文「等待反馈状态（session-wait）」。
+
+**实测记录**（本机 `pi` 已登录 + `MiMo-V2.6-Flash`，2026-12-02）
+
+| 验证 | 方式 | 结果 |
+|---|---|---|
+| 窗口启动 + 桥握手 | `timeout 14 ./target/debug/pi-shell-gpui` | stderr 空、无 `工具桥握手超时` |
+| 链路 A（调用→落盘→查询→交付→续跑） | `cargo test --features gpui-support --test session_wait_live -- --ignored --nocapture` 的 `live_wait_marker_then_deliver_continues` | **通过（5.9s）**：模型调 `test_wait` → executor `Tock 0.0s` 非阻塞返回 → `is_wait()` 拿到 `w-*`（载荷含 text/feedback）→ `deliver` 后等待清除、二次交付被拒 → 会话出现 `[反馈 w-*] 已确认` → 模型回「已收到反馈：已确认。」→ 回到 `○ idle` |
+| 链路 B（离线→启动→交付） | 同上 `live_wait_survives_restart_then_delivers` | **通过（8.3s）**：等待中关进程 → `--continue` 重开 → 同一 `wait_id` 与载荷恢复 → 交付清账、注入入会话 |
+| `terminate` 收束（Q1：省掉工具后那轮生成） | 对比 live 会话 transcript 里 `test_wait` 的 toolResult 之后那一条 | **通过**：改前 `toolResult → assistant「已调用 test_wait，进入等待状态…」`；改后 `toolResult → user「[反馈 …]」`，**中间再无 assistant 生成**，会话直接进等待 |
+| 手工 GUI 验证（task 7.2） | 用户在 `pi-shell-gpui` 窗口按上列链路 A/B 步骤实测 | **通过（用户确认跑通）**；附带发现：`cargo run … --continue` 透传不可用（cargo 需 `--`，且本二进制不读 argv），回等待会话走窗口内 `/resume` |
+| 状态行/输入区/消息框视觉 | 无头渲染单测 | `wait_status_label_keeps_single_line`、`wait_disables_input_area`、`closing_wait_box_delivers_feedback`、`recovered_wait_box_only_for_test_wait_source` 全绿 |
+
+上述用例默认 `#[ignore]`（会真实调模型），手动复跑用文首那条命令。
+GUI 上的肉眼确认（状态行变黄、输入置灰、关框瞬间）仍建议按链路 A/B
+步骤过一遍。
 
 ## 排查
 

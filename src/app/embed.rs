@@ -59,6 +59,9 @@ pub struct EmbeddedApp {
     size: Arc<Mutex<Size>>,
     running: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// 当前会话文件的共享句柄（与工具桥或 App 同一份；`is_wait` 据此定位
+    /// 伴生等待文件——`add-session-wait` design D2/D6）。
+    session_handle: std::sync::Arc<std::sync::RwLock<Option<PathBuf>>>,
 }
 
 impl EmbeddedApp {
@@ -104,6 +107,13 @@ impl EmbeddedApp {
         if let Some(theme) = config.theme {
             app.set_theme(theme);
         }
+        // 会话句柄：有桥则复用桥的（桥据此写伴生等待文件），无桥则自建
+        //（仅查询用）；App 在探活与切会话时同步路径，宿主与桥读同一份真相。
+        let session_handle = match &bridge {
+            Some(b) => b.server.session_handle(),
+            None => std::sync::Arc::new(std::sync::RwLock::new(None)),
+        };
+        app.set_session_handle(session_handle.clone());
 
         // 探活（spec: 启动即建立会话状态；失败则杀掉子进程返回 Err）
         match client.send_command(
@@ -113,10 +123,11 @@ impl EmbeddedApp {
         ) {
             Ok(data) => {
                 app.state.apply_get_state(&data);
-                app.session_file = data
-                    .get("sessionFile")
-                    .and_then(|f| f.as_str())
-                    .map(String::from);
+                app.note_session_file(&data);
+                // 启动补齐中断的交付（write-ahead 幂等恢复，design D4）。
+                if let Err(e) = app.recover_pending_delivery(&client.command_sender()) {
+                    eprintln!("反馈补发失败: {e}");
+                }
             }
             Err(e) => {
                 client.shutdown();
@@ -160,6 +171,7 @@ impl EmbeddedApp {
             size,
             running,
             thread: Mutex::new(Some(thread)),
+            session_handle,
         })
     }
 
@@ -213,6 +225,44 @@ impl EmbeddedApp {
     /// 会话线程是否仍在运行（false = pi 已退出或已关闭；spec: `exited` 徽章）。
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
+    }
+
+    /// 查询当前会话的等待状态（业务轮询面；读伴生文件，不改变任何状态）。
+    ///
+    /// 输入: 无（读共享会话句柄 + 伴生等待文件）
+    /// 输出: `Some(`[`WaitState`]`)` = 处于等待（含等待标识与载荷）；
+    ///       未等待 / 无会话 / 文件缺失损坏 → `None`
+    pub fn is_wait(&self) -> Option<crate::wait::WaitState> {
+        let path = {
+            let guard = self
+                .session_handle
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        }?;
+        crate::wait::read_wait(&path)
+    }
+
+    /// 交付反馈（业务侧唯一入口）：经事件循环在 App 上执行校验 → 注入 → 清账。
+    ///
+    /// 输入: wait_id — 期望交付的等待标识（与当前不符即拒绝）；body — 反馈正文
+    /// 输出: `Ok(`[`DeliverOutcome`]`)`；校验失败/注入失败返回 `Err` 且等待不变；
+    ///       阻塞至主线程处理完（或事件循环已退出）
+    pub fn deliver(
+        &self,
+        wait_id: &str,
+        body: &str,
+    ) -> Result<crate::wait::DeliverOutcome, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.keys
+            .send(UiEvent::Deliver {
+                wait_id: wait_id.to_string(),
+                body: body.to_string(),
+                reply: tx,
+            })
+            .map_err(|_| "事件循环已退出，无法交付".to_string())?;
+        rx.recv()
+            .unwrap_or_else(|_| Err("事件循环已退出，无法交付".to_string()))
     }
 
     /// 关闭会话：请求退出事件循环并等待线程结束（线程侧杀 pi 子进程）。
@@ -632,6 +682,7 @@ process.stdin.on("data", (chunk) => {
             size,
             running: Arc::new(AtomicBool::new(true)),
             thread: Mutex::new(None),
+            session_handle: std::sync::Arc::new(std::sync::RwLock::new(None)),
         };
 
         app.inject_wheel(-3);
@@ -686,6 +737,7 @@ process.stdin.on("data", (chunk) => {
             size,
             running: Arc::new(AtomicBool::new(true)),
             thread: Mutex::new(None),
+            session_handle: std::sync::Arc::new(std::sync::RwLock::new(None)),
         };
 
         let injected = crate::app::theme::TuiTheme {
@@ -698,5 +750,110 @@ process.stdin.on("data", (chunk) => {
             UiEvent::Theme(t) => assert_eq!(t, injected, "配色载荷原样透传"),
             other => panic!("期望 Theme, 得到 {other:?}"),
         }
+    }
+
+    /// embed 等待面（spec「上层业务可查询」「交付反馈并重新进入对话」）：
+    /// 查询幂等不改状态；交付失败返回错误且状态不变；成功后清账。
+    #[test]
+    fn is_wait_queries_and_deliver_keeps_state_on_failure() {
+        use crate::wait::{DeliverOutcome, WaitMarker, WaitState, read_wait, wait_file_path,
+            write_wait,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "embed-wait-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("建临时目录");
+        let session = dir.join("s.jsonl");
+        let log = dir.join("recv.log");
+
+        // 假 pi：get_state 回 sessionFile，其余回 success；请求全部落日志。
+        let script = r#"#!/bin/sh
+log="__LOG__"
+session="__SESSION__"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$log"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *get_state*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"sessionFile":"%s"}}\n' "$id" "$session" ;;
+    *)
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id" ;;
+  esac
+done
+"#
+            .replace("__LOG__", &log.display().to_string())
+            .replace("__SESSION__", &session.display().to_string());
+        let stub = dir.join("fake-pi.sh");
+        fs::write(&stub, script).expect("写假 pi");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let app = EmbeddedApp::spawn(EmbedConfig {
+            pi_bin: Some(stub.to_string_lossy().into_owned()),
+            cwd: Some(dir.clone()),
+            cols: 40,
+            rows: 10,
+            ..Default::default()
+        })
+        .expect("embed spawn");
+
+        // 置位等待（探活已把 sessionFile 同步进共享句柄）
+        write_wait(
+            &session,
+            &WaitState::waiting(&WaitMarker::new("w1"), "test_wait", "c1"),
+        )
+        .expect("写等待文件");
+
+        // 查询：幂等且不改变状态
+        let first = app.is_wait().expect("应查到等待");
+        assert_eq!(first.wait_id, "w1");
+        assert_eq!(first.payload, serde_json::Value::Null);
+        let before = fs::read_to_string(wait_file_path(&session)).expect("读等待文件");
+        let second = app.is_wait().expect("再次查询");
+        assert_eq!(first, second, "查询幂等");
+        let after = fs::read_to_string(wait_file_path(&session)).expect("读等待文件");
+        assert_eq!(before, after, "查询不改变状态");
+
+        // 交付失败（标识不符）→ Err 且状态不变
+        let err = app.deliver("w9", "错的").unwrap_err();
+        assert!(err.contains("标识不符"), "{err}");
+        assert_eq!(
+            app.is_wait().map(|s| s.wait_id),
+            Some("w1".to_string()),
+            "失败后仍处于等待"
+        );
+        let after_fail = fs::read_to_string(wait_file_path(&session)).expect("读等待文件");
+        assert_eq!(before, after_fail, "失败不改文件");
+
+        // 交付成功 → 注入 + 清账 + 输入解禁
+        let outcome = app.deliver("w1", "处理完毕").expect("交付成功");
+        assert_eq!(outcome, DeliverOutcome::Handled, "假 pi 未给 disposition");
+        assert!(app.is_wait().is_none(), "交付后等待清除");
+        assert!(read_wait(&session).is_none(), "伴生文件已删");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            if text.contains("[反馈 w1] 处理完毕") {
+                assert!(
+                    text.contains(r#""streamingBehavior":"followUp""#),
+                    "必须带 followUp: {text}"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "反馈未发出: {text}");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        app.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -269,12 +269,53 @@ mod palette {
 
 
 /// 输入区边框宽度规则（spec: 输入区简约边框 MODIFIED——常态 1px、聚焦加粗
-/// 2px；两模式同规，纯逻辑无 TTY 可测）。
+/// 2px；两模式同规，纯逻辑无 TTY 可测）。等待期（`add-session-wait` 5.2）
+/// 不呈现可输入外观，故恒为 1px。
 ///
-/// 输入: focused — 输入区当前焦点态；
+/// 输入: focused — 输入区当前焦点态；wait_active — 会话是否处于等待；
 /// 输出: 边框像素宽（1 或 2）
-fn input_border_width(focused: bool) -> u16 {
-    if focused { 2 } else { 1 }
+fn input_border_width(focused: bool, wait_active: bool) -> u16 {
+    if focused && !wait_active { 2 } else { 1 }
+}
+
+/// 等待期输入区占位文本（spec: 等待期间输入区禁用态渲染）。
+const INPUT_WAIT_PLACEHOLDER: &str = "等待反馈中…";
+
+/// 由恢复出的等待状态构造待复现的消息框（`add-session-wait` 6.3）。
+///
+/// 输入: app — 探活后的 App（其 `wait` 已由伴生文件恢复）
+/// 输出: `Some(`[`MessageBoxState`]`)` = 等待由 `test_wait` 触发且可复现；
+///       无等待 / 其它工具的等待 → `None`（只禁入不弹框）。来源判定用
+///       `tool`（桥总是写入）；框文本/反馈从载荷读，缺省回退默认值
+fn wait_box_from_recovered(
+    app: &crate::app::App,
+) -> Option<crate::gpui_agent::message_box::MessageBoxState> {
+    use crate::gpui_agent::message_box::{MessageBoxState, WaitDelivery, TEST_WAIT};
+
+    let state = app.wait.as_ref()?;
+    if state.tool != TEST_WAIT {
+        return None;
+    }
+    let payload = &state.payload;
+    let text = payload
+        .get("text")
+        .and_then(|t| t.as_str())
+        .unwrap_or("等待外部反馈")
+        .to_string();
+    let feedback = payload
+        .get("feedback")
+        .and_then(|t| t.as_str())
+        .unwrap_or("已确认")
+        .to_string();
+    let (done_tx, _done_rx) = std::sync::mpsc::channel::<()>();
+    Some(MessageBoxState {
+        text,
+        done: Some(done_tx),
+        wait: Some(WaitDelivery {
+            wait_id: state.wait_id.clone(),
+            feedback,
+        }),
+    })
 }
 
 /// 测试探针：Rgba → 0xRRGGBB 打包（仅 test 构建；task2.3 帧色断言）。
@@ -387,6 +428,9 @@ pub struct GPUIAgentTerminal {
     /// standalone 窗口的测试消息框（tool-bridge `test_msgbox`）：`Some` 时
     /// 全窗接管按键（Enter/Esc 关闭）；嵌入形态不设置（上游自带 executor）。
     message_box: Option<crate::gpui_agent::message_box::MessageBoxState>,
+    /// 上一次已复现过框的等待标识（`add-session-wait` Gap B）：同一等待只
+    /// 弹一次，避免交付失败后每帧重弹把用户卡在框里；切走再切回会重新弹。
+    replayed_wait: Option<String>,
 }
 
 /// 组件侧归约状态：`App`（内含唯一 `SessionState`）+ 连接标志（与渲染解耦，可离线回放测试）。
@@ -549,10 +593,12 @@ impl GPUIAgentTerminal {
         state.app.state.apply_get_state(probe);
         // 探活会话文件落地（fix-host-restore-entry 5.1）：宿主形态
         // /export、会话列表当前标记与删除保护依赖，与启动探活同源。
-        state.app.session_file = probe
-            .get("sessionFile")
-            .and_then(|f| f.as_str())
-            .map(String::from);
+        // note_session_file 同时把路径同步进已注册的桥句柄（有桥形态）。
+        state.app.note_session_file(probe);
+        // 启动补齐中断的交付（write-ahead 幂等恢复，design D4）。
+        if let Err(e) = state.app.recover_pending_delivery(&commander) {
+            eprintln!("反馈补发失败: {e}");
+        }
         // 内建虚拟滚动（task 5.2）：初始行数 = 打开时条目数（fresh 会话为 0，
         // 随后由渲染点对账 append/reset 追平）。
         let scroller = cx.new(|cx| {
@@ -623,6 +669,8 @@ impl GPUIAgentTerminal {
                             for ev in &batch {
                                 term.apply_ui_event(ev, cx);
                             }
+                            // 等待可能因回报事件激活（切会话/交付失败）→ 补框
+                            term.maybe_replay_wait_box(cx);
                             cx.notify();
                         })
                         .is_ok();
@@ -680,6 +728,7 @@ impl GPUIAgentTerminal {
                     let route = route_keystroke(
                         term.state.app.overlay.is_some(),
                         term.state.app.completion.open,
+                        term.state.app.wait.is_some(),
                         &keystroke,
                     );
                     // 输入历史分派（task4.1）：条件成立 → 共享（ToApp 分支
@@ -696,6 +745,12 @@ impl GPUIAgentTerminal {
                             // 滚动键（task 3.1）：直达 scroller，不碰编辑器镜像
                             // （spec：滚动键 MUST NOT 改动输入编辑器内容）。
                             term.handle_scroller_key(&keystroke, window, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        Route::Swallow => {
+                            // 等待期：丢键（不入编辑器、不上抛），只重绘。
                             cx.stop_propagation();
                             cx.notify();
                             return;
@@ -752,6 +807,9 @@ impl GPUIAgentTerminal {
                                     (&mut term.state, &term.commander, &term.ui_tx);
                                 state.reduce(event, commander, ui_tx);
                             }
+                            // 等待可能因会话事件激活（tool_execution_end 落盘）
+                            // → 补框（Gap B：切回等待会话后不能卡死无交付入口）。
+                            term.maybe_replay_wait_box(cx);
                             // 行数 + 行高对账（流式内容变高变矮要重测）。
                             term.sync_scroller(cx, true);
                             cx.notify();
@@ -768,6 +826,13 @@ impl GPUIAgentTerminal {
         // 订阅层断言由此观测；new() 测试态不接管主订阅故为 None。
         #[cfg(test)]
         let sub_rx = events;
+
+        // 等待恢复（add-session-wait 6.3）：`test_wait` 产生的等待自动复现
+        // 消息框（离线 → 启动 → 交付 可手测）；其它来源的等待只禁入不弹框。
+        let message_box = wait_box_from_recovered(&state.app);
+        let replayed_wait = message_box
+            .as_ref()
+            .and_then(|b| b.wait.as_ref().map(|w| w.wait_id.clone()));
 
         Self {
             session,
@@ -791,7 +856,8 @@ impl GPUIAgentTerminal {
             #[cfg(test)]
             sub_rx,
             timer_task: None,
-            message_box: None,
+            message_box,
+            replayed_wait,
         }
     }
 
@@ -911,35 +977,100 @@ impl GPUIAgentTerminal {
 
     /// 处理一次键击（keystroke 拦截层的纯逻辑核心，可无 TTY 单测）。
     ///
-    /// 显示测试消息框（tool-bridge `test_msgbox`，standalone 窗口专用）。
+    /// 注册工具桥的会话文件共享句柄（standalone/宿主窗口形态）。
     ///
-    /// 输入: text — 框内文本；done — 关框通知发送端（桥线程上的 executor
-    ///       阻塞等待）；cx — 实体上下文
+    /// 输入: handle — 桥侧的 `Arc<RwLock<Option<PathBuf>>>`
+    /// 输出: 无返回值；副作用为 App 立即把已落地的探活会话路径同步进去，
+    ///       此后探活/切会话都由 App 自动同步（伴生等待文件定位）
+    pub fn register_session_handle(
+        &mut self,
+        handle: std::sync::Arc<std::sync::RwLock<Option<std::path::PathBuf>>>,
+    ) {
+        self.state.app.set_session_handle(handle);
+    }
+
+    /// 显示测试消息框（tool-bridge `test_msgbox` / `test_wait`，standalone
+    /// 窗口专用）。
+    ///
+    /// 输入: req — 弹框请求（文本 + 关框通知端 + 可选交付信息）；cx — 实体上下文
     /// 输出: 无返回值；副作用为置位消息框状态并重绘（此后按键由它独占，
     ///       Enter/Esc 关闭）。已存在打开中的消息框时覆盖（只保留最新一条）
     pub(crate) fn show_message_box(
         &mut self,
-        text: String,
-        done: std::sync::mpsc::Sender<()>,
+        req: crate::gpui_agent::message_box::MsgBoxRequest,
         cx: &mut Context<Self>,
     ) {
         // 覆盖旧框：先放行旧 executor，避免其永久阻塞。
         if let Some(mut old) = self.message_box.take() {
             old.close();
         }
-        self.message_box = Some(crate::gpui_agent::message_box::MessageBoxState::new(text, done));
+        self.message_box = Some(crate::gpui_agent::message_box::MessageBoxState {
+            text: req.text,
+            done: Some(req.done),
+            wait: req.wait,
+        });
         cx.notify();
     }
 
-    /// 关闭测试消息框并放行阻塞中的 executor。
+    /// 等待激活且无框时补框（`add-session-wait` Gap B）。
     ///
-    /// 输入: cx — 实体上下文；输出: 无返回值；副作用为清空状态、发关框通知
-    ///       并重绘。未打开时为无操作（幂等）
-    pub(crate) fn dismiss_message_box(&mut self, cx: &mut Context<Self>) {
-        if let Some(mut state) = self.message_box.take() {
-            state.close();
-            cx.notify();
+    /// 功能: 读 `App.wait`，若由 `test_wait` 触发且当前没有打开的消息框，
+    ///       则复现同一消息框——覆盖**会话切换**（`/resume` 切回等待会话）
+    ///       与启动后事件驱动的等待恢复；
+    /// 幂等: 同一 `wait_id` 只弹一次（交付失败也不会每帧重弹）；等待清除后
+    ///       复位标记，切回同一等待会重新弹；
+    /// 输入: cx — 实体上下文；输出: 无返回；副作用为置位 `message_box` + 重绘
+    fn maybe_replay_wait_box(&mut self, cx: &mut Context<Self>) {
+        let Some(wait_id) = self.state.app.wait.as_ref().map(|w| w.wait_id.clone()) else {
+            self.replayed_wait = None;
+            return;
+        };
+        if self.message_box.is_some()
+            || self.replayed_wait.as_deref() == Some(wait_id.as_str())
+        {
+            return;
         }
+        let Some(state) = wait_box_from_recovered(&self.state.app) else {
+            return;
+        };
+        self.replayed_wait = Some(wait_id);
+        self.message_box = Some(state);
+        cx.notify();
+    }
+
+    /// 关闭测试消息框并放行阻塞中的 executor；`test_wait` 框同时走真实交付。
+    ///
+    /// 输入: cx — 实体上下文；输出: 无返回值；副作用为清空状态、发关框通知、
+    ///       （有交付信息时）注入 `[反馈 <id>] <正文>` 并清除等待、置绿/黄提示、
+    ///       重绘。未打开时为无操作（幂等）
+    pub(crate) fn dismiss_message_box(&mut self, cx: &mut Context<Self>) {
+        let Some(mut state) = self.message_box.take() else {
+            return;
+        };
+        let delivery = state.wait.clone();
+        state.close();
+        // test_wait：关框 = 业务交付（与 EmbeddedApp::deliver 同一入口）。
+        if let Some(d) = delivery {
+            match self
+                .state
+                .app
+                .deliver(&d.wait_id, &d.feedback, &self.commander)
+            {
+                Ok(_) => {
+                    self.state.app.notice = Some((
+                        format!("反馈已交付（{}），模型继续", d.wait_id),
+                        Color::Green,
+                    ));
+                }
+                Err(e) => {
+                    self.state.app.notice = Some((
+                        format!("等待反馈交付失败: {e}"),
+                        Color::Yellow,
+                    ));
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// 功能: gpui 键击 → crossterm 键事件（`input` 翻译层）→ 逐条喂
@@ -1166,6 +1297,12 @@ impl GPUIAgentTerminal {
                     Color::Yellow,
                 ));
             }
+            UiEvent::Deliver { wait_id, body, reply } => {
+                // 宿主交付反馈（embed 通道；GPUI 侧同臂保证回传不悬空）。
+                let r = self.state.app.deliver(wait_id, body, &self.commander);
+                let _ = reply.clone().send(r);
+                cx.notify();
+            }
             // P0：其余回报（浮层选择/外部编辑器/主题注入等）随后续任务接。
             _ => {}
         }
@@ -1183,6 +1320,8 @@ impl GPUIAgentTerminal {
         while let Ok(ev) = self.ui_rx.try_recv() {
             self.apply_ui_event(&ev, cx);
         }
+        // 等待可能因回报事件激活 → 补框（与生产泵同源）。
+        self.maybe_replay_wait_box(cx);
     }
 }
 
@@ -1198,6 +1337,9 @@ pub(crate) enum Route {
     /// 消息区滚动键直达内建虚拟滚动状态（design D1：滚动真相归 scroller，
     /// 不经共享 `App::scroll`，不碰输入编辑器）。
     ToScroller,
+    /// 等待期吞键（`add-session-wait`）：不入内建编辑器、不上抛共享层，
+    /// 直接 stop_propagation 丢弃（滚动与共享语义键不受影响）。
+    Swallow,
 }
 
 /// 键击路由判定（task 6.1 三区模型 + task 2.1/3.1 全键位表，纯函数可单测）。
@@ -1205,12 +1347,33 @@ pub(crate) enum Route {
 /// 功能: 按 design D1 优先序分派——浮层 → 共享语义键 → 补全菜单键（不吞
 ///       ctrl 组合）→ 滚动键 → 编辑器；
 /// 输入: overlay_open — 浮层打开（A 区全量接管）；completion_open — 补全菜单；
-///       ks — gpui 键击；
-/// 输出: [`Route::ToApp`] / [`Route::ToEditor`] / [`Route::ToScroller`]。
-pub(crate) fn route_keystroke(overlay_open: bool, completion_open: bool, ks: &Keystroke) -> Route {
+///       wait_active — 会话处于等待（`add-session-wait`）；ks — gpui 键击；
+/// 输出: [`Route::ToApp`] / [`Route::ToEditor`] / [`Route::ToScroller`] /
+///       [`Route::Swallow`]（等待期本应进编辑器的键）。
+pub(crate) fn route_keystroke(
+    overlay_open: bool,
+    completion_open: bool,
+    wait_active: bool,
+    ks: &Keystroke,
+) -> Route {
     if overlay_open {
         return Route::ToApp;
     }
+    let route = route_keystroke_inner(completion_open, ks);
+    // 等待期：交编辑器的键一律吞（否则打字绕过共享层闸门直达内建编辑器）；
+    // 滚动键与共享语义键照常分派（design D5）。
+    if wait_active && route == Route::ToEditor {
+        Route::Swallow
+    } else {
+        route
+    }
+}
+
+/// 三区路由的主体（不含等待维度，便于单测与阅读）。
+///
+/// 输入: completion_open — 补全菜单是否打开；ks — gpui 键击
+/// 输出: [`Route::ToApp`] / [`Route::ToEditor`] / [`Route::ToScroller`]
+fn route_keystroke_inner(completion_open: bool, ks: &Keystroke) -> Route {
     let ctrl = ks.modifiers.control;
     let alt = ks.modifiers.alt;
     let shift = ks.modifiers.shift;
@@ -1538,11 +1701,16 @@ impl Render for GPUIAgentTerminal {
                 // 编辑语义仍由内建编辑器自理（task 5.4）。
                 div()
                     .id("gpui-input")
+                    .relative() // 占位文本的绝对定位锚（add-session-wait 5.2）
                     .flex()
                     .flex_col()
                     .px_2()
                     .map(|b| {
-                        if input_border_width(self.focus.is_focused(window)) == 2 {
+                        if input_border_width(
+                            self.focus.is_focused(window),
+                            self.state.app.wait.is_some(),
+                        ) == 2
+                        {
                             b.border_2()
                         } else {
                             b.border_1()
@@ -1550,7 +1718,27 @@ impl Render for GPUIAgentTerminal {
                     })
                     .border_color(pal.input_border)
                     .test_support()
-                    .child(Textarea::new(&self.textarea).appearance(false)),
+                    .child(
+                        Textarea::new(&self.textarea)
+                            .appearance(false)
+                            // 等待期禁用：不接受编辑，配合路由层 Swallow 双保险
+                            .disabled(self.state.app.wait.is_some()),
+                    )
+                    // 等待且输入为空 → 占位说明（有内容时仍显示原文）
+                    .children(if self.state.app.wait.is_some()
+                        && self.textarea.read(cx).value().is_empty()
+                    {
+                        vec![div()
+                            .id("gpui-input-wait")
+                            .absolute()
+                            .left(px(8.))
+                            .top(px(4.))
+                            .text_color(to_hsla(ratatui::style::Color::Yellow))
+                            .test_text(INPUT_WAIT_PLACEHOLDER.to_string())
+                            .child(INPUT_WAIT_PLACEHOLDER)]
+                    } else {
+                        Vec::new()
+                    }),
             )
             .child(
                 // 补全菜单（输入区正下方，task 4.3）。
@@ -2643,8 +2831,9 @@ mod tests {
     //! 显式导入、不用 glob —— 避免 `gpui_kit::*` 把 `#[test]` 宏遮蔽掉
     //! （宿主仓 terminal/mod.rs 同款教训：遮蔽后宏生成的 `#[test]` 递归展开）。
     use super::{
-        Color, GPUIAgentTerminal, Keystroke, Modifiers, Route, ScrollDelta, TerminalState, UiEvent,
-        drain_pending, grid_metrics, grid_size, point, route_keystroke,
+        Color, GPUIAgentTerminal, INPUT_WAIT_PLACEHOLDER, Keystroke, Modifiers, Route, ScrollDelta,
+        TerminalState, UiEvent, drain_pending, grid_metrics, grid_size, point, route_keystroke,
+        wait_box_from_recovered,
     };
     use crate::gpui_agent::actor::RpcSession;
     use crate::rpc::ClientEvent;
@@ -2841,139 +3030,139 @@ done
         };
         // A 区：浮层打开 → 任意键全量接管
         assert_eq!(
-            route_keystroke(true, false, &k("x", false, false, false)),
+            route_keystroke(true, false, false, &k("x", false, false, false)),
             Route::ToApp
         );
         assert_eq!(
-            route_keystroke(true, false, &k("enter", false, false, false)),
+            route_keystroke(true, false, false, &k("enter", false, false, false)),
             Route::ToApp
         );
         // C 区 idle：语义键进 App，编辑键放行
         assert_eq!(
-            route_keystroke(false, false, &k("enter", false, false, false)),
+            route_keystroke(false, false, false, &k("enter", false, false, false)),
             Route::ToApp
         );
         assert_eq!(
-            route_keystroke(false, false, &k("escape", false, false, false)),
+            route_keystroke(false, false, false, &k("escape", false, false, false)),
             Route::ToApp
         );
         assert_eq!(
-            route_keystroke(false, false, &k("c", true, false, false)),
+            route_keystroke(false, false, false, &k("c", true, false, false)),
             Route::ToApp
         );
         assert_eq!(
-            route_keystroke(false, false, &k("enter", false, true, false)),
+            route_keystroke(false, false, false, &k("enter", false, true, false)),
             Route::ToEditor
         );
         assert_eq!(
-            route_keystroke(false, false, &k("a", false, false, false)),
+            route_keystroke(false, false, false, &k("a", false, false, false)),
             Route::ToEditor
         );
         // B 区：补全打开时导航键进 App，关闭时放行
         assert_eq!(
-            route_keystroke(false, true, &k("down", false, false, false)),
+            route_keystroke(false, true, false, &k("down", false, false, false)),
             Route::ToApp
         );
         assert_eq!(
-            route_keystroke(false, false, &k("down", false, false, false)),
+            route_keystroke(false, false, false, &k("down", false, false, false)),
             Route::ToEditor
         );
         // 浮层压过补全
         assert_eq!(
-            route_keystroke(true, true, &k("z", true, false, false)),
+            route_keystroke(true, true, false, &k("z", true, false, false)),
             Route::ToApp
         );
         // 打开键（task 6.3）：ctrl+l / alt+t 无论菜单状态都进 App
         assert_eq!(
-            route_keystroke(false, false, &k("l", true, false, false)),
+            route_keystroke(false, false, false, &k("l", true, false, false)),
             Route::ToApp
         );
         // 全局折叠开关（task 4.1）：ctrl+t / ctrl+o 进 App，裸 t/o 放行
         assert_eq!(
-            route_keystroke(false, false, &k("t", true, false, false)),
+            route_keystroke(false, false, false, &k("t", true, false, false)),
             Route::ToApp
         );
         assert_eq!(
-            route_keystroke(false, false, &k("o", true, false, false)),
+            route_keystroke(false, false, false, &k("o", true, false, false)),
             Route::ToApp
         );
         assert_eq!(
-            route_keystroke(false, true, &k("o", true, false, false)),
+            route_keystroke(false, true, false, &k("o", true, false, false)),
             Route::ToApp
         );
         assert_eq!(
-            route_keystroke(false, false, &k("t", false, false, false)),
+            route_keystroke(false, false, false, &k("t", false, false, false)),
             Route::ToEditor
         );
         assert_eq!(
-            route_keystroke(false, false, &k("o", false, false, false)),
+            route_keystroke(false, false, false, &k("o", false, false, false)),
             Route::ToEditor
         );
         assert_eq!(
-            route_keystroke(false, true, &k("t", false, false, true)),
+            route_keystroke(false, true, false, &k("t", false, false, true)),
             Route::ToApp
         );
         // 非打开键的 ctrl/alt 组合仍交编辑器
         assert_eq!(
-            route_keystroke(false, false, &k("l", false, false, false)),
+            route_keystroke(false, false, false, &k("l", false, false, false)),
             Route::ToEditor
         );
 
         // —— 共享键臂（task 2.1，镜像 key_intent）——
         assert_eq!(
-            route_keystroke(false, false, &k("x", true, false, false)),
+            route_keystroke(false, false, false, &k("x", true, false, false)),
             Route::ToApp,
             "ctrl+x 复制"
         );
         assert_eq!(
-            route_keystroke(false, false, &k("p", true, false, false)),
+            route_keystroke(false, false, false, &k("p", true, false, false)),
             Route::ToApp,
             "ctrl+p 模型循环"
         );
         assert_eq!(
-            route_keystroke(false, false, &k("p", true, true, false)),
+            route_keystroke(false, false, false, &k("p", true, true, false)),
             Route::ToApp,
             "ctrl+shift+p 上一个模型"
         );
         assert_eq!(
-            route_keystroke(false, false, &k("up", false, false, true)),
+            route_keystroke(false, false, false, &k("up", false, false, true)),
             Route::ToApp,
             "alt+up 取回排队"
         );
         assert_eq!(
-            route_keystroke(false, false, &k("tab", false, true, false)),
+            route_keystroke(false, false, false, &k("tab", false, true, false)),
             Route::ToApp,
             "shift+tab thinking 循环（gpui: tab+shift）"
         );
         assert_eq!(
-            route_keystroke(false, false, &k("tab", false, false, false)),
+            route_keystroke(false, false, false, &k("tab", false, false, false)),
             Route::ToApp,
             "菜单关闭 tab = 强制路径补全"
         );
 
         // —— 补全臂收紧（task 2.1）：不吞 ctrl 组合 ——
         assert_eq!(
-            route_keystroke(false, true, &k("tab", false, false, false)),
+            route_keystroke(false, true, false, &k("tab", false, false, false)),
             Route::ToApp,
             "菜单开 tab 应用候选"
         );
         assert_eq!(
-            route_keystroke(false, true, &k("pageup", false, false, false)),
+            route_keystroke(false, true, false, &k("pageup", false, false, false)),
             Route::ToApp,
             "菜单开 plain pageup = 菜单翻页"
         );
         assert_eq!(
-            route_keystroke(false, true, &k("down", true, false, false)),
+            route_keystroke(false, true, false, &k("down", true, false, false)),
             Route::ToScroller,
             "菜单开 ctrl+↓ 不进菜单臂（D1 关键收紧）"
         );
         assert_eq!(
-            route_keystroke(false, true, &k("up", true, false, false)),
+            route_keystroke(false, true, false, &k("up", true, false, false)),
             Route::ToScroller,
             "菜单开 ctrl+↑ 照常跳消息区（TUI 同语义）"
         );
         assert_eq!(
-            route_keystroke(false, true, &k("pageup", true, false, false)),
+            route_keystroke(false, true, false, &k("pageup", true, false, false)),
             Route::ToScroller,
             "菜单开 ctrl+pageup 仍滚动消息区"
         );
@@ -2981,45 +3170,82 @@ done
         // —— 滚动键臂（task 3.1 → ToScroller）——
         for key in ["pageup", "pagedown"] {
             assert_eq!(
-                route_keystroke(false, false, &k(key, false, false, false)),
+                route_keystroke(false, false, false, &k(key, false, false, false)),
                 Route::ToScroller,
                 "{key} 整页"
             );
             assert_eq!(
-                route_keystroke(false, false, &k(key, false, true, false)),
+                route_keystroke(false, false, false, &k(key, false, true, false)),
                 Route::ToScroller,
                 "{key} shift 半页"
             );
         }
         assert_eq!(
-            route_keystroke(false, false, &k("home", true, false, false)),
+            route_keystroke(false, false, false, &k("home", true, false, false)),
             Route::ToScroller,
             "ctrl+home 归顶"
         );
         assert_eq!(
-            route_keystroke(false, false, &k("end", true, false, false)),
+            route_keystroke(false, false, false, &k("end", true, false, false)),
             Route::ToScroller,
             "ctrl+end 贴底"
         );
         assert_eq!(
-            route_keystroke(false, false, &k("home", false, false, false)),
+            route_keystroke(false, false, false, &k("home", false, false, false)),
             Route::ToEditor,
             "裸 home 仍是编辑键"
         );
         assert_eq!(
-            route_keystroke(false, false, &k("up", true, false, false)),
+            route_keystroke(false, false, false, &k("up", true, false, false)),
             Route::ToScroller,
             "ctrl+↑ 消息跳转"
         );
         assert_eq!(
-            route_keystroke(false, false, &k("down", true, true, false)),
+            route_keystroke(false, false, false, &k("down", true, true, false)),
             Route::ToScroller,
             "ctrl+shift+↓ 同义"
         );
         assert_eq!(
-            route_keystroke(false, false, &k("up", false, false, false)),
+            route_keystroke(false, false, false, &k("up", false, false, false)),
             Route::ToEditor,
             "裸 up 仍归编辑器"
+        );
+
+        // 等待期（add-session-wait 5.1）：交编辑器的键一律吞，
+        // 共享语义键仍进共享层（由那边的闸门拦），滚动照常。
+        for key in ["x", "a", "backspace", "left", "up", "down"] {
+            assert_eq!(
+                route_keystroke(false, false, true, &k(key, false, false, false)),
+                Route::Swallow,
+                "等待期 {key} 应被吞"
+            );
+        }
+        for key in ["enter", "escape", "tab"] {
+            assert_eq!(
+                route_keystroke(false, false, true, &k(key, false, false, false)),
+                Route::ToApp,
+                "等待期 {key} 进共享层由闸门拦"
+            );
+        }
+        assert_eq!(
+            route_keystroke(false, false, true, &k("c", true, false, false)),
+            Route::ToApp,
+            "等待期 ctrl+c 照常进共享层（退出）"
+        );
+        assert_eq!(
+            route_keystroke(false, false, true, &k("pageup", false, false, false)),
+            Route::ToScroller,
+            "等待期滚动照常"
+        );
+        assert_eq!(
+            route_keystroke(false, false, true, &k("up", true, false, false)),
+            Route::ToScroller,
+            "等待期 ctrl+↑ 提示跳转照常"
+        );
+        // 等待 + 浮层同时成立：浮层优先（等待置位时浮层本已被关，防御性断言）
+        assert_eq!(
+            route_keystroke(true, false, true, &k("x", false, false, false)),
+            Route::ToApp
         );
     }
 
@@ -3827,15 +4053,356 @@ done
         );
     }
 
-    /// 聚焦加粗规则不变（task4.1）：常态 1px、聚焦 2px，两模式同规。
+    /// 聚焦加粗规则不变（task4.1）：常态 1px、聚焦 2px，两模式同规；
+    /// 等待期（add-session-wait 5.2）恒 1px——不呈现可输入外观。
     ///
     /// 功能: 真值表断言 + render 消费同一真源（`input_border_width`）；
     /// 输入: 无（纯函数）；
     /// 输出: 断言通过。
     #[test]
     fn input_border_width_rule_unchanged() {
-        assert_eq!(super::input_border_width(false), 1, "常态 1px");
-        assert_eq!(super::input_border_width(true), 2, "聚焦加粗 2px");
+        assert_eq!(super::input_border_width(false, false), 1, "常态 1px");
+        assert_eq!(super::input_border_width(true, false), 2, "聚焦加粗 2px");
+        assert_eq!(
+            super::input_border_width(true, true),
+            1,
+            "等待期即便聚焦也不加粗"
+        );
+        assert_eq!(super::input_border_width(false, true), 1, "等待期未聚焦 1px");
+    }
+
+    /// 等待期输入区禁用态（add-session-wait 5.2；spec: 等待期间输入区禁用态
+    /// 渲染）：等待+空输入出现占位说明，交付后消失（边框走同一真源断言）。
+    ///
+    /// 功能: 三相渲染采字比对（无等待 / 等待 / 交付后）；
+    /// 输入: 开窗测试会话；
+    /// 输出: 断言通过。
+    #[gpui_kit::test]
+    fn wait_disables_input_area(cx: &mut TestAppContext) {
+        use crate::wait::{WaitMarker, WaitState};
+
+        let (handle, term) = open_focused(cx, "wait-input-visual");
+        let frame_texts = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+            })
+            .expect("texts")
+            .iter()
+            .map(|t| t.text().to_string())
+            .collect::<Vec<_>>()
+            .join("")
+        };
+
+        // 1) 无等待：聚焦态但无占位
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render");
+        cx.run_until_parked();
+        let normal = frame_texts(cx);
+        assert!(
+            !normal.contains(INPUT_WAIT_PLACEHOLDER),
+            "无等待不应有占位: {normal}"
+        );
+
+        // 2) 等待置位（输入为空）→ 占位说明出现
+        cx.update(|cx| {
+            term.update(cx, |t, _| {
+                t.state.app.wait = Some(WaitState::waiting(
+                    &WaitMarker::new("w1"),
+                    "test_wait",
+                    "c1",
+                ));
+            });
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render");
+        cx.run_until_parked();
+        let waiting = frame_texts(cx);
+        assert!(
+            waiting.contains(INPUT_WAIT_PLACEHOLDER),
+            "等待期应有占位说明: {waiting}"
+        );
+
+        // 3) 交付完成 → 占位消失、恢复可输入外观
+        cx.update(|cx| {
+            term.update(cx, |t, _| t.state.app.wait = None);
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render");
+        cx.run_until_parked();
+        let after = frame_texts(cx);
+        assert!(
+            !after.contains(INPUT_WAIT_PLACEHOLDER),
+            "交付后占位消失: {after}"
+        );
+    }
+
+    /// 消息框模态优先于等待闸门（add-session-wait 5.4；spec: 等待期间消息框
+    /// 优先于闸门）：等待中 Enter/Esc 关框而非被吞，其余编辑键仍被闸门拦。
+    ///
+    /// 功能: 置位等待 + 开框 → Enter/Esc 关框；模态外的编辑键仍不进编辑器；
+    /// 输入: 开窗测试会话；
+    /// 输出: 断言通过。
+    #[gpui_kit::test]
+    fn message_box_modal_beats_wait_gate(cx: &mut TestAppContext) {
+        use crate::wait::{WaitMarker, WaitState};
+
+        let (handle, term) = open_focused(cx, "wait-msgbox");
+        let open_box = |cx: &mut TestAppContext, text: &str| {
+            cx.update(|cx| {
+                term.update(cx, |t, cx| {
+                    let (tx, _rx) = std::sync::mpsc::channel();
+                    t.show_message_box(
+                        crate::gpui_agent::message_box::MsgBoxRequest {
+                            text: text.to_string(),
+                            done: tx,
+                            wait: None,
+                        },
+                        cx,
+                    );
+                });
+            });
+        };
+        let box_open = |cx: &mut TestAppContext| cx.update(|cx| term.read(cx).message_box.is_some());
+
+        cx.update(|cx| {
+            term.update(cx, |t, _| {
+                t.state.app.wait = Some(WaitState::waiting(
+                    &WaitMarker::new("w1"),
+                    "test_wait",
+                    "c1",
+                ));
+            });
+        });
+
+        // 等待中开框 → Enter 关框（模态先于等待闸门）
+        open_box(cx, "等你确认");
+        assert!(box_open(cx), "前置：消息框打开");
+        cx.update_window(handle, |_, window, cx| window.press("enter", cx))
+            .expect("enter");
+        cx.run_until_parked();
+        assert!(!box_open(cx), "等待中 Enter 仍能关框（模态优先）");
+
+        // Esc 同样
+        open_box(cx, "再确认一次");
+        assert!(box_open(cx), "前置：第二个消息框打开");
+        cx.update_window(handle, |_, window, cx| window.press("escape", cx))
+            .expect("escape");
+        cx.run_until_parked();
+        assert!(!box_open(cx), "等待中 Esc 仍能关框（模态优先）");
+
+        // 对照：模态之外的编辑键仍被闸门吞（不进内建编辑器）
+        let before = editor_text(cx, &term);
+        cx.update_window(handle, |_, window, cx| window.input("z", cx))
+            .expect("input");
+        cx.run_until_parked();
+        assert_eq!(editor_text(cx, &term), before, "闸门对普通编辑键仍生效");
+    }
+
+    /// 关闭 `test_wait` 消息框走真实交付（add-session-wait 6.2；spec: 关闭消息框
+    /// 走真实交付）：注入 `[反馈 <id>] <正文>`、清等待、框关、输入恢复。
+    ///
+    /// 功能: 带 sessionFile 的假 pi 开窗 → 写等待文件 → 开带交付信息的框 →
+    ///       等待中 Enter 关框 → 断言框关、等待清、日志含前缀与 followUp；
+    /// 输入: recording 假 pi；
+    /// 输出: 断言通过（测试结束实体 Drop 回收）。
+    #[gpui_kit::test]
+    fn closing_wait_box_delivers_feedback(cx: &mut TestAppContext) {
+        use crate::gpui_agent::message_box::{MsgBoxRequest, WaitDelivery};
+        use crate::gpui_agent::message_box::TEST_WAIT;
+        use crate::wait::{WaitMarker, WaitState, read_wait, write_wait};
+
+        let (path, log, session) = write_wait_stub("deliver");
+        let rpc = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (handle, term) = open_with_session(cx, rpc);
+
+        // 等待就位（探活已把 sessionFile 同步进 App）
+        write_wait(
+            &session,
+            &WaitState::waiting(&WaitMarker::new("w1"), TEST_WAIT, "c1"),
+        )
+        .expect("写等待文件");
+        cx.update(|cx| {
+            term.update(cx, |t, _| t.state.app.refresh_wait());
+        });
+        assert!(
+            cx.update(|cx| term.read(cx).state.app.wait.is_some()),
+            "前置：处于等待"
+        );
+
+        // 开 test_wait 消息框（带交付信息）
+        cx.update(|cx| {
+            term.update(cx, |t, cx| {
+                let (tx, _rx) = std::sync::mpsc::channel();
+                t.show_message_box(
+                    MsgBoxRequest {
+                        text: "等确认".into(),
+                        done: tx,
+                        wait: Some(WaitDelivery {
+                            wait_id: "w1".into(),
+                            feedback: "已处理".into(),
+                        }),
+                    },
+                    cx,
+                );
+            });
+        });
+
+        // 等待中 Enter → 关框并交付（模态优先 + 真实 deliver）
+        cx.update_window(handle, |_, window, cx| window.press("enter", cx))
+            .expect("enter");
+        cx.run_until_parked();
+
+        assert!(
+            cx.update(|cx| term.read(cx).message_box.is_none()),
+            "框已关"
+        );
+        assert!(
+            cx.update(|cx| term.read(cx).state.app.wait.is_none()),
+            "交付后等待清除、输入解禁"
+        );
+        assert!(read_wait(&session).is_none(), "伴生文件已清");
+
+        // 注入内容与业务交付同构：[反馈 <id>] 前缀 + followUp 排队语义
+        assert!(
+            wait_log(cx, &log, "[反馈 w1] 已处理", 3000),
+            "反馈应已注入: {:?}",
+            fs::read_to_string(&log)
+        );
+        let sent = fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            sent.contains(r#""streamingBehavior":"followUp""#),
+            "必须带 followUp: {sent}"
+        );
+    }
+
+    /// 启动恢复自动复现消息框（add-session-wait 6.3；spec: 启动恢复自动复现
+    /// 等待界面）：仅 `test_wait` 来源弹框，其余只禁入。
+    ///
+    /// 功能: 三态断言——无等待 / 非 test_wait 等待 / test_wait 等待（含载荷
+    ///       缺字段的回退）；
+    /// 输入: 构造的 `App.wait`；
+    /// 输出: 断言通过。
+    #[test]
+    fn recovered_wait_box_only_for_test_wait_source() {
+        use crate::gpui_agent::message_box::TEST_WAIT;
+        use crate::wait::{WaitMarker, WaitState};
+
+        let mut app = crate::app::App::new();
+
+        // 无等待 → 不弹
+        assert!(wait_box_from_recovered(&app).is_none(), "无等待不弹框");
+
+        // 非 test_wait 的等待 → 不弹（只禁入 + 黄条）
+        app.wait = Some(WaitState::waiting(
+            &WaitMarker::new("w1"),
+            "some_other_tool",
+            "c1",
+        ));
+        assert!(
+            wait_box_from_recovered(&app).is_none(),
+            "其它工具的等待不弹框"
+        );
+
+        // test_wait 等待且载荷齐全 → 弹，且带交付信息
+        let mut st = WaitState::waiting(&WaitMarker::new("w2"), TEST_WAIT, "c2");
+        st.payload = serde_json::json!({
+            "source": TEST_WAIT,
+            "text": "等确认",
+            "feedback": "通过"
+        });
+        app.wait = Some(st);
+        let box_state = wait_box_from_recovered(&app).expect("test_wait 等待应复现消息框");
+        assert_eq!(box_state.text, "等确认");
+        let delivery = box_state.wait.expect("带交付信息");
+        assert_eq!(delivery.wait_id, "w2");
+        assert_eq!(delivery.feedback, "通过");
+
+        // test_wait 但载荷缺字段 → 仍弹（回退默认文案）
+        app.wait = Some(WaitState::waiting(&WaitMarker::new("w3"), TEST_WAIT, "c3"));
+        let box_state = wait_box_from_recovered(&app).expect("缺载荷也弹（回退默认）");
+        assert_eq!(box_state.text, "等待外部反馈");
+        let delivery = box_state.wait.expect("带交付信息");
+        assert_eq!(delivery.wait_id, "w3");
+        assert_eq!(delivery.feedback, "已确认");
+    }
+
+    /// 会话切换后补框（`add-session-wait` Gap B）：切回 `test_wait` 等待会话
+    /// 即复现消息框，已有框不重复、交付后不再弹，回报泵接线同源。
+    ///
+    /// 功能: 置位/清除等待 → 直调与经 pump 补框 → 断言开合与幂等；
+    /// 输入: 开窗测试会话；
+    /// 输出: 断言通过。
+    #[gpui_kit::test]
+    fn wait_box_replays_after_session_switch(cx: &mut TestAppContext) {
+        use crate::gpui_agent::message_box::TEST_WAIT;
+        use crate::wait::{WaitMarker, WaitState};
+
+        let (_handle, term) = open_focused(cx, "wait-replay");
+        let box_open = |cx: &mut TestAppContext| {
+            cx.update(|cx| term.read(cx).message_box.is_some())
+        };
+        let set_wait = |cx: &mut TestAppContext, active: bool| {
+            cx.update(|cx| {
+                term.update(cx, |t, _| {
+                    t.state.app.wait = active
+                        .then(|| WaitState::waiting(&WaitMarker::new("w1"), TEST_WAIT, "c1"));
+                });
+            });
+        };
+        let replay = |cx: &mut TestAppContext| {
+            cx.update(|cx| term.update(cx, |t, cx| t.maybe_replay_wait_box(cx)));
+        };
+
+        // 无等待 → 不弹
+        set_wait(cx, false);
+        replay(cx);
+        assert!(!box_open(cx), "无等待不弹框");
+
+        // 切到 test_wait 等待会话 → 补框
+        set_wait(cx, true);
+        replay(cx);
+        assert!(box_open(cx), "切回等待会话应补框");
+
+        // 幂等：已有框不重复弹
+        replay(cx);
+        assert!(box_open(cx), "已有框不重复弹");
+
+        // 关框但交付未成功（等待仍在）→ 同一等待不反复重弹（防卡死）
+        cx.update(|cx| {
+            term.update(cx, |t, _| {
+                t.message_box = None;
+            });
+        });
+        replay(cx);
+        assert!(!box_open(cx), "同一等待不反复重弹");
+
+        // 交付后（清等待 + 关框）→ 不再补；清等待会复位标记，
+        // 切回同一等待时重新弹
+        cx.update(|cx| {
+            term.update(cx, |t, _| {
+                t.state.app.wait = None;
+                t.message_box = None;
+            });
+        });
+        replay(cx);
+        assert!(!box_open(cx), "交付后不再弹");
+
+        set_wait(cx, true);
+        replay(cx);
+        assert!(box_open(cx), "切回同一等待重新弹");
+
+        // 回报泵接线（与生产泵同源）：清等待 → replay 复位标记 → 置位等待 →
+        // pump 一次即补框（生产里交付后下一帧泵就完成复位）
+        cx.update(|cx| {
+            term.update(cx, |t, _| {
+                t.state.app.wait = None;
+                t.message_box = None;
+            });
+        });
+        replay(cx);
+        set_wait(cx, true);
+        cx.update(|cx| term.update(cx, |t, cx| t.pump_ui_events(cx)));
+        assert!(box_open(cx), "回报泵应接线补框");
     }
 
     /// GPUI Up/Down 历史分派（task4.1；spec: 输入历史浏览）：空输入直入、
@@ -3996,6 +4563,55 @@ done
         cx.run_until_parked();
         assert!(!browsing(cx), "键入退出浏览");
         assert_eq!(value(cx), "xhist msg", "浏览文本就地留驻（光标行首插字）");
+    }
+
+    /// 等待期打字不改内建编辑器（add-session-wait 5.1；spec: 等待期间编辑器
+    /// 通路吞键），清除等待后恢复。
+    ///
+    /// 功能: 置位等待 → 打字/回车均不改变 Textarea 值；清等待 → 打字恢复；
+    /// 输入: 开窗测试会话；
+    /// 输出: 断言通过。
+    #[gpui_kit::test]
+    fn wait_gate_swallows_editor_keys(cx: &mut TestAppContext) {
+        use crate::wait::{WaitMarker, WaitState};
+
+        let (handle, term) = open_focused(cx, "wait-gate");
+        cx.update(|cx| {
+            term.update(cx, |t, _| {
+                // 非 test_wait 的等待：本用例测闸门本身，不引入消息框干扰
+                t.state.app.wait = Some(WaitState::waiting(
+                    &WaitMarker::new("w1"),
+                    "some_other_tool",
+                    "c1",
+                ));
+            })
+        });
+        let before = editor_text(cx, &term);
+
+        // 打字 → 编辑器不变（路由为 Swallow，不落内建编辑器）
+        cx.update_window(handle, |_, window, cx| window.input("x", cx))
+            .expect("input");
+        cx.run_until_parked();
+        assert_eq!(editor_text(cx, &term), before, "等待期打字不进编辑器");
+
+        // 回车 → 提交被共享层闸门拦，编辑器同样不变
+        cx.update_window(handle, |_, window, cx| window.press("enter", cx))
+            .expect("enter");
+        cx.run_until_parked();
+        assert_eq!(editor_text(cx, &term), before, "等待期回车不提交");
+
+        // 交付完成（清等待）→ 输入恢复
+        cx.update(|cx| {
+            term.update(cx, |t, _| t.state.app.wait = None);
+        });
+        cx.update_window(handle, |_, window, cx| window.input("y", cx))
+            .expect("input");
+        cx.run_until_parked();
+        assert!(
+            editor_text(cx, &term).contains('y'),
+            "交付后输入恢复: {}",
+            editor_text(cx, &term)
+        );
     }
 
     /// 浮层下滚轮被遮罩阻断（task 6.2；spec: 浮层下滚轮忽略）。
@@ -5716,6 +6332,45 @@ done
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         (path.to_string_lossy().into_owned(), log)
+    }
+
+    /// 写一个带 sessionFile 的 recording 假 pi（`add-session-wait` 交付链路）。
+    ///
+    /// 功能: 落盘可执行脚本——`get_state` 回 `sessionFile`，其余回 success
+    ///       并把收到的行落日志（交付断言用）；
+    /// 输入: name — 目录区分名；
+    /// 输出: (脚本路径, 命令日志, 会话文件路径)
+    fn write_wait_stub(name: &str) -> (String, std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("gpui-wait-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("commands.log");
+        let session = dir.join("session.jsonl");
+        let body = format!(
+            r#"#!/bin/sh
+LOG='{log}'
+SESSION='{session}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{"sessionFile":"%s"}}}}\n' "$id" "$SESSION" ;;
+    *)
+      printf '{{"type":"response","id":"%s","success":true}}\n' "$id" ;;
+  esac
+done
+"#,
+            log = log.display(),
+            session = session.display()
+        );
+        let path = dir.join("fake-pi.sh");
+        fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        (path.to_string_lossy().into_owned(), log, session)
     }
 
     /// 轮询命令日志直到出现子串（假 pi 异步落盘；每次推进前台任务泵）。
@@ -8139,6 +8794,84 @@ done
             (h2 - base_h).abs() < 1.,
             "超宽提示也不得改变状态区高度: base={base_h}, now={h2}"
         );
+    }
+
+    /// 状态行等待标识的单行约束（add-session-wait 5.3；spec: 状态行等待标识
+    /// 单行约束）：含标识、不撑高、不遮挡输入区，交付后恢复。
+    ///
+    /// 功能: 空会话基线 → 置位等待渲染 → 断言含 `◐ waiting <id>`、高度与
+    ///       基线一致、文本底边不越输入区顶边；清等待 → 恢复 `○ idle`；
+    /// 输入: 空会话窗口（open_focused）；
+    /// 输出: 断言通过（测试结束实体 Drop 回收 fake pi）。
+    #[gpui_kit::test]
+    fn wait_status_label_keeps_single_line(cx: &mut TestAppContext) {
+        use crate::wait::{WaitMarker, WaitState};
+
+        let (handle, term) = open_focused(cx, "wait-status");
+        let render = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                .expect("render");
+            cx.run_until_parked();
+        };
+        let snapshot = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, _| {
+                let status = window.find("gpui-status").bounds();
+                let input_top = f32::from(window.find("gpui-input").bounds().origin.y);
+                let rows = gpui_kit::base::test_support::texts(window)
+                    .iter()
+                    .filter(|t| t.path().contains(&ElementId::Name("gpui-status".into())))
+                    .map(|t| (t.text().to_string(), t.bounds()))
+                    .collect::<Vec<_>>();
+                (f32::from(status.size.height), input_top, rows)
+            })
+            .expect("status snapshot")
+        };
+        let joined = |rows: &[(String, gpui_kit::Bounds<gpui_kit::Pixels>)]| {
+            rows.iter().map(|(t, _)| t.as_str()).collect::<String>()
+        };
+
+        // 基线：空闲无等待
+        render(cx);
+        let (base_h, _, base_rows) = snapshot(cx);
+        let base_text = joined(&base_rows);
+        assert!(base_text.contains("○ idle"), "基线空闲: {base_text}");
+
+        // 置位等待：标识在场、取代 idle、高度不变、不遮挡输入区
+        cx.update(|cx| {
+            term.update(cx, |t, _| {
+                t.state.app.wait = Some(WaitState::waiting(
+                    &WaitMarker::new("w1"),
+                    "test_wait",
+                    "c1",
+                ));
+            });
+        });
+        render(cx);
+        let (h, input_top, rows) = snapshot(cx);
+        let text = joined(&rows);
+        assert!(text.contains("◐ waiting w1"), "等待标识在场: {text}");
+        assert!(!text.contains("○ idle"), "等待取代 idle: {text}");
+        for (t, bounds) in &rows {
+            let bottom = f32::from(bounds.origin.y) + f32::from(bounds.size.height);
+            assert!(
+                bottom <= input_top + 1.,
+                "等待标识不得遮挡输入区: {t:?} (bottom={bottom}, input_top={input_top})"
+            );
+        }
+        assert!(
+            (h - base_h).abs() < 1.,
+            "等待标识不得撑高状态行: base={base_h}, now={h}"
+        );
+
+        // 交付后恢复
+        cx.update(|cx| {
+            term.update(cx, |t, _| t.state.app.wait = None);
+        });
+        render(cx);
+        let (_, _, after_rows) = snapshot(cx);
+        let after_text = joined(&after_rows);
+        assert!(after_text.contains("○ idle"), "交付后恢复 idle: {after_text}");
+        assert!(!after_text.contains("waiting"), "等待标识消失: {after_text}");
     }
 
     /// prompt/steer/esc/ctrl+c 语义（task 6.2：假 pi 驱动，断言 JSON 命令
