@@ -14,7 +14,6 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 
 use kameo::actor::{ActorRef, Spawn};
@@ -163,7 +162,7 @@ impl Message<CommandRequest> for RpcActor {
     ) -> Self::Reply {
         let (delegated, reply_sender) = ctx.reply_sender();
         let sender = self.command_sender.clone();
-        thread::spawn(move || {
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
             let result = sender.send_command(msg.value, msg.timeout, msg.policy);
             if let Some(reply) = reply_sender {
                 reply.send(result);
@@ -380,7 +379,7 @@ impl RpcSession {
         let pump_actor = actor.clone();
         let liveness = Liveness::new_running();
         let pump_liveness = liveness.clone();
-        thread::spawn(move || pump_events(events, pump_actor, pump_liveness));
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Session, move || pump_events(events, pump_actor, pump_liveness));
 
         Ok(RpcSession {
             actor,
@@ -638,7 +637,7 @@ done
                 break s.trim().to_string();
             }
             assert!(Instant::now() < deadline, "fake pi 未写出 pid 文件");
-            thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(20));
         };
         let dead_line = Instant::now() + Duration::from_secs(3);
         while process_alive(&pid) {
@@ -646,7 +645,7 @@ done
                 Instant::now() < dead_line,
                 "探活失败后子进程应被回收 (pid={pid})"
             );
-            thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(50));
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -754,7 +753,7 @@ done
                 Instant::now() < deadline,
                 "shutdown 后 2s 内应 closed=true 且 process_alive=false"
             );
-            thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(10));
         }
         assert!(lv.closed(), "关闭后 closed 应置位");
         assert!(!lv.process_alive(), "关闭后 process_alive 应清位");
@@ -805,7 +804,7 @@ done
                 Instant::now() < deadline,
                 "shutdown 后 2s 内应推导为 exited"
             );
-            thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(derive(&lv), "exited", "已关闭/进程终止应推导为 exited");
     }
@@ -839,7 +838,7 @@ done
         let workers: Vec<_> = (0..8)
             .map(|_| {
                 let lv = lv.clone();
-                thread::spawn(move || {
+                crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
                     for _ in 0..1_000 {
                         let _ = (lv.process_alive(), lv.saw_event(), lv.closed());
                     }
@@ -891,7 +890,7 @@ done
         let deadline = Instant::now() + Duration::from_secs(2);
         while !session.liveness().closed() {
             assert!(Instant::now() < deadline, "shutdown 后 closed 应置位");
-            thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 

@@ -173,17 +173,20 @@ mod tests {
                 DebugItem::Output { label, .. } => label.as_str(),
             })
             .collect();
-        // 与 spec「标识/列表/新建各一按钮，切换为输入框+按钮，接管与解除各一」
+        // 与 spec「标识/列表/新建各一按钮，切换为输入框+按钮，接管与解除各一，
+        // 等待查询与交付各一（逐项覆盖 HostApi::SURFACE）」
         assert_eq!(
             labels,
             [
                 "session_id",
                 "list_session",
-                "switch_session → session_id",
+                "input → session_id / body",
                 "switch_session",
                 "new_session",
                 "lock_input",
                 "unlock_input",
+                "wait_state",
+                "deliver",
                 "result",
             ]
         );
@@ -204,6 +207,8 @@ mod tests {
                             | DebugAction::NewSession
                             | DebugAction::LockInput
                             | DebugAction::UnlockInput
+                            | DebugAction::WaitState
+                            | DebugAction::Deliver
                     ),
                     "未知动作: {label}"
                 );

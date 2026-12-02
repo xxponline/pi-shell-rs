@@ -10,7 +10,6 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -139,7 +138,7 @@ impl RpcClient {
     pub fn from_transport(transport: Transport) -> Self {
         let (event_tx, event_rx) = mpsc::channel::<ClientEvent>();
         let (to_pump, from_caller) = mpsc::channel::<PumpMessage>();
-        thread::spawn(move || pump(transport, event_tx, from_caller));
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Session, move || pump(transport, event_tx, from_caller));
         RpcClient {
             events: Some(event_rx),
             to_pump,

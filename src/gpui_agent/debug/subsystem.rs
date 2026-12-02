@@ -8,7 +8,7 @@
 //!
 //! 特性门控：随 `gpui-support` 一同编入，默认构建零成本。
 
-/// 按钮点击动作（覆盖 `host-session-api` 的 6 个宿主接口测试入口）。
+/// 按钮点击动作（逐项覆盖 `HostApi::SURFACE` 的控制面测试入口）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DebugAction {
     /// 查询当前会话标识并回填输出框。
@@ -23,6 +23,10 @@ pub enum DebugAction {
     LockInput,
     /// 解除业务接管。
     UnlockInput,
+    /// 查询当前等待状态（标识 / 相位 / 载荷）并回填输出框。
+    WaitState,
+    /// 交付反馈（等待标识取当前等待，正文取输入框）。
+    Deliver,
 }
 
 /// 调试项：**只有这三类控件**，枚举本身即"未知类型不可表达"的保证。
@@ -175,9 +179,10 @@ impl DebugSubsystem {
             label: "list_session".into(),
             action: DebugAction::ListSession,
         });
+        // 单输入框双用途：切换目标标识 / 交付反馈正文（视图只挂一个 textarea）。
         sub.register(DebugItem::Input {
             id: "sid".into(),
-            label: "switch_session → session_id".into(),
+            label: "input → session_id / body".into(),
             value: String::new(),
         });
         sub.register(DebugItem::Button {
@@ -196,6 +201,14 @@ impl DebugSubsystem {
             label: "unlock_input".into(),
             action: DebugAction::UnlockInput,
         });
+        sub.register(DebugItem::Button {
+            label: "wait_state".into(),
+            action: DebugAction::WaitState,
+        });
+        sub.register(DebugItem::Button {
+            label: "deliver".into(),
+            action: DebugAction::Deliver,
+        });
         sub.register(DebugItem::Output {
             id: "out".into(),
             label: "result".into(),
@@ -203,6 +216,23 @@ impl DebugSubsystem {
         });
         sub
     }
+
+    /// 控制面动作 → 调试台按钮标签（逐项对齐 [`crate::app::host_api::HostApi::SURFACE`]）。
+    ///
+    /// 功能: 给契约测试提供「方法清单 ↔ 按钮标签」的唯一映射；新增控制面
+    ///       方法必须同时进 `HostApi::SURFACE` 与本表；
+    /// 输入: 无（编译期常量）；
+    /// 输出: (控制面方法名, 按钮标签) 切片
+    pub const SURFACE_BUTTONS: &'static [(&'static str, &'static str)] = &[
+        ("session_id", "session_id"),
+        ("list_session", "list_session"),
+        ("switch_session", "switch_session"),
+        ("new_session", "new_session"),
+        ("set_input_locked", "lock_input"),
+        ("set_input_locked", "unlock_input"),
+        ("wait_state", "wait_state"),
+        ("deliver", "deliver"),
+    ];
 }
 
 #[cfg(test)]
@@ -317,5 +347,53 @@ mod tests {
         };
         let kinds: Vec<&str> = all.iter().map(kind).collect();
         assert_eq!(kinds, ["button", "input", "output"]);
+    }
+
+    /// 契约（spec: embedder-contract「受支持嵌入用法由本仓定义并可测」）：
+    /// 调试台按钮与控制面成文清单 `HostApi::SURFACE` 逐项对齐——
+    /// **缺任一即红**，且 `set_input_locked` 因锁/解两个入口占两格。
+    #[test]
+    fn debug_buttons_cover_host_surface_item_by_item() {
+        use crate::app::host_api::HostApi;
+
+        let sub = DebugSubsystem::with_session_api();
+        let registered: Vec<&str> = sub
+            .items()
+            .iter()
+            .filter_map(|i| match i {
+                DebugItem::Button { label, .. } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        // ① 映射表里的每个方法都在 SURFACE 里，且每个方法都有按钮
+        let mut covered: Vec<&str> = Vec::new();
+        for (method, button) in DebugSubsystem::SURFACE_BUTTONS {
+            assert!(
+                HostApi::SURFACE.contains(method),
+                "映射表方法 {method} 未列入 HostApi::SURFACE"
+            );
+            assert!(
+                registered.contains(button),
+                "控制面 {method} 缺调试台入口 {button}"
+            );
+            if !covered.contains(method) {
+                covered.push(method);
+            }
+        }
+        // ② SURFACE 每个方法都被映射覆盖（新方法进表即漏配 → 红）
+        for method in HostApi::SURFACE {
+            assert!(
+                covered.contains(method),
+                "控制面 {method} 未映射到任何调试台按钮"
+            );
+        }
+        // ③ 反向：没有多余按钮（除映射表列出的之外）
+        for button in &registered {
+            assert!(
+                DebugSubsystem::SURFACE_BUTTONS.iter().any(|(_, b)| b == button),
+                "调试台按钮 {button} 未在映射表中"
+            );
+        }
     }
 }

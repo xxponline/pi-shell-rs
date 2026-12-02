@@ -13,13 +13,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossterm::event::KeyEvent;
 use ratatui::layout::Size;
 
-use crate::app::event::{spawn_event_sources, UiEvent};
+use crate::app::event::{EventSink, spawn_event_sources, UiEvent};
 use crate::app::host_api::HostApi;
 use crate::app::terminal::TerminalGuard;
 use crate::app::virtual_terminal::{AnsiBuffer, VirtualBackend};
@@ -51,6 +51,11 @@ pub struct EmbedConfig {
     /// 「上游给内容、pi-shell-rs 送达」模式。`None` = 不注入：不起桥、
     /// 不加 `-e`、不加 env，行为与本能力引入前逐字节一致。
     pub tools: Option<crate::rpc::ToolInjection>,
+    /// 整帧取格观测句柄（`render-oracle` D7）：`Some` 时绘制链路挂
+    /// [`crate::app::render_oracle::FrameCapture`]，观测方随时可取
+    /// 「当前完整屏幕」（逐格字符与样式）。`None` = 不叠帧（纯透传）。
+    /// 本仓验证设施，**不是**消费方能力；观测口方法集合仍为冻结面。
+    pub frame: Option<crate::app::render_oracle::FrameOracle>,
 }
 
 /// 嵌入会话句柄：宿主持有它来注入输入、取帧、关闭会话。
@@ -152,21 +157,26 @@ impl EmbeddedApp {
         let size = Arc::new(Mutex::new(Size::new(cols, rows)));
         let backend = VirtualBackend::with_shared_size(size.clone());
         let ansi = backend.buffer();
-        let mut terminal = ratatui::Terminal::new(backend).map_err(|e| e.to_string())?;
+        // 整帧观测（render-oracle）：注入句柄才叠格，否则纯透传。
+        let capture =
+            crate::app::render_oracle::FrameCapture::new(backend, config.frame.clone());
+        let mut terminal = ratatui::Terminal::new(capture).map_err(|e| e.to_string())?;
 
         let running = Arc::new(AtomicBool::new(true));
         let running_in_thread = running.clone();
 
         let commander = client.command_sender();
-        // 宿主会话操作句柄：commander 克隆 + 共享会话句柄 + 事件回流通道。
+        // 宿主会话操作句柄：commander 克隆 + **稳定路径槽**（design D2，与
+        // GPUI 组件同款取法——控制面读点身份恒定，不随桥句柄换新而变）+
+        // 回流注入点。
         let host = HostApi::new(
             commander.clone(),
-            session_handle.clone(),
-            sources.keys.clone(),
+            app.path_slot(),
+            EventSink::Channel(sources.keys.clone()),
         );
         let events = sources.events;
         let report = sources.report;
-        let thread = thread::spawn(move || {
+        let thread = crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Session, move || {
             // 桥服务端随会话存活（drop 即停监听），会话结束后不再接纳连接。
             let _bridge = bridge;
             let _ = app.event_loop(&mut terminal, &events, &commander, &report);
@@ -412,7 +422,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let stub = write_stub(&dir);
         let client = crate::rpc::RpcClient::spawn(stub.to_str().unwrap(), &[]).expect("起假 pi");
-        let host = HostApi::new(client.command_sender(), handle, tx);
+        let host = HostApi::new(client.command_sender(), handle, EventSink::Channel(tx));
         (host, client, dir)
     }
 
@@ -426,7 +436,7 @@ mod tests {
                 return text;
             }
             assert!(Instant::now() < deadline, "{path:?} 未写出");
-            thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -621,7 +631,7 @@ process.stdin.on("data", (chunk) => {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !manifest_file.exists() {
             assert!(Instant::now() < deadline, "桥清单未取回: {manifest_file:?}");
-            thread::sleep(Duration::from_millis(30));
+            std::thread::sleep(Duration::from_millis(30));
         }
         let names: Vec<String> =
             serde_json::from_str(&fs::read_to_string(&manifest_file).unwrap()).unwrap();
@@ -669,7 +679,7 @@ process.stdin.on("data", (chunk) => {
                 break;
             }
             assert!(Instant::now() < deadline, "stub never recorded pwd");
-            thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(20));
         }
         let recorded = fs::read_to_string(&pwd_file).unwrap();
         let recorded = recorded.trim();
@@ -685,7 +695,7 @@ process.stdin.on("data", (chunk) => {
             }
             assert!(Instant::now() < deadline, "no frame produced");
             assert!(app.is_running(), "thread died early");
-            thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(50));
         }
 
         // 3) 关闭：线程退出、子进程被杀（is_running=false），幂等
@@ -722,7 +732,7 @@ process.stdin.on("data", (chunk) => {
         while app.take_ansi().is_empty() {
             assert!(Instant::now() < deadline, "no initial frame");
             assert!(app.is_running(), "thread died early");
-            thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(20));
         }
 
         // 注入一个不太可能出现在其他帧内容里的字符
@@ -743,7 +753,7 @@ process.stdin.on("data", (chunk) => {
                 "frame with injected char never arrived"
             );
             assert!(app.is_running(), "thread died");
-            thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(20));
         }
 
         app.shutdown();
@@ -956,7 +966,7 @@ done
                 break;
             }
             assert!(Instant::now() < deadline, "反馈未发出: {text}");
-            thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(20));
         }
 
         app.shutdown();
@@ -1068,7 +1078,7 @@ done
             crossterm::event::KeyCode::Enter,
             crossterm::event::KeyModifiers::NONE,
         ));
-        thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(300));
         let sent = fs::read_to_string(&log).unwrap_or_default();
         assert!(
             !sent.contains("blocked-msg"),
@@ -1093,7 +1103,7 @@ done
                 break;
             }
             assert!(Instant::now() < deadline, "解除后未发出 prompt: {text}");
-            thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(20));
         }
 
         app.shutdown();

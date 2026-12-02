@@ -474,7 +474,7 @@ impl BridgeServer {
             let served = manifest_served.clone();
             let hs_tx = hs_tx.clone();
             let session = session.clone();
-            std::thread::spawn(move || {
+            crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Session, move || {
                 // 保活发送端：否则无连接时 watch 端会立刻收到 Disconnected。
                 let _keep_alive = hs_tx.clone();
                 while !stop.load(std::sync::atomic::Ordering::SeqCst) {
@@ -490,7 +490,7 @@ impl BridgeServer {
                             let served = served.clone();
                             let hs_tx = hs_tx.clone();
                             let session = session.clone();
-                            std::thread::spawn(move || {
+                            crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Session, move || {
                                 handle_connection(
                                     stream, &token, specs, exec, warn, served, hs_tx, session,
                                 )
@@ -509,7 +509,7 @@ impl BridgeServer {
         {
             let warn = warn.clone();
             let timeout = cfg.handshake_timeout;
-            std::thread::spawn(move || {
+            crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
                 if hs_rx.recv_timeout(timeout).is_err() {
                     warn(&format!(
                         "工具桥握手超时（{:.1}s）：pi 侧扩展未连接，本会话注入工具将缺席",
@@ -677,7 +677,7 @@ fn handle_connection(
                 let in_flight = in_flight.clone();
                 let session_path = current_session_path(&session);
                 in_flight.fetch_add(1, Ordering::SeqCst);
-                std::thread::spawn(move || {
+                crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
                     if let Some(reply) = route_frame(
                         &frame,
                         &specs,

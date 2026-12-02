@@ -73,7 +73,7 @@ fn run_capture(program: &str, args: &[&str], timeout: Duration, path: Option<&st
     let mut child = cmd.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     // 独立线程持续排空管道（防大输出撑满 pipe 死锁）
-    let drain = std::thread::spawn(move || {
+    let drain = crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
         let mut buf = Vec::new();
         let _ = stdout.read_to_end(&mut buf);
         buf

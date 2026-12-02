@@ -648,7 +648,7 @@ pub fn run_cmd_with_timeout(cmd: &str, args: &[std::ffi::OsString], timeout: std
         .ok()?;
     let mut stdout = child.stdout.take()?;
     // 独立读线程防管道写满阻塞
-    let reader = std::thread::spawn(move || {
+    let reader = crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
         let mut buf = String::new();
         let _ = stdout.read_to_string(&mut buf);
         buf

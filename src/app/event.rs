@@ -85,6 +85,38 @@ pub enum UiEvent {
         /// true = 接管（锁输入），false = 解除。
         on: bool,
     },
+    /// 等待状态变更后要求界面重读伴生等待文件（控制面交付后解锁输入/关框）。
+    ///
+    /// 宿主控制面 `HostApi::deliver` 在**无界面实体**下也能完成磁盘与 RPC 部分，
+    /// 交付后经本事件通知仍存活的界面重读；headless sink 直接丢弃本事件。
+    RefreshWait,
+}
+
+/// 事件回流注入点（design D2：控制面的第三原料，替代裸 `Sender<UiEvent>`）。
+///
+/// 功能: 控制面把「需要界面响应的事件」交出去；
+/// 变体: [`EventSink::Channel`] = 入队给活着的事件循环（生产/宿主形态）；
+///       [`EventSink::Detached`] = 回流不接管，静默丢弃（headless 无界面实体）；
+/// 输出: [`EventSink::send`] 单向入队，通道已关时静默不 panic。
+#[derive(Clone)]
+pub enum EventSink {
+    /// 入队给事件循环（TUI 事件循环 / GPUI 组件回报泵）。
+    Channel(Sender<UiEvent>),
+    /// 回流不接管：无界面实体时丢弃事件，不产生任何副作用。
+    Detached,
+}
+
+impl EventSink {
+    /// 单向入队一个回流事件。
+    ///
+    /// 功能: 把事件送出；[`EventSink::Detached`] 与已关闭通道均为静默丢弃；
+    /// 输入: ev — 回流事件（见 [`UiEvent`]）；
+    /// 输出: 无返回值；副作用仅为入队（或丢弃），永不 panic
+    pub fn send(&self, ev: UiEvent) {
+        if let Self::Channel(tx) = self {
+            let _ = tx.send(ev);
+        }
+    }
 }
 
 /// 异步数据类别（决定主线程如何消费）。
@@ -161,7 +193,7 @@ pub fn spawn_event_sources(
     // 滚轮加速器随线程存活（design D2：时间戳在读取点打点，避免
     // 主循环 batch 处理时时间戳塌缩、速度信息丢失）。
     let mut accel = WheelAccel::new();
-    thread::spawn(move || loop {
+    crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Session, move || loop {
         // 暂停闸门前置（design D3 修订）：暂停期不进入 crossterm poll——
         // 既不会消费子进程（外部编辑器）的 stdin 字节，也不持有全局事件读锁
         // （否则与恢复路径的能力查询争锁死锁）。
@@ -197,7 +229,7 @@ pub fn spawn_event_sources(
     // RPC event source.
     let rpc_tx = tx.clone();
     let events = client.take_events();
-    thread::spawn(move || loop {
+    crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Session, move || loop {
         match events.recv() {
             Ok(ClientEvent::Event(v)) => {
                 if rpc_tx.send(UiEvent::Rpc(v)).is_err() {

@@ -11,7 +11,6 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
 use std::time::{Duration, Instant};
 
 /// Windows 上 `Command::creation_flags` 所需的 trait；该 trait 在非 Windows
@@ -174,7 +173,7 @@ impl Transport {
         let started = Instant::now();
 
         // Writer thread.
-        thread::spawn(move || {
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Session, move || {
             let mut stdin = stdin;
             while let Ok(line) = write_rx.recv() {
                 if stdin.write_all(line.as_bytes()).is_err()
@@ -187,7 +186,7 @@ impl Transport {
         });
 
         // Stdout reader thread.
-        thread::spawn(move || {
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Session, move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines() {
                 match line {
@@ -204,7 +203,7 @@ impl Transport {
         });
 
         // Stderr reader thread (separate channel; never mixed with stdout).
-        thread::spawn(move || {
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Session, move || {
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
                 if err_tx

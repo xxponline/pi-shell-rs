@@ -1,6 +1,6 @@
 //! 宿主会话操作句柄（`add-host-session-api` D1）。
 //!
-//! embed 与 GPUI DebugView 各自持有 `commander` / `session_handle` / `ui_tx`
+//! embed 与 GPUI DebugView 各自持有 `commander` / `session_handle` / 回流注入点
 //! 三样原料，本模块把它们收成一个句柄，两边调用**同一份实现**——避免为
 //! 调试台另写一套平行逻辑。
 //!
@@ -9,9 +9,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::RwLock;
-use std::sync::mpsc::Sender;
 
-use crate::app::event::{AsyncKind, UiEvent};
+use crate::app::event::{AsyncKind, EventSink, UiEvent};
 use crate::app::sessions::{list_current_sessions, session_id_from_path};
 use crate::rpc::{CommandSender, ResponsePolicy};
 
@@ -25,15 +24,16 @@ pub use crate::app::sessions::SessionItem;
 /// - `commander` —— 直连 pi 发命令（切换/新建的三连 RPC）
 /// - `session_handle` —— 与 App / 工具桥共享的会话路径真相（判定"当前会话"
 ///   与有界同步等待的观察点）
-/// - `ui_tx` —— 单向入队到事件循环（apply、输入闸门标志）
+/// - `sink` —— 回流注入点（design D2）：需要界面响应的事件经它入队；
+///   headless（无界面实体）用 [`EventSink::Detached`]，不接管回流
 #[derive(Clone)]
 pub struct HostApi {
     /// 命令句柄（直连 RPC）。
     commander: CommandSender,
     /// 会话路径共享句柄（与 App / 桥同一份）。
     session_handle: Arc<RwLock<Option<PathBuf>>>,
-    /// 事件回流通道（单向入队，不等待处理结果）。
-    ui_tx: Sender<UiEvent>,
+    /// 回流注入点（单向入队，不等待处理结果；headless 时丢弃）。
+    sink: EventSink,
     /// 会话列表目录覆盖。产线恒 `None`（用选择器同源的 cwd 作用域目录）；
     /// 测试注入固定临时目录，避免并发争抢全局 `PI_CODING_AGENT_SESSION_DIR`
     /// （该 env 会被其它测试读取，注入即竞态）。
@@ -41,31 +41,58 @@ pub struct HostApi {
 }
 
 impl HostApi {
+    /// 控制面的成文接口集合（spec: embedder-contract「受支持嵌入用法由本仓定义并可测」）。
+    ///
+    /// 功能: 本仓单侧声明对外承诺的控制面方法名，供接口文档、调试台逐项入口
+    ///       与契约测试三处对齐；
+    /// 输入: 无（编译期常量）；
+    /// 输出: 方法名切片；**本表之外的公开项不承诺稳定**，新增控制面方法 MUST
+    ///       同步加入本表与调试台入口，否则契约测试报红
+    pub const SURFACE: &'static [&'static str] = &[
+        "session_id",
+        "list_session",
+        "switch_session",
+        "new_session",
+        "set_input_locked",
+        "wait_state",
+        "deliver",
+    ];
+
     /// 构造宿主会话操作句柄。
     ///
     /// 功能: 把三样原料收成可克隆的句柄；
     /// 输入: commander — 命令句柄；session_handle — 会话路径共享句柄；
-    ///       ui_tx — 事件回流通道
+    ///       sink — 回流注入点（[`EventSink::Channel`] 接活的事件循环）
     /// 输出: `Self`；句柄可 `Clone`，多处并发持有安全（原料本身线程安全）
     pub fn new(
         commander: CommandSender,
         session_handle: Arc<RwLock<Option<PathBuf>>>,
-        ui_tx: Sender<UiEvent>,
+        sink: EventSink,
     ) -> Self {
         Self {
             commander,
             session_handle,
-            ui_tx,
+            sink,
             session_dir: None,
         }
     }
 
-    /// 用指定会话目录构造（仅测试：隔离全局 env 竞态）。
+    /// 构造 headless 控制面（无界面实体，回流不接管）。
+    ///
+    /// 功能: 等价 [`Self::new`] 但 sink 取 [`EventSink::Detached`]；
+    /// 输入: commander — 命令句柄；session_handle — 会话路径共享句柄
+    ///       （数据面句柄，不依赖任何界面）；
+    /// 输出: `Self`；`session_id` / `list_session` / `wait_state` / `deliver`
+    ///       照常可用，`set_input_locked` 与会话操作的界面回填事件被静默丢弃
+    pub fn headless(commander: CommandSender, session_handle: Arc<RwLock<Option<PathBuf>>>) -> Self {
+        Self::new(commander, session_handle, EventSink::Detached)
+    }
+
+    /// 用指定会话目录构造（隔离全局 env 竞态；仅测试用）。
     ///
     /// 功能: 覆盖 [`Self::list_session`] 的数据源为固定目录；
     /// 输入: dir — 会话目录
-    /// 输出: `Self`；产线不使用本构造器（走 [`Self::new`]）
-    #[cfg(test)]
+    /// 输出: `Self`；产线不使用本构造器（走 [`Self::new`] / [`Self::headless`]）
     pub fn with_session_dir(mut self, dir: PathBuf) -> Self {
         self.session_dir = Some(dir);
         self
@@ -106,9 +133,44 @@ impl HostApi {
     ///
     /// 功能: 把闸门标志单向入队给事件循环，白名单与等待期间逐字一致；
     /// 输入: on — true = 接管（锁输入），false = 解除
-    /// 输出: 无返回值；**不等待处理结果**，通道已关闭时静默丢弃（不 panic）
+    /// 输出: 无返回值；**不等待处理结果**，通道已关闭或 headless 时静默丢弃
     pub fn set_input_locked(&self, on: bool) {
-        let _ = self.ui_tx.send(UiEvent::SetInputLocked { on });
+        self.sink.send(UiEvent::SetInputLocked { on });
+    }
+
+    /// 查询当前会话的等待状态（spec: 上层业务可查询等待状态）。
+    ///
+    /// 功能: 读当前会话路径的伴生等待文件，纯读、不产生命令往返；
+    /// 输入: 无（读共享会话句柄 + 伴生等待文件）；
+    /// 输出: `Some(WaitState)` = 处于等待（含等待标识、状态与不透明载荷）；
+    ///       未等待 / 无会话 / 文件缺失损坏 → `None`；**不改变任何状态**
+    pub fn wait_state(&self) -> Option<crate::wait::WaitState> {
+        let path = self.current_path()?;
+        crate::wait::read_wait(std::path::Path::new(&path))
+    }
+
+    /// 交付反馈（spec: 交付反馈并重新进入对话——控制面为唯一承诺入口）。
+    ///
+    /// 功能: 经 [`crate::wait::deliver`] 完成校验 → 写意向 → 注入 → 清账，
+    ///       随后经回流注入点通知仍存活的界面重读等待状态（headless 丢弃）；
+    ///       **不依赖界面实体**，输入被业务接管期间仍可交付；
+    /// 输入: wait_id — 期望交付的等待标识（与当前不符即拒绝）；body — 业务
+    ///       反馈正文（原样保留在 `[反馈 <id>]` 前缀之后）；
+    /// 输出: `Ok(DeliverOutcome)` = 交付完成；`Err` = 校验/写意向/注入/清账
+    ///       失败（文案与人机路径逐字一致）；副作用为写/清伴生等待文件与
+    ///       注入一条 `prompt`（`followUp` 排队语义）
+    pub fn deliver(
+        &self,
+        wait_id: &str,
+        body: &str,
+    ) -> Result<crate::wait::DeliverOutcome, String> {
+        let path = self
+            .current_path()
+            .ok_or_else(|| "当前没有会话，无法交付".to_string())?;
+        let out = crate::wait::deliver(std::path::Path::new(&path), wait_id, body, &self.commander)?;
+        // 通知界面重读（无等待 → 关框解锁；有等待 → 置位），headless 静默丢弃。
+        self.sink.send(UiEvent::RefreshWait);
+        Ok(out)
     }
 
     /// 取命令句柄（切换/新建会话等需直连 RPC 的调用方使用）。
@@ -208,12 +270,12 @@ impl HostApi {
                 ResponsePolicy::RequireSuccess,
             )
             .map_err(|e| format!("重建消息失败: {e}"))?;
-        let _ = self.ui_tx.send(UiEvent::AsyncData {
+        self.sink.send(UiEvent::AsyncData {
             kind: AsyncKind::StateApplied,
             seq: 0,
             data: state,
         });
-        let _ = self.ui_tx.send(UiEvent::AsyncData {
+        self.sink.send(UiEvent::AsyncData {
             kind: AsyncKind::Messages,
             seq: 0,
             data: messages,
@@ -277,25 +339,25 @@ mod tests {
         let api = HostApi::new(
             fake_commander(),
             handle(Some("/d/2026-12-02T10-30-00-000Z_abc123.jsonl")),
-            tx,
+            EventSink::Channel(tx),
         );
         assert_eq!(api.session_id().as_deref(), Some("abc123"));
 
         // 无会话 → None，不猜测
         let (tx2, _rx2) = std::sync::mpsc::channel::<UiEvent>();
-        let api2 = HostApi::new(fake_commander(), handle(None), tx2);
+        let api2 = HostApi::new(fake_commander(), handle(None), EventSink::Channel(tx2));
         assert_eq!(api2.session_id(), None);
 
         // 文件名不合规 → None
         let (tx3, _rx3) = std::sync::mpsc::channel::<UiEvent>();
-        let api3 = HostApi::new(fake_commander(), handle(Some("/d/no-underscore.jsonl")), tx3);
+        let api3 = HostApi::new(fake_commander(), handle(Some("/d/no-underscore.jsonl")), EventSink::Channel(tx3));
         assert_eq!(api3.session_id(), None);
     }
 
     #[test]
     fn list_session_matches_selector_source_and_carries_id() {
         let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
-        let api = HostApi::new(fake_commander(), handle(None), tx);
+        let api = HostApi::new(fake_commander(), handle(None), EventSink::Channel(tx));
         let items = api.list_session();
         // 同源：与 `/resume` 选择器用的是同一个函数
         assert_eq!(items.len(), list_current_sessions().len());
@@ -313,7 +375,7 @@ mod tests {
     #[test]
     fn set_input_locked_enqueues_exactly_one_event() {
         let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
-        let api = HostApi::new(fake_commander(), handle(None), tx);
+        let api = HostApi::new(fake_commander(), handle(None), EventSink::Channel(tx));
 
         api.set_input_locked(true);
         assert!(matches!(
@@ -332,7 +394,7 @@ mod tests {
     #[test]
     fn set_input_locked_silently_drops_when_channel_closed() {
         let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
-        let api = HostApi::new(fake_commander(), handle(None), tx);
+        let api = HostApi::new(fake_commander(), handle(None), EventSink::Channel(tx));
         drop(rx);
         // 通道已关闭：静默丢弃，不 panic
         api.set_input_locked(true);
@@ -342,7 +404,7 @@ mod tests {
     #[test]
     fn host_api_is_cloneable() {
         let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
-        let api = HostApi::new(fake_commander(), handle(Some("/d/x_y.jsonl")), tx);
+        let api = HostApi::new(fake_commander(), handle(Some("/d/x_y.jsonl")), EventSink::Channel(tx));
         let api2 = api.clone();
         assert_eq!(api.session_id(), api2.session_id());
         let _ = Path::new("/d/x_y.jsonl");
@@ -411,7 +473,7 @@ done
         let api = HostApi::new(
             client.command_sender(),
             handle(Some("/d/2026-01-01T00-00-00-000Z_cur.jsonl")),
-            tx,
+            EventSink::Channel(tx),
         )
         .with_session_dir(dir.clone());
 
@@ -442,14 +504,14 @@ done
 
         let shared = handle(Some(a.to_str().unwrap()));
         let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
-        let api = HostApi::new(client.command_sender(), shared.clone(), tx)
+        let api = HostApi::new(client.command_sender(), shared.clone(), EventSink::Channel(tx))
             .with_session_dir(dir.clone());
         assert_eq!(api.session_id().as_deref(), Some("aaaa"), "前置：当前为 aaaa");
 
         // 扮演事件循环：收到 StateApplied 就把共享句柄改成目标（apply 内联）
         let h = shared.clone();
         let b2 = b.clone();
-        let consumer = std::thread::spawn(move || {
+        let consumer = crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
             while let Ok(ev) = rx.recv() {
                 if matches!(
                     ev,
@@ -487,7 +549,7 @@ done
         write_session(&a);
         write_session(&b);
         let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
-        let api = HostApi::new(client.command_sender(), handle(Some(a.to_str().unwrap())), tx)
+        let api = HostApi::new(client.command_sender(), handle(Some(a.to_str().unwrap())), EventSink::Channel(tx))
             .with_session_dir(dir.clone());
 
         let (ok, reason) = api.switch_session("bbbb");
@@ -510,7 +572,7 @@ done
         write_session(&a);
         write_session(&b);
         let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
-        let api = HostApi::new(client.command_sender(), handle(Some(a.to_str().unwrap())), tx)
+        let api = HostApi::new(client.command_sender(), handle(Some(a.to_str().unwrap())), EventSink::Channel(tx))
             .with_session_dir(dir.clone());
 
         let t0 = std::time::Instant::now();
@@ -541,9 +603,9 @@ done
         write_session(&a);
         let shared = handle(Some(a.to_str().unwrap()));
         let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
-        let api = HostApi::new(client.command_sender(), shared.clone(), tx);
+        let api = HostApi::new(client.command_sender(), shared.clone(), EventSink::Channel(tx));
         let h = shared.clone();
-        let consumer = std::thread::spawn(move || {
+        let consumer = crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
             while let Ok(ev) = rx.recv() {
                 if matches!(
                     ev,
@@ -567,12 +629,120 @@ done
         // 被拒：假 pi 对 new_session 回 success:false
         let (client2, dir2, _log2) = scripted_pi("newfail", "new_session");
         let (tx2, _rx2) = std::sync::mpsc::channel::<UiEvent>();
-        let api2 = HostApi::new(client2.command_sender(), handle(Some(a.to_str().unwrap())), tx2);
+        let api2 = HostApi::new(client2.command_sender(), handle(Some(a.to_str().unwrap())), EventSink::Channel(tx2));
         let (ok2, reason2) = api2.new_session();
         assert!(!ok2, "被拒不应报成功");
         assert!(reason2.contains("会话操作失败"), "{reason2}");
         client2.shutdown();
         let _ = std::fs::remove_dir_all(&dir2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 4.1 headless 构造：无任何界面实体也能用控制面，回流静默丢弃。
+    #[test]
+    fn headless_host_api_works_without_ui() {
+        let (client, dir, log) = scripted_pi("headless", "no-such-command");
+        let session = dir.join("2026-01-01T00-00-00-000Z_abcd.jsonl");
+        write_session(&session);
+
+        // 完全没有界面实体：只有数据面两件句柄
+        let api = HostApi::headless(client.command_sender(), handle(Some(session.to_str().unwrap())));
+
+        // 查询类照常可用
+        assert_eq!(api.session_id().as_deref(), Some("abcd"));
+        let _ = api.list_session();
+        assert!(api.wait_state().is_none(), "无等待文件 → None");
+
+        // 回流事件被静默丢弃：不 panic、不产生副作用（headless 无事件循环可入队）
+        api.set_input_locked(true);
+        api.set_input_locked(false);
+        assert!(
+            std::fs::read_to_string(&log).unwrap_or_default().is_empty(),
+            "查询与回流丢弃不应发出任何命令"
+        );
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 4.4 等待查询与交付经控制面可达（无界面实体，输入接管期间同样可交付）。
+    #[test]
+    fn headless_wait_state_and_deliver() {
+        use crate::wait::{WaitMarker, WaitState, read_wait, write_wait};
+
+        let (client, dir, log) = scripted_pi("waits", "no-such-command");
+        let session = dir.join("2026-01-01T00-00-00-000Z_abcd.jsonl");
+        write_session(&session);
+        let api = HostApi::headless(client.command_sender(), handle(Some(session.to_str().unwrap())));
+
+        // 无等待 → 查询返回 None，交付被拒且零命令
+        assert!(api.wait_state().is_none());
+        let err = api.deliver("w1", "hi").unwrap_err();
+        assert!(err.contains("未处于等待"), "{err}");
+        assert!(
+            std::fs::read_to_string(&log).unwrap_or_default().is_empty(),
+            "校验失败不应发命令"
+        );
+
+        // 置入等待 → 查询返回标识与载荷；接管输入后仍可仅凭控制面交付
+        let mut st = WaitState::waiting(&WaitMarker::new("w1"), "test_wait", "c1");
+        st.payload = serde_json::json!("ticket");
+        write_wait(&session, &st).expect("写等待");
+        let got = api.wait_state().expect("应处于等待");
+        assert_eq!(got.wait_id, "w1");
+        assert_eq!(got.payload, serde_json::json!("ticket"), "载荷原样返回");
+        assert_eq!(got.tool, "test_wait", "诊断字段一并可见");
+
+        api.set_input_locked(true); // 业务接管（headless 下静默丢弃）
+        let out = api.deliver("w1", "票已处理").expect("交付成功");
+        assert_eq!(
+            out,
+            crate::wait::DeliverOutcome::Handled,
+            "注入成功即 Handled"
+        );
+        assert!(read_wait(&session).is_none(), "交付后清账");
+        assert!(api.wait_state().is_none(), "查询随之返回 None");
+
+        // 注入字节带幂等前缀与 followUp 排队语义
+        let mut sent = String::new();
+        for _ in 0..50 {
+            sent = std::fs::read_to_string(&log).unwrap_or_default();
+            if sent.contains("[反馈 w1]") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(sent.contains("[反馈 w1]"), "前缀即幂等键: {sent}");
+        assert!(
+            sent.contains(r#""streamingBehavior":"followUp""#),
+            "必须带 followUp 排队语义: {sent}"
+        );
+
+        // 交付只生效一次
+        let err = api.deliver("w1", "again").unwrap_err();
+        assert!(err.contains("未处于等待"), "{err}");
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 成文接口集合（spec: embedder-contract）：控制面方法与 SURFACE 逐项对齐。
+    #[test]
+    fn surface_lists_every_control_plane_method() {
+        // 新增控制面方法时必须同步加入 HostApi::SURFACE 与调试台入口，
+        // 否则本表与 spec 的「成文」要求脱节。
+        assert_eq!(
+            HostApi::SURFACE,
+            [
+                "session_id",
+                "list_session",
+                "switch_session",
+                "new_session",
+                "set_input_locked",
+                "wait_state",
+                "deliver",
+            ],
+            "成文接口集合与实现脱节"
+        );
     }
 }

@@ -12,6 +12,7 @@ extern crate self as pi_shell_rs;
 pub mod app;
 pub mod rpc;
 pub mod session;
+pub mod thread_budget;
 pub mod wait;
 
 /// GPUI 构建模式（feature `gpui-support`，design D4）：核心薄层 RPC 路由

@@ -329,7 +329,7 @@ mod tests {
             true
         });
         let exec = injection.executor.clone();
-        let handle = std::thread::spawn(move || {
+        let handle = crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
             exec(TEST_MSGBOX, serde_json::json!({"text": "hi"}))
         });
 

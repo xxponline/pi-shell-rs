@@ -344,3 +344,306 @@ pub fn transcript_contains(session: &std::path::Path, needle: &str) -> bool {
         .map(|text| text.contains(needle))
         .unwrap_or(false)
 }
+
+/// 交付反馈的磁盘与 RPC 核心（design D3：UI 无关纯函数，宿主控制面与
+/// `App::deliver` 共用同一份实现）。
+///
+/// 功能: 校验等待 → 写交付意向（write-ahead）→ 经 `commander` 注入
+///       `[反馈 <id>] 正文`（`followUp` 排队语义）→ 清账；
+/// 输入: session — 会话文件路径（交付以磁盘真相为准，不读任何缓存）；
+///       wait_id — 期望交付的等待标识（与当前不符即拒绝）；
+///       body — 业务反馈正文（原样保留在前缀之后）；commander — 命令句柄；
+/// 输出: `Ok(DeliverOutcome)` = 交付完成；`Err` 分三类且均**不注入**：
+///       校验失败（无等待/标识不符）、写意向失败、注入失败（意向保留可重试）；
+///       注入成功但清账失败时返回 `Err` 且**勿重复交付**（重启按 transcript
+///       幂等补齐）；副作用为写/清伴生等待文件
+pub fn deliver(
+    session: &std::path::Path,
+    wait_id: &str,
+    body: &str,
+    commander: &crate::rpc::CommandSender,
+) -> Result<DeliverOutcome, String> {
+    use crate::rpc::ResponsePolicy;
+
+    // 校验：读文件而非缓存（交付以磁盘真相为准，缓存只供渲染）。
+    let state = read_wait(session)
+        .ok_or_else(|| format!("会话未处于等待（请求 waitId={wait_id}）"))?;
+    if state.wait_id != wait_id {
+        return Err(format!(
+            "等待标识不符：当前 {}，请求 {wait_id}",
+            state.wait_id
+        ));
+    }
+
+    // write-ahead：先记交付意向（含完整注入消息），注入中断也能在重启后
+    // 按 transcript 补齐（design D4）。
+    let message = feedback_message(wait_id, body);
+    let mut delivering = state.clone();
+    delivering.status = WaitStatus::Delivering;
+    delivering.message = Some(message.clone());
+    write_wait(session, &delivering).map_err(|e| format!("写交付意向失败: {e}"))?;
+
+    // 前缀由本层拼（幂等键），正文原样；followUp = 忙时排队、闲时开新轮。
+    let payload = serde_json::json!({
+        "type": "prompt",
+        "message": message,
+        "streamingBehavior": "followUp",
+    });
+    let resp = commander
+        .send_command(
+            payload,
+            std::time::Duration::from_secs(15),
+            ResponsePolicy::RequireSuccess,
+        )
+        .map_err(|e| format!("注入反馈失败（等待保留，可重试）: {e}"))?;
+
+    if let Err(e) = clear_wait(session) {
+        return Err(format!("反馈已注入但清账失败（勿重复交付）: {e}"));
+    }
+    Ok(DeliverOutcome::from_disposition(&resp))
+}
+
+/// 启动补齐中断交付的磁盘与 RPC 核心（design D4 幂等恢复；UI 无关）。
+///
+/// 功能: 读伴生等待文件 → 仅在 `delivering` 相位处理；已注入过（transcript
+///       含幂等消息）则只清账，否则用存下的原文重注；
+/// 输入: session — 会话文件路径；commander — 命令句柄（仅需重注时用到）；
+/// 输出: `Ok(None)` = 无待处理或已注入过（清账完成）；`Ok(Some(outcome))` =
+///       本次重注结果；`Err` = 重注失败（交付意向保留，下次启动再补）；
+///       副作用为写/清伴生等待文件
+pub fn recover_pending(
+    session: &std::path::Path,
+    commander: &crate::rpc::CommandSender,
+) -> Result<Option<DeliverOutcome>, String> {
+    use crate::rpc::ResponsePolicy;
+
+    let Some(state) = read_wait(session) else {
+        return Ok(None);
+    };
+    if state.status != WaitStatus::Delivering {
+        return Ok(None); // 还在等待，交付尚未开始
+    }
+
+    let needle = state
+        .message
+        .clone()
+        .unwrap_or_else(|| feedback_message(&state.wait_id, ""));
+    if transcript_contains(session, &needle) {
+        // 已注入过 → 只清账，不重复注入
+        clear_wait(session).map_err(|e| format!("清账失败: {e}"))?;
+        return Ok(None);
+    }
+
+    // 未注入 → 用存下的原文重注（与首次注入字节一致，查重才可靠）
+    let payload = serde_json::json!({
+        "type": "prompt",
+        "message": needle,
+        "streamingBehavior": "followUp",
+    });
+    let resp = commander
+        .send_command(
+            payload,
+            std::time::Duration::from_secs(15),
+            ResponsePolicy::RequireSuccess,
+        )
+        .map_err(|e| format!("重注反馈失败（交付意向保留）: {e}"))?;
+    clear_wait(session).map_err(|e| format!("反馈已重注但清账失败: {e}"))?;
+    Ok(Some(DeliverOutcome::from_disposition(&resp)))
+}
+
+/// 造一个把入站行落盘的假 pi（应答 success，`disposition` 可指定）。
+///
+/// 功能: 落盘可执行脚本并 chmod 755，每行记入 `recv.log`；
+/// 输入: dir — 目录；disposition — `data.disposition` 取值（空串则不带该字段）；
+/// 输出: (假 pi 脚本路径, 命令日志路径)
+#[cfg(test)]
+fn fake_pi(dir: &std::path::Path, disposition: &str) -> (String, std::path::PathBuf) {
+    use std::io::Write as _;
+
+    let log = dir.join("recv.log");
+    let body = if disposition.is_empty() {
+        format!(
+            r#"#!/bin/sh
+LOG='{log}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  printf '{{"type":"response","id":"%s","success":true,"data":{{}}}}\n' "$id"
+done
+"#,
+            log = log.display()
+        )
+    } else {
+        format!(
+            r#"#!/bin/sh
+LOG='{log}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  printf '{{"type":"response","id":"%s","success":true,"data":{{"disposition":"{disp}"}}}}\n' "$id"
+done
+"#,
+            log = log.display(),
+            disp = disposition
+        )
+    };
+    let path = dir.join("fake-pi.sh");
+    let mut f = std::fs::File::create(&path).expect("建假 pi");
+    f.write_all(body.as_bytes()).expect("写假 pi");
+    drop(f);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    (path.to_string_lossy().into_owned(), log)
+}
+
+#[cfg(test)]
+mod deliver_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// 建临时目录（测试结束由进程退出回收）。
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pi-wait-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("建目录");
+        d
+    }
+
+    /// 起假 pi 并取命令句柄。
+    fn commander_in(d: &std::path::Path, disposition: &str) -> (crate::rpc::RpcClient, PathBuf) {
+        let (script, log) = fake_pi(d, disposition);
+        let client = crate::rpc::RpcClient::spawn(&script, &[]).expect("起假 pi");
+        (client, log)
+    }
+
+    /// 校验失败不注入（spec: 交付反馈并重新进入对话——校验失败场景）。
+    #[test]
+    fn deliver_rejects_without_injecting() {
+        let d = dir("reject");
+        let session = d.join("s.jsonl");
+        let (client, log) = commander_in(&d, "");
+        let commander = client.command_sender();
+
+        // 无等待 → 拒绝且零命令
+        let err = deliver(&session, "w1", "hi", &commander).unwrap_err();
+        assert!(err.contains("未处于等待"), "{err}");
+        let sent = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(sent.is_empty(), "校验失败不应发命令: {sent}");
+
+        // 标识不符 → 拒绝、状态不变、零命令
+        let st = WaitState::waiting(&WaitMarker::new("w2"), "t", "c");
+        write_wait(&session, &st).expect("写等待");
+        let err = deliver(&session, "w1", "hi", &commander).unwrap_err();
+        assert!(err.contains("标识不符"), "{err}");
+        assert_eq!(
+            read_wait(&session).map(|s| s.wait_id),
+            Some("w2".into()),
+            "拒绝后状态不变"
+        );
+        let sent = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(sent.is_empty(), "标识不符不应发命令: {sent}");
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 会话忙时排队为 followUp 不丢失（spec: 交付时会话忙 → 排队 + 清账）。
+    #[test]
+    fn deliver_queues_as_follow_up_and_clears() {
+        let d = dir("queue");
+        let session = d.join("s.jsonl");
+        let (client, log) = commander_in(&d, "");
+        let commander = client.command_sender();
+
+        let st = WaitState::waiting(&WaitMarker::new("w1"), "t", "c");
+        write_wait(&session, &st).expect("写等待");
+
+        let out = deliver(&session, "w1", "票已处理", &commander).expect("交付成功");
+        // 注入已成功即视为交付完成（disposition 为附加信息，不因它判失败）。
+        assert_eq!(out, DeliverOutcome::Handled, "注入成功即 Handled");
+
+        // 注入字节必须带 followUp（忙时排队、闲时开新轮）
+        let mut sent = String::new();
+        for _ in 0..50 {
+            sent = std::fs::read_to_string(&log).unwrap_or_default();
+            if sent.contains("票已处理") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(sent.contains("[反馈 w1]"), "前缀即幂等键: {sent}");
+        assert!(
+            sent.contains(r#""streamingBehavior":"followUp""#),
+            "必须带 followUp 排队语义: {sent}"
+        );
+        assert!(read_wait(&session).is_none(), "交付完成后清账");
+
+        // 只生效一次：第二次交付被拒
+        let err = deliver(&session, "w1", "again", &commander).unwrap_err();
+        assert!(err.contains("未处于等待"), "连续交付只生效一次: {err}");
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 重启按 transcript 幂等补齐（spec: 交付幂等——已注入只清账、未注入重注）。
+    #[test]
+    fn recover_pending_is_idempotent() {
+        let d = dir("recover");
+        let session = d.join("s.jsonl");
+        let (client, log) = commander_in(&d, "");
+        let commander = client.command_sender();
+        let message = feedback_message("w1", "已处理");
+
+        /// 构造 `delivering` 状态（含注入原文）。
+        fn delivering(msg: &str) -> WaitState {
+            let mut st = WaitState::waiting(&WaitMarker::new("w1"), "t", "c");
+            st.status = WaitStatus::Delivering;
+            st.message = Some(msg.to_string());
+            st
+        }
+
+        // 分支 A：transcript 已含 → 只清账，不重复注入
+        write_wait(&session, &delivering(&message)).expect("写意向");
+        std::fs::write(&session, format!("{{\"type\":\"user\",\"message\":\"{message}\"}}\n"))
+            .expect("写 transcript");
+        let out = recover_pending(&session, &commander).expect("恢复成功");
+        assert_eq!(out, None, "已注入过 → 不重注");
+        assert!(read_wait(&session).is_none(), "清账完成");
+        let sent = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(!sent.contains(&message), "不得重复注入: {sent}");
+
+        // 分支 B：transcript 未含 → 用存下的原文重注
+        write_wait(&session, &delivering(&message)).expect("写意向");
+        std::fs::write(&session, "{\"type\":\"session\"}\n").expect("写 transcript");
+        let out = recover_pending(&session, &commander).expect("恢复成功");
+        assert!(out.is_some(), "未注入 → 重注");
+        assert!(read_wait(&session).is_none(), "重注后清账");
+        let mut sent = String::new();
+        for _ in 0..50 {
+            sent = std::fs::read_to_string(&log).unwrap_or_default();
+            if sent.contains(&message) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(sent.contains(&message), "应重注原文: {sent}");
+        assert!(
+            sent.contains(r#""streamingBehavior":"followUp""#),
+            "重注同样带 followUp: {sent}"
+        );
+
+        // waiting（交付尚未开始）→ 不动
+        let waiting = WaitState::waiting(&WaitMarker::new("w9"), "t", "c");
+        write_wait(&session, &waiting).expect("写等待");
+        let out = recover_pending(&session, &commander).expect("恢复成功");
+        assert_eq!(out, None, "waiting 不是待补齐的交付");
+        assert!(read_wait(&session).is_some(), "等待原样保留");
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

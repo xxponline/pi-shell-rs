@@ -19,6 +19,7 @@
 use std::time::{Duration, Instant};
 
 use pi_shell_rs::app::embed::{EmbedConfig, EmbeddedApp};
+use pi_shell_rs::app::render_oracle::FrameOracle;
 use pi_shell_rs::gpui_agent::message_box::{TEST_WAIT, test_tools_injection};
 use pi_shell_rs::wait::WaitStatus;
 
@@ -29,11 +30,14 @@ fn live_wait_marker_then_deliver_continues() {
     // dispatch 只记录不弹框（本用例不带 GUI）
     let injection = test_tools_injection(|_| true);
 
+    // 整帧观测句柄（render-oracle）：屏幕断言以最终格子为准。
+    let frame = FrameOracle::new(100, 30);
     let app = EmbeddedApp::spawn(EmbedConfig {
         pi_bin: std::env::var("PI_BIN").ok(),
         cols: 100,
         rows: 30,
         tools: Some(injection),
+        frame: Some(frame.clone()),
         ..Default::default()
     })
     .expect("embed spawn（真实 pi）");
@@ -78,21 +82,22 @@ fn live_wait_marker_then_deliver_continues() {
     let err = app.deliver(&wait.wait_id, "再来一次").unwrap_err();
     assert!(err.contains("未处于等待"), "连续交付只生效一次: {err}");
 
-    // 4) 注入进入会话，模型继续生成（终端按格重绘，先剥 ANSI 再比对）
+    // 4) 注入进入会话，模型继续生成——断言取**整帧格子**（最终屏幕），
+    //    不再把绘制流剥转义拼成文本（那只是绘制顺序）。
     let mut seen = String::new();
     let want = format!("[反馈{}]", wait.wait_id);
     let deadline = deadline_of(Duration::from_secs(120));
     loop {
-        let chunk = app.take_ansi();
-        seen.push_str(&String::from_utf8_lossy(&chunk));
-        if visible(&seen).contains(&want) {
+        if frame_hit(&frame, &want) {
             break;
         }
         assert!(
             Instant::now() < deadline,
             "会话中未见反馈注入: {}",
-            visible(&seen)
+            frame.text()
         );
+        let chunk = app.take_ansi();
+        seen.push_str(&String::from_utf8_lossy(&chunk));
         std::thread::sleep(Duration::from_millis(300));
     }
 
@@ -119,42 +124,36 @@ fn deadline_of(d: Duration) -> Instant {
     Instant::now() + d
 }
 
-/// 剥 ANSI 转义序列并去掉全部空白（终端按格重绘：空格常被光标定位吞掉、
-/// 文本被 `ESC[row;colH` 切碎，直接子串比对必失败）。
+/// 按**整帧格子**判定屏幕是否出现目标文本。
 ///
-/// 输入: s — 含 ANSI 的原始输出；输出: 纯可见文本（无空白）
-fn visible(s: &str) -> String {
-    let mut out = String::new();
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\u{1b}' && it.peek() == Some(&'[') {
-            it.next();
-            // 吞到 CSI 终结符（字母或 ~）
-            while let Some(&n) = it.peek() {
-                it.next();
-                if n.is_ascii_alphabetic() || n == '~' {
-                    break;
-                }
-            }
-            continue;
-        }
-        if !c.is_whitespace() {
-            out.push(c);
-        }
+/// 功能: 取观测句柄的当前完整屏幕（逐格重建的最终画面），逐行取文本后
+///       去掉空白再比对——按格重绘时空格常被光标定位吞并，故忽略空白差异；
+///       与被替换的「绘制流剥转义拼接」不同，这里的行序就是屏幕行序，
+///       滚动、覆盖、重绘都以最终格子为准；
+/// 输入: frame — 整帧观测句柄；needle — 目标文本；
+/// 输出: 任一行命中即 `true`
+fn frame_hit(frame: &FrameOracle, needle: &str) -> bool {
+    let flat = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
+    let target = flat(needle);
+    if target.is_empty() {
+        return true;
     }
-    out
+    frame.rows().iter().map(|r| flat(r)).collect::<String>().contains(&target)
 }
 
 /// 离线 → 启动 → 交付（链路 B 核心）：等待跨进程存活，重启恢复后照常交付。
 #[test]
 #[ignore = "需要真实 pi + 已登录模型"]
 fn live_wait_survives_restart_then_delivers() {
+    // 整帧观测句柄：两段会话先后各挂一次，观测方始终读同一句柄。
+    let frame = FrameOracle::new(100, 30);
     // 第一段：起会话 → 模型进等待 → 关闭（不交付，等待文件保留）
     let app = EmbeddedApp::spawn(EmbedConfig {
         pi_bin: std::env::var("PI_BIN").ok(),
         cols: 100,
         rows: 30,
         tools: Some(test_tools_injection(|_| true)),
+        frame: Some(frame.clone()),
         ..Default::default()
     })
     .expect("embed spawn（真实 pi）");
@@ -184,6 +183,7 @@ fn live_wait_survives_restart_then_delivers() {
         cols: 100,
         rows: 30,
         tools: Some(test_tools_injection(|_| true)),
+        frame: Some(frame.clone()),
         ..Default::default()
     })
     .expect("respawn --continue");
@@ -210,21 +210,19 @@ fn live_wait_survives_restart_then_delivers() {
         .expect("重启后交付成功");
     assert!(app2.is_wait().is_none(), "交付后等待清除");
 
-    // 注入进入会话
-    let mut seen = String::new();
+    // 注入进入会话：同样按整帧格子断言（最终屏幕，非绘制流）
     let want = format!("[反馈{}]", restored.wait_id);
     let deadline = deadline_of(Duration::from_secs(120));
     loop {
-        let chunk = app2.take_ansi();
-        seen.push_str(&String::from_utf8_lossy(&chunk));
-        if visible(&seen).contains(&want) {
+        if frame_hit(&frame, &want) {
             break;
         }
         assert!(
             Instant::now() < deadline,
             "重启后会话中未见反馈注入: {}",
-            visible(&seen)
+            frame.text()
         );
+        let _ = app2.take_ansi();
         std::thread::sleep(Duration::from_millis(300));
     }
 

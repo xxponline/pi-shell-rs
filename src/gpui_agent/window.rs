@@ -8,18 +8,140 @@
 
 use gpui_kit::*;
 
-use crate::gpui_agent::actor::RpcSession;
+use crate::gpui_agent::actor::{RpcActor, RpcSession};
 use crate::gpui_agent::message_box::{MsgBoxRequest, test_tools_injection};
 use crate::gpui_agent::terminal::GPUIAgentTerminal;
 use pi_shell_rs::rpc::bridge::{BridgeConfig, prepare_launch};
+
+/// 独立窗口启动配置（spec: 独立窗口运行形态 + 夹具的两条构造路径与启动注入）。
+#[derive(Debug, Default, Clone)]
+pub struct RunOptions {
+    /// 宿主构造路径：会话外持，组件经 `from_parts` 挂载——组件不持有会话
+    /// 所有权，事件循环退出后由**宿主**（本窗口进程）回收 pi。
+    /// `false`（默认）= 既有接管路径：会话按值移交组件，关窗由组件回收 pi。
+    pub host_form: bool,
+    /// pi 可执行文件；`None` = `resolve_binary()`（`PI_BIN` 覆盖或 `pi`）。
+    pub pi_bin: Option<String>,
+    /// 会话工作目录；`None` = 继承当前进程 cwd。
+    pub cwd: Option<std::path::PathBuf>,
+    /// 启动即提交的初始输入（6.2 最小启动注入）；`None`/空串 = 不注入。
+    pub prompt: Option<String>,
+}
+
+/// `pi-shell-gpui` 命令行用法（`--help` 与参数错误时打印）。
+pub const USAGE: &str = "用法: pi-shell-gpui [选项]
+
+      --host-form         宿主构造路径（会话外持；组件不持有会话所有权）
+      --pi-bin <路径>      pi 可执行文件（默认 PI_BIN 环境变量或 pi）
+      --cwd <目录>         会话工作目录
+      --prompt <文本>      启动即提交的初始输入（无需人工输入即可复现场景）
+      -h, --help          显示本帮助";
+
+impl RunOptions {
+    /// 从命令行参数解析启动配置。
+    ///
+    /// 功能: 识别 `--host-form`、`--pi-bin/--cwd/--prompt`（`--k=v` 与
+    ///       `--k v` 两种写法都支持）；
+    /// 输入: args — 不含程序名的参数切片；
+    /// 输出: `Ok(RunOptions)`；未知参数或缺值 → `Err(中文原因)`（调用方打印
+    ///       [`USAGE`] 并以退出码 2 结束）
+    pub fn from_args(args: &[String]) -> Result<Self, String> {
+        let mut out = Self::default();
+        let mut i = 0;
+        while i < args.len() {
+            let raw = args[i].clone();
+            let (flag, inline) = match raw.split_once('=') {
+                Some((f, v)) => (f, Some(v.to_string())),
+                None => (raw.as_str(), None),
+            };
+            match flag {
+                "--host-form" => {
+                    if inline.is_some() {
+                        return Err("--host-form 不接受值".to_string());
+                    }
+                    out.host_form = true;
+                }
+                "--pi-bin" | "--cwd" | "--prompt" => {
+                    let value = match inline {
+                        Some(v) => v,
+                        None => {
+                            i += 1;
+                            args.get(i)
+                                .cloned()
+                                .ok_or_else(|| format!("{flag} 需要一个值"))?
+                        }
+                    };
+                    match flag {
+                        "--pi-bin" => out.pi_bin = Some(value),
+                        "--cwd" => out.cwd = Some(std::path::PathBuf::from(value)),
+                        _ => out.prompt = Some(value),
+                    }
+                }
+                other => return Err(format!("未知参数: {other}")),
+            }
+            i += 1;
+        }
+        if out.prompt.as_deref() == Some("") {
+            out.prompt = None;
+        }
+        Ok(out)
+    }
+}
+
+/// 组件挂载方式（6.1：独立窗口的两条构造路径）。
+///
+/// 变体: [`Mount::Takeover`] = 既有接管路径（会话按值移交组件）；
+///       [`Mount::Host`] = 宿主路径（会话留在窗口进程，组件只取三件可复制值）。
+enum Mount {
+    /// 接管形态：组件持有会话，关窗由组件回收 pi（默认路径）。
+    Takeover(RpcSession),
+    /// 宿主形态：会话外持，组件经 `from_parts` 挂载（spec: 宿主形态构造）。
+    Host {
+        /// 路由 actor 引用（组件自建订阅）。
+        actor: kameo::actor::ActorRef<RpcActor>,
+        /// 命令句柄（提交/中止）。
+        commander: pi_shell_rs::rpc::CommandSender,
+        /// 探活快照（组件自建状态）。
+        probe: serde_json::Value,
+    },
+}
+
+impl Mount {
+    /// 按挂载方式构造组件（两条路径共用同一渲染/输入/归约语义）。
+    ///
+    /// 功能: 分派到 `GPUIAgentTerminal::new`（接管）或 `from_parts`（宿主）；
+    /// 输入: window/cx — gpui 窗口与实体上下文；
+    /// 输出: 组件实体（供窗口挂载）
+    fn build(self, window: &mut Window, cx: &mut Context<GPUIAgentTerminal>) -> GPUIAgentTerminal {
+        match self {
+            Mount::Takeover(session) => GPUIAgentTerminal::new(session, window, cx),
+            Mount::Host {
+                actor,
+                commander,
+                probe,
+            } => GPUIAgentTerminal::from_parts(actor, commander, probe, window, cx),
+        }
+    }
+}
+
+/// 独立窗口入口（默认配置）：等价 `run_with(RunOptions::default())`。
+///
+/// 功能: 以接管路径 + 无启动注入运行独立窗口；
+/// 输入: 无；
+/// 输出: 同 [`run_with`]。
+pub fn run() {
+    run_with(RunOptions::default());
+}
 
 /// 独立窗口入口：拉起会话 → 开窗内嵌组件 → 阻塞运行至退出。
 ///
 /// 功能: 解析 pi 二进制、spawn + `get_state` 探活（失败打印可读错误并
 ///       以退出码 1 结束，不悬挂不崩溃——spec: 启动探活与错误提示），
-///       然后进入 gpui 事件循环（`QuitMode::LastWindowClosed`：关窗即退，
-///       由组件的退出钩子/实体 Drop 回收 pi）；
-/// 输入: 无（`PI_BIN` 环境变量覆盖二进制路径）；
+///       按 [`RunOptions::host_form`] 选构造路径，按 `prompt` 做启动注入，
+///       然后进入 gpui 事件循环（`QuitMode::LastWindowClosed`：关窗即退；
+///       接管形态由组件的退出钩子/实体 Drop 回收 pi，宿主形态由本函数在
+///       事件循环退出后回收——会话生死归宿主）；
+/// 输入: opts — 启动配置（见 [`RunOptions`]）；
 /// 输出: 无返回值；正常退出码 0，启动失败退出码 1（stderr 中文可读错误）。
 /// pi `scrollbarTrack` 预计算（light.json okhsl → sRGB，task1.4）。
 const SCROLLBAR_TRACK_LIGHT: &str = "#e1e3e4";
@@ -67,8 +189,11 @@ pub(crate) fn apply_pi_scrollbar_tokens(cx: &mut gpui_kit::App) {
     Theme::change(mode, None, cx);
 }
 
-pub fn run() {
-    let binary = crate::rpc::resolve_binary();
+pub fn run_with(opts: RunOptions) {
+    let binary = opts
+        .pi_bin
+        .clone()
+        .unwrap_or_else(crate::rpc::resolve_binary);
 
     // 测试工具注入（tool-bridge）：只有 standalone GPUI 窗口注入 `test_msgbox`；
     // 终端 TUI 不注入，嵌入形态由外部宿主自带 executor（design D8）。
@@ -89,7 +214,7 @@ pub fn run() {
     let session_handle = bridge.server.session_handle();
     let _bridge = bridge.server;
 
-    let session = match RpcSession::spawn_with_env(&binary, &args, None, &env) {
+    let session = match RpcSession::spawn_with_env(&binary, &args, opts.cwd.as_deref(), &env) {
         Ok(session) => session,
         Err(e) => {
             // 展示可读错误并干净结束（spec: pi 缺失 / 探活失败两 scenario）。
@@ -99,6 +224,21 @@ pub fn run() {
         }
     };
     let req_rx = std::sync::Mutex::new(req_rx);
+
+    // 6.1 两条构造路径：宿主形态会话**留在本函数**（事件循环退出后由宿主回收），
+    // 接管形态会话按值移交组件（关窗由组件回收）。
+    let mut held = Some(session);
+    let mount = if opts.host_form {
+        let s = held.as_ref().expect("会话已建立");
+        Mount::Host {
+            actor: s.actor_ref(),
+            commander: s.command_sender(),
+            probe: s.probe.clone(),
+        }
+    } else {
+        Mount::Takeover(held.take().expect("会话已建立"))
+    };
+    let prompt = opts.prompt.clone();
 
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
@@ -127,10 +267,14 @@ pub fn run() {
             let sub =
                 window.observe_window_appearance(crate::gpui_agent::theme::on_appearance_changed);
             cx.set_global(crate::gpui_agent::theme::AppearanceSubscription(sub));
-            let terminal = cx.new(|cx| GPUIAgentTerminal::new(session, window, cx));
-            // 注册桥会话句柄：探活/切会话时 App 同步路径，桥据此写等待文件。
+            let terminal = cx.new(|cx| mount.build(window, cx));
             terminal.update(cx, |term, cx| {
+                // 注册桥会话句柄：探活/切会话时 App 同步路径，桥据此写等待文件。
                 term.register_session_handle(session_handle.clone());
+                // 6.2 启动注入：写入并提交初始输入，无需人工输入即可复现场景。
+                if let Some(p) = prompt.clone() {
+                    term.submit_prompt(&p, window, cx);
+                }
                 let _ = cx;
             });
             // 开窗即聚焦输入窗（后续焦点由 gpui 焦点环/点击维护）。
@@ -141,6 +285,10 @@ pub fn run() {
         })
         .expect("打开窗口失败");
     });
+
+    // 宿主形态：事件循环退出后由**宿主**回收会话（组件全程未持有所有权；
+    // 接管形态此处已 None——会话已移交组件，由组件的退出钩子回收）。
+    drop(held);
 }
 
 /// 消息框泵：把桥线程的弹框请求搬到 GPUI 前台执行。
@@ -157,7 +305,7 @@ fn spawn_message_box_pump(
     cx: &mut gpui_kit::App,
 ) {
     let (tx, mut async_rx) = tokio::sync::mpsc::unbounded_channel::<MsgBoxRequest>();
-    std::thread::spawn(move || {
+    crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Session, move || {
         // 锁只在这一条线程里取：桥线程只持有发送端。
         let rx = match rx.lock() {
             Ok(guard) => guard,

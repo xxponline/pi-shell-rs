@@ -29,7 +29,7 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::app::host_api::HostApi;
 use crate::app::theme::TuiTheme;
 use crate::app::{
-    App as AppState, GridLine, Seg, SegRole, UiEvent, bash_entry_model, notice_model,
+    App as AppState, EventSink, GridLine, Seg, SegRole, UiEvent, bash_entry_model, notice_model,
     thinking_seqs, thinking_visible, tool_card_model_ctx,
 };
 use crate::gpui_agent::actor::{RpcActor, RpcSession, Subscribe};
@@ -379,11 +379,39 @@ const GRID_FONT_FALLBACKS: &[&str] = &[
     "DejaVu Sans Mono", // Linux 通用兜底
 ];
 
+/// 回流注入点：决定“后台产生的事件”如何进入 gpui 前台。
+///
+/// 该选择发生在**运行期**而非编译期：`cfg(test)` 只对本 crate 的直接构建成立，
+/// 依赖方恒为 false，用它分叉会使依赖方拿到的类型形状与本仓测试的不同（
+/// spec: embedder-contract「宿主可见形状不随内部编译配置改变」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SinkMode {
+    /// 自动唤醒（生产/独立窗口/宿主生产码路）：后台转发线程 + 前台任务批量
+    /// 应用，事件到达即重绘，不依赖调用方动作。
+    #[default]
+    Auto,
+    /// 显式推进（测试与无界面消费方）：事件只入队不唤醒前台，由调用方在等待
+    /// 点调 [`GPUIAgentTerminal::advance`] 同步取空——不需要关闭调度器的
+    /// 非确定性检测。
+    Manual,
+}
+
+impl SinkMode {
+    /// 是否安装前台泵任务（同时决定接收端归转发线程还是归组件留存）。
+    ///
+    /// 输入: 无；
+    /// 输出: `Auto` 为 true、`Manual` 为 false。
+    pub fn installs_pumps(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
 /// GPUIAgentTerminal：独立窗口/宿主内嵌的 Agent 终端组件。
 ///
 /// 两条构造路径（design D4）：`new()` 按值接管会话（关窗或 app 退出时
 /// 回收 pi——实体 Drop 与 `on_app_quit` 钩子双保险）；`from_parts()` 宿主
-/// 形态（会话外持、不注册关闭钩子，会话生死归宿主）。
+/// 形态（会话外持、不注册关闭钩子，会话生死归宿主）。两条路径各自另有
+/// `*_with_sink` 变体供选择 [`SinkMode`]，默认均为 [`SinkMode::Auto`]。
 pub struct GPUIAgentTerminal {
     /// 会话句柄（接管形态 Some——实体 Drop 即回收 pi；宿主形态 None，
     /// 会话生死归宿主，design D4）。
@@ -398,13 +426,12 @@ pub struct GPUIAgentTerminal {
     commander: CommandSender,
     /// 回报通道发送端（`handle_key`/异步补发的 UiEvent 出口）。
     ui_tx: Sender<UiEvent>,
-    /// 回报泵任务（仅生产：std→tokio→gpui 自动应用；gpui 测试调度器禁止
-    /// 后台线程唤醒前台任务，测试下不建泵，改由 `pump_ui_events` 拉取，task 6.2）。
-    #[cfg(not(test))]
-    _ui_task: Task<()>,
-    /// 回报通道接收端（仅测试：等待点显式拉取积压回报）。
-    #[cfg(test)]
-    ui_rx: Receiver<UiEvent>,
+    /// 回报泵前台任务（`SinkMode::Auto` 为 Some——std→tokio→gpui 自动应用；
+    /// `SinkMode::Manual` 为 None，改由 [`GPUIAgentTerminal::advance_ui_events`] 推进）。
+    _ui_pump: Option<Task<()>>,
+    /// 回报通道接收端（`Manual` 留存——等待点显式取空；`Auto` 已交后台转发
+    /// 线程接管故为 None）。
+    ui_rx: Option<Receiver<UiEvent>>,
     /// 内建虚拟滚动状态（task 5.2：行数对账与贴底跟随在渲染/归约泵同步）。
     scroller: Entity<MessageScrollerState>,
     /// Root 键位拦截订阅（RAII：实体销毁即反注册，防悬垂）。
@@ -417,14 +444,12 @@ pub struct GPUIAgentTerminal {
     /// app 退出钩子订阅（仅接管形态 Some；RAII：实体销毁即反注册，防悬垂；
     /// 宿主形态 None——不注册关闭钩子，design D4）。
     _quit: Option<Subscription>,
-    /// 归约泵任务（持有至实体销毁；实体释放后泵自动退出）。
-    /// 归约泵任务（仅生产态；测试态不装——见归约泵处注释）。
-    #[cfg(not(test))]
-    _reduce_task: Task<()>,
-    /// 自订阅事件接收端（仅测试：`cfg(test)` 不装归约泵，from_parts 的
-    /// 订阅层断言由此留存；`new()` 测试态不接管主订阅故为 None）。
-    #[cfg(test)]
-    sub_rx: Option<Receiver<ClientEvent>>,
+    /// 归约泵前台任务（`Auto` 为 Some，持有至实体销毁后自动退出；`Manual` 为 None）。
+    _reduce_pump: Option<Task<()>>,
+    /// 会话事件接收端（`Manual` 留存——[`GPUIAgentTerminal::advance_session_events`]
+    /// 显式取空，也是 `from_parts` 自订阅层的可观测点；`Auto` 已交转发线程接管故为
+    /// None；`new()` 在 `Manual` 下不接管主订阅（避免无人消费而积压）故同为 None）。
+    events_rx: Option<Receiver<ClientEvent>>,
     /// 计时走字任务（task 4.2）：存在运行中工具期间每 1s notify 重绘
     /// （`Elapsed …` 走字）；渲染点按 `has_running_tool` 对账起停（Drop
     /// 即取消），weak 实体升级失败自行退出。
@@ -511,16 +536,29 @@ impl TerminalState {
 }
 
 impl GPUIAgentTerminal {
-    /// 创建组件、接管主事件订阅并启动归约泵，注册 app 退出钩子。
+    /// 创建组件、接管主事件订阅并启动归约泵，注册 app 退出钩子（自动泵形态）。
     ///
-    /// 功能: 接管 `RpcSession` 主订阅 → 阻塞接收线程转投 tokio 通道 →
-    ///       gpui 任务逐条 `reduce` 进组件状态并 `notify` 重绘；
+    /// 功能: 等价 [`Self::new_with_sink`] 传 [`SinkMode::Auto`]；
+    /// 输入: session — 已探活的会话句柄；window/cx — 同 [`Self::new_with_sink`]；
+    /// 输出: 组件实例。
+    pub fn new(session: RpcSession, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_sink(session, SinkMode::Auto, window, cx)
+    }
+
+    /// 按值接管会话构造组件，并由调用方指定回流注入点。
+    ///
+    /// 功能: `Auto` 接管 `RpcSession` 主订阅 → 阻塞接收线程转投 tokio 通道 →
+    ///       gpui 任务逐条 `reduce` 进组件状态并 `notify` 重绘；`Manual` 不装泵
+    ///       也不接管主订阅（避免无人消费而积压，spec: 主订阅不积压），事件由
+    ///       调用方经 [`Self::advance`] 显式推进或 `state.reduce` 直注；
     ///       注册退出钩子 + 实体 Drop 双路回收 pi（幂等叠加）；
     /// 输入: session — 已探活的会话句柄（组件接管其生命周期与事件流）；
+    ///       mode — 回流注入点（见 [`SinkMode`]）；
     ///       window/cx — gpui 窗口与实体上下文（注册钩子/拉起归约泵）；
     /// 输出: 组件实例（供 `cx.new` 挂到窗口）。
-    pub fn new(
-        #[cfg_attr(test, allow(unused_mut))] mut session: RpcSession,
+    pub fn new_with_sink(
+        mut session: RpcSession,
+        mode: SinkMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -534,17 +572,15 @@ impl GPUIAgentTerminal {
         });
         let probe = session.probe.clone();
         let commander = session.command_sender();
-        // 事件源：接管主订阅；测试态不接管（见归约泵处注释）。
-        #[cfg(not(test))]
-        let events = Some(session.take_events());
-        #[cfg(test)]
-        let events = None;
+        // 事件源：仅自动泵形态接管主订阅（显式推进形态无人消费，不接管）。
+        let events = mode.installs_pumps().then(|| session.take_events());
         Self::build(
             Some(session),
             Some(quit),
             &probe,
             commander,
             events,
+            mode,
             window,
             cx,
         )
@@ -568,6 +604,25 @@ impl GPUIAgentTerminal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::from_parts_with_sink(actor, commander, probe, SinkMode::Auto, window, cx)
+    }
+
+    /// 宿主形态构造（会话外持）并由调用方指定回流注入点。
+    ///
+    /// 功能: 同 [`Self::from_parts`]，但泵的装与不装由 `mode` 决定——`Manual`
+    ///       下自订阅接收端留存组件内，由 [`Self::advance`] 显式取空（消费方
+    ///       因此可在不开“放弃确定性调度”的前提下做集成测试）；
+    /// 输入: actor/commander/probe — 同 [`Self::from_parts`]；mode — 回流注入点；
+    ///       window/cx — 同上；
+    /// 输出: 组件实例；副作用同 [`Self::from_parts`]。
+    pub fn from_parts_with_sink(
+        actor: ActorRef<RpcActor>,
+        commander: CommandSender,
+        probe: serde_json::Value,
+        mode: SinkMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // 自订阅（design D2）：阻塞入队即返回——tell 不等回复，但 FIFO
         // 邮箱保证本订阅先于构造返回后的任何事件被处理。
         let (tx, rx) = std::sync::mpsc::channel();
@@ -577,25 +632,29 @@ impl GPUIAgentTerminal {
             // 而非静默无事件。
             let _ = fallback.send(ClientEvent::Closed);
         }
-        Self::build(None, None, &probe, commander, Some(rx), window, cx)
+        Self::build(None, None, &probe, commander, Some(rx), mode, window, cx)
     }
 
     /// 两条构造路径共享的组件体（design D4：渲染/输入/归约行为一致）。
     ///
-    /// 功能: 探活注入 → 控件/订阅/键位拦截 → 归约泵（事件源由入参提供）；
+    /// 功能: 探活注入 → 控件/订阅/键位拦截 → 两条回流通道按 `mode` 装泵或留存；
     /// 输入: session — 接管形态的会话句柄（宿主形态 None，实体 Drop 即
     ///       回收）；quit — 退出钩子（宿主形态 None，不注册关闭钩子）；
     ///       probe — 探活快照（apply_get_state 同源注入）；
-    ///       commander — 命令句柄；events — 事件接收端（生产态必有、起
-    ///       归约泵；测试态 new() 为 None、from_parts 留存 `sub_rx` 供
-    ///       订阅层断言）；window/cx — 同 `new()`；
-    /// 输出: 组件实例。
+    ///       commander — 命令句柄；events — 事件接收端（`Auto` 交转发线程并起
+    ///       归约泵；`Manual` 留存组件内供显式推进与订阅层断言；接管形态在
+    ///       `Manual` 下为 None）；mode — 回流注入点（见 [`SinkMode`]）；
+    ///       window/cx — 同 `new()`；
+    /// 输出: 组件实例——两条通道与泵任务的**字段形状与 `mode` 无关**（均为
+    ///       Option），依赖方不再因本 crate 的编译态不兼容而拿到另一形状。
+    #[allow(clippy::too_many_arguments)]
     fn build(
         session: Option<RpcSession>,
         quit: Option<Subscription>,
         probe: &serde_json::Value,
         commander: CommandSender,
         events: Option<Receiver<ClientEvent>>,
+        mode: SinkMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -661,21 +720,23 @@ impl GPUIAgentTerminal {
             state.app.settings_path(),
         );
 
-        // 回报泵（task 6.2）：异步命令应答/排队回填不依赖下一次按键。
-        // 生产（真实调度器）：std → tokio → gpui 任务逐条应用并重绘；
-        // 测试（gpui 测试调度器禁止后台线程唤醒前台任务，非确定性检测）：
-        // 接收端留在组件里，由测试在等待点 `pump_ui_events` 显式拉取。
-        #[cfg(not(test))]
-        let ui_task = {
+        // 回报通道（task 6.2）：异步命令应答/排队回填不依赖下一次按键。
+        // 注入点选择（spec: embedder-contract「唤醒机制由调用方选择」）：
+        //   Auto   —— std 转发线程 → tokio 通道 → gpui 任务批量应用并重绘；
+        //   Manual —— 不建转发线程也不装泵，接收端留存组件内，由调用方在等待点
+        //             经 `advance_ui_events` 显式取空。
+        // 两分支产出同一字段形状（(Option<Task>, Option<Receiver>)）：不再有
+        // 编译期分叉，依赖方与本仓测试拿到的是同一个类型（design D1）。
+        let (ui_pump, ui_rx) = if mode.installs_pumps() {
             let (uiq_tx, mut uiq_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
-            std::thread::spawn(move || {
+            crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Session, move || {
                 while let Ok(ev) = ui_rx.recv() {
                     if uiq_tx.send(ev).is_err() {
                         break; // 消费方（实体）已释放
                     }
                 }
             });
-            cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let task = cx.spawn(async move |this, cx: &mut AsyncApp| {
                 while let Some(first) = uiq_rx.recv().await {
                     // 攒批（task 5.5）：一批回报一次应用、一次重绘。
                     let mut batch = vec![first];
@@ -694,7 +755,10 @@ impl GPUIAgentTerminal {
                         break; // 实体已释放，泵退出
                     }
                 }
-            })
+            });
+            (Some(task), None)
+        } else {
+            (None, Some(ui_rx))
         };
 
         // 键位拦截（task 4.3 + 6.2）：三区路由——浮层打开全量接管、
@@ -798,18 +862,23 @@ impl GPUIAgentTerminal {
         // 非确定性并 panic（ext 对话 send_raw 回执走事件流时实测触发，
         // add-gpui-overlays task 5.5）。不接管主订阅：会话内接收端继续排队，
         // 测试结束随实体 Drop 回收。
-        #[cfg(not(test))]
-        let reduce_task = {
-            let events = events.expect("生产态构造必提供事件接收端");
+        // 装泵与否由注入点决定（design D1，spec: embedder-contract「唤醒机制由
+        // 调用方选择」）：`Auto` 建转发线程与前台泵任务；`Manual` 两者皆无——
+        // 接收端留存组件内，由 `advance_session_events` 显式取空，或由调用方
+        // 直调 `state.reduce` 注入。后台线程 wake gpui 前台任务会被测试调度器
+        // 判为非确定性并 panic（ext 对话 send_raw 回执走事件流时实测触发，
+        // add-gpui-overlays task 5.5），故该选择 MUST 是运行期入参而非编译期分叉。
+        let (reduce_pump, events_rx) = if mode.installs_pumps() {
+            let events = events.expect("自动泵形态构造必提供事件接收端");
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            std::thread::spawn(move || {
+            crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Session, move || {
                 while let Ok(event) = events.recv() {
                     if tx.send(event).is_err() {
                         break; // 消费方（实体）已释放
                     }
                 }
             });
-            cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let task = cx.spawn(async move |this, cx: &mut AsyncApp| {
                 while let Some(first) = rx.recv().await {
                     // 攒批（task 5.5）：把已到达的事件一次应用——流式事件风暴
                     // 只触发一帧，帧数不随事件数线性增长。
@@ -835,13 +904,13 @@ impl GPUIAgentTerminal {
                         break; // 实体已释放，泵退出
                     }
                 }
-            })
+            });
+            (Some(task), None)
+        } else {
+            // 显式推进形态：接收端留存组件内——`from_parts` 的自订阅由此观测；
+            // `new()` 在该形态不接管主订阅故为 None。
+            (None, events)
         };
-
-        // 测试态不装归约泵（见上）：接收端留存组件内——from_parts 的
-        // 订阅层断言由此观测；new() 测试态不接管主订阅故为 None。
-        #[cfg(test)]
-        let sub_rx = events;
 
         // 等待恢复（add-session-wait 6.3）：`test_wait` 产生的等待自动复现
         // 消息框（离线 → 启动 → 交付 可手测）；其它来源的等待只禁入不弹框。
@@ -850,15 +919,14 @@ impl GPUIAgentTerminal {
             .as_ref()
             .and_then(|b| b.wait.as_ref().map(|w| w.wait_id.clone()));
 
-        // 宿主会话操作句柄（`add-host-session-api` D1/D8）：探活期先自建
-        // 共享会话句柄（App 尚未被窗口注册桥句柄），窗口随后注册时整体
-        // 换新——HostApi 始终可用，DebugView 不会拿到悬空句柄。
-        let session_handle = state
-            .app
-            .session_handle()
-            .unwrap_or_else(|| std::sync::Arc::new(std::sync::RwLock::new(None)));
-        state.app.set_session_handle(session_handle.clone());
-        let host = HostApi::new(commander.clone(), session_handle, ui_tx.clone());
+        // 宿主会话操作句柄（`add-host-session-api` D1/D8）：持 App 的**稳定
+        // 路径槽**（design D2）——桥句柄晚到只换 App 的 `session_handle`，槽的
+        // 身份不变，HostApi 因此无需重建（`register_session_handle` 不再反向补焊）。
+        let host = HostApi::new(
+            commander.clone(),
+            state.app.path_slot(),
+            EventSink::Channel(ui_tx.clone()),
+        );
         let debug = DebugSubsystem::with_session_api();
         let debug_open = false;
 
@@ -870,19 +938,15 @@ impl GPUIAgentTerminal {
             scroller,
             commander,
             ui_tx,
-            #[cfg(not(test))]
-            _ui_task: ui_task,
-            #[cfg(test)]
+            _ui_pump: ui_pump,
             ui_rx,
             _quit: quit,
             _interceptor: interceptor,
             _change_sub: change_sub,
             _focus_in_sub: focus_in_sub,
             _focus_out_sub: focus_out_sub,
-            #[cfg(not(test))]
-            _reduce_task: reduce_task,
-            #[cfg(test)]
-            sub_rx,
+            _reduce_pump: reduce_pump,
+            events_rx,
             timer_task: None,
             message_box,
             replayed_wait,
@@ -1007,6 +1071,39 @@ impl GPUIAgentTerminal {
         });
     }
 
+    /// 组件是否已呈现**断开态**（pi stdout 已关闭；6.1 宿主夹具观测点）。
+    ///
+    /// 功能: 暴露归约层的 `closed` 标志——宿主形态下会话被**外部**关闭时，
+    ///       经 actor 订阅回流到本组件并置位，渲染面随之显示断开态；
+    /// 输入: 无；
+    /// 输出: `true` = 已收到 `Closed` 事件（断开态），`false` = 连接仍在
+    pub fn is_closed(&self) -> bool {
+        self.state.closed
+    }
+
+    /// 写入并提交初始输入（6.2 最小启动注入：`--prompt`，夹具/宿主启动用）。
+    ///
+    /// 功能: 把文本写进共享编辑器 → 同步进内建 Textarea → 走与回车**完全相同**
+    ///       的提交通路（`App::handle_key(Enter)`）——注入内容会真正发起对话，
+    ///       而非仅预填输入框；
+    /// 输入: text — 初始输入正文；window/cx — gpui 窗口与实体上下文；
+    /// 输出: 无返回值；副作用为清空输入区并发出一条 `prompt` 命令
+    pub fn submit_prompt(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.app.editor.replace(text);
+        self.push_editor_to_textarea(window, cx);
+        self.state.app.handle_key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            &self.commander,
+            &self.ui_tx,
+        );
+        // 提交后共享编辑器已清空：回写 Textarea，界面与共享层一致。
+        self.push_editor_to_textarea(window, cx);
+        cx.notify();
+    }
+
     /// 处理一次键击（keystroke 拦截层的纯逻辑核心，可无 TTY 单测）。
     ///
     /// 注册工具桥的会话文件共享句柄（standalone/宿主窗口形态）。
@@ -1018,10 +1115,9 @@ impl GPUIAgentTerminal {
         &mut self,
         handle: std::sync::Arc<std::sync::RwLock<Option<std::path::PathBuf>>>,
     ) {
-        self.state.app.set_session_handle(handle.clone());
-        // 桥句柄替换后 HostApi 必须跟上，否则 DebugView/宿主接口读到的是
-        // build 期自建的空句柄（`add-host-session-api` D1）。
-        self.host = HostApi::new(self.commander.clone(), handle, self.ui_tx.clone());
+        // 只把桥句柄交给 App（写穿目标）；HostApi 读的是稳定路径槽（design D2），
+        // 槽身份不随桥句柄更换而变化，故**无需重建控制面**（反向补焊已消失）。
+        self.state.app.set_session_handle(handle);
     }
 
     /// 执行一次调试动作（`add-host-session-api` 6.3/6.4）。
@@ -1087,6 +1183,43 @@ impl GPUIAgentTerminal {
                 let host = self.host.clone();
                 self.spawn_debug_op("new_session", move || host.new_session(), cx);
             }
+            DebugAction::WaitState => {
+                // 同步纯读（零 RPC）：无等待也给明确回执，便于人工判定。
+                let text = match self.host.wait_state() {
+                    Some(w) => format!(
+                        "wait_id={} status={:?} tool={} payload={}",
+                        w.wait_id, w.status, w.tool, w.payload
+                    ),
+                    None => "(未处于等待)".to_string(),
+                };
+                self.debug.set_output("out", format!("wait_state → {text}"));
+            }
+            DebugAction::Deliver => {
+                // 等待标识取当前等待，正文取输入框（单输入框双用途）。
+                let body = self.debug_input.read(cx).value().trim().to_string();
+                let Some(wait) = self.host.wait_state() else {
+                    self.debug
+                        .set_output("out", "deliver → 未处于等待（先点 wait_state）".to_string());
+                    cx.notify();
+                    return;
+                };
+                if body.is_empty() {
+                    self.debug
+                        .set_output("out", "deliver → 请先在输入框填反馈正文".to_string());
+                    cx.notify();
+                    return;
+                }
+                let host = self.host.clone();
+                let wait_id = wait.wait_id;
+                self.spawn_debug_op(
+                    &format!("deliver({wait_id})"),
+                    move || match host.deliver(&wait_id, &body) {
+                        Ok(o) => (true, format!("{o:?}")),
+                        Err(e) => (false, e),
+                    },
+                    cx,
+                );
+            }
         }
         cx.notify();
     }
@@ -1106,7 +1239,7 @@ impl GPUIAgentTerminal {
     {
         self.debug.set_output("out", format!("{label} → 进行中…"));
         let (tx, rx) = std::sync::mpsc::channel::<(bool, String)>();
-        std::thread::spawn(move || {
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
             let _ = tx.send(op());
         });
         let label = label.to_string();
@@ -1454,20 +1587,64 @@ impl GPUIAgentTerminal {
         }
     }
 
-    /// 拉取并应用积压的回报事件（仅测试；task 6.2）。
+    /// 显式推进回报通道：取空已到达的回报并逐条应用。
     ///
-    /// 功能: `try_recv` 循环逐条走 [`Self::apply_ui_event`]——gpui 测试调度
-    ///       器禁止后台线程唤醒前台任务，测试在等待点显式拉取；生产由回报
-    ///       泵任务自动应用（语义同源，仅唤醒机制不同）；
-    /// 输入: 无（读写 self）；
-    /// 输出: 无返回值；副作用为 notice/缓存/输入框更新。
-    #[cfg(test)]
-    fn pump_ui_events(&mut self, cx: &mut Context<Self>) {
-        while let Ok(ev) = self.ui_rx.try_recv() {
+    /// 功能: 将留存的本机接收端暂时取出，`try_recv` 循环逐条走
+    ///       [`Self::apply_ui_event`]，再放回——与自动泵同源（仅唤醒机制不同）；
+    ///       `Auto` 形态接收端已交转发线程（字段为 None），调用本方法无作用；
+    /// 输入: cx — 实体上下文；
+    /// 输出: 无返回值；副作用为 notice/缓存/输入框更新与等待补框。
+    pub fn advance_ui_events(&mut self, cx: &mut Context<Self>) {
+        let Some(rx) = self.ui_rx.take() else {
+            return;
+        };
+        while let Ok(ev) = rx.try_recv() {
             self.apply_ui_event(&ev, cx);
         }
+        self.ui_rx = Some(rx);
         // 等待可能因回报事件激活 → 补框（与生产泵同源）。
         self.maybe_replay_wait_box(cx);
+    }
+
+    /// 显式推进会话事件通道：取空已到达事件并批量归约。
+    ///
+    /// 功能: 逐条 `try_recv` 攒成一批后走与归约泵相同的 `state.reduce` 循环
+    ///       （不相交借用同泵一致），并补做等待补框与 scroller 对账；`Auto`
+    ///       形态事件由前台泵自动消费（字段为 None），调用本方法无作用；
+    /// 输入: cx — 实体上下文；
+    /// 输出: 无返回值；副作用为会话状态、消息框与滚动对账。
+    pub fn advance_session_events(&mut self, cx: &mut Context<Self>) {
+        let Some(rx) = self.events_rx.take() else {
+            return;
+        };
+        let mut batch = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            batch.push(event);
+        }
+        self.events_rx = Some(rx);
+        if batch.is_empty() {
+            return;
+        }
+        {
+            let (state, commander, ui_tx) = (&mut self.state, &self.commander, &self.ui_tx);
+            for event in &batch {
+                state.reduce(event, commander, ui_tx);
+            }
+        }
+        self.maybe_replay_wait_box(cx);
+        self.sync_scroller(cx, true);
+        cx.notify();
+    }
+
+    /// 一次性推进两条回流通道（先会话事件、后回报事件）。
+    ///
+    /// 功能: 供无后台唤醒的消费方（确定性测试、无界面宿主）在等待点调用，
+    ///       顺序与“会话事件 → 回报回填”的自然因果一致（design D1）；
+    /// 输入: cx — 实体上下文；
+    /// 输出: 无返回值；副作用为两条通道各自被取空。
+    pub fn advance(&mut self, cx: &mut Context<Self>) {
+        self.advance_session_events(cx);
+        self.advance_ui_events(cx);
     }
 }
 
@@ -3023,8 +3200,8 @@ mod tests {
     //! （宿主仓 terminal/mod.rs 同款教训：遮蔽后宏生成的 `#[test]` 递归展开）。
     use super::{
         Color, GPUIAgentTerminal, INPUT_WAIT_PLACEHOLDER, Keystroke, Modifiers, Route, ScrollDelta,
-        TerminalState, UiEvent, drain_pending, grid_metrics, grid_size, point, route_keystroke,
-        wait_box_from_recovered,
+        SinkMode, TerminalState, UiEvent, drain_pending, grid_metrics, grid_size, point,
+        route_keystroke, wait_box_from_recovered,
     };
     use crate::gpui_agent::actor::RpcSession;
     use crate::rpc::ClientEvent;
@@ -3119,7 +3296,16 @@ done
                     ..Default::default()
                 },
                 cx,
-                |window, cx| cx.new(|cx| GPUIAgentTerminal::new(session, window, cx)),
+                |window, cx| {
+                    cx.new(|cx| {
+                        GPUIAgentTerminal::new_with_sink(
+                            session,
+                            SinkMode::Manual,
+                            window,
+                            cx,
+                        )
+                    })
+                },
             )
             .expect("open test window")
         });
@@ -3511,7 +3697,7 @@ done
         // 应答 → UiEvent → ui_rx 是异步链：轮询拉回报泵直到回填（≤2s）。
         let mut restored = String::new();
         for _ in 0..80 {
-            cx.update(|cx| term.update(cx, |term, cx| term.pump_ui_events(cx)));
+            cx.update(|cx| term.update(cx, |term, cx| term.advance(cx)));
             restored = input_value(cx);
             if restored.contains("queued msg") {
                 break;
@@ -3607,7 +3793,7 @@ done
         // 应答 → AsyncData → 回报泵（测试需显式拉）→ sink 落文本。
         let mut copied = String::new();
         for _ in 0..80 {
-            cx.update(|cx| term.update(cx, |term, cx| term.pump_ui_events(cx)));
+            cx.update(|cx| term.update(cx, |term, cx| term.advance(cx)));
             copied = got.lock().unwrap().clone();
             if !copied.is_empty() {
                 break;
@@ -3641,7 +3827,7 @@ done
         );
         let mut notice = None;
         for _ in 0..80 {
-            cx.update(|cx| term.update(cx, |term, cx| term.pump_ui_events(cx)));
+            cx.update(|cx| term.update(cx, |term, cx| term.advance(cx)));
             notice = cx.update(|cx| term.read(cx).state.app.notice.clone());
             if notice.is_some() {
                 break;
@@ -4139,7 +4325,7 @@ done
         // 泵 get_state 回填（退 loading）：RPC 线程真实时序，轮询拉取。
         let mut loaded = false;
         for _ in 0..100 {
-            cx.update(|cx| term.update(cx, |term, cx| term.pump_ui_events(cx)));
+            cx.update(|cx| term.update(cx, |term, cx| term.advance(cx)));
             let loading = cx.update(|cx| match &term.read(cx).state.app.overlay {
                 Some(Overlay::Settings { loading, .. }) => *loading,
                 _ => true,
@@ -4176,7 +4362,7 @@ done
             cx.update_window(handle, |_, window, cx| window.press("enter", cx))
                 .expect("enter");
             cx.run_until_parked();
-            cx.update(|cx| term.update(cx, |term, cx| term.pump_ui_events(cx)));
+            cx.update(|cx| term.update(cx, |term, cx| term.advance(cx)));
             cx.update_window(handle, |_, window, cx| window.render_frame(cx))
                 .expect("render");
             let got = cx.update(|cx| (ThemeState::get(cx).setting, Theme::global(cx).mode));
@@ -4479,10 +4665,10 @@ done
         // 等回填（后台线程 + 轮询；不靠 run_until_parked 一把梭）
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
-            // 测试态不装回报泵（生产由 `_ui_task` 自动应用）：显式拉取，
+            // 显式推进形态不装回报泵（Auto 形态由 `_ui_pump` 自动应用）：取空推进，
             // 否则 StateApplied 不落地、本地同步永远等不到——放在最前并
             // 加密，保证 500ms 同步窗口内至少泵到一次。
-            cx.update(|cx| term.update(cx, |t, cx| t.pump_ui_events(cx)));
+            cx.update(|cx| term.update(cx, |t, cx| t.advance(cx)));
             cx.run_until_parked();
             render(cx);
             let text = frame_texts(cx);
@@ -4770,7 +4956,7 @@ done
         });
         replay(cx);
         set_wait(cx, true);
-        cx.update(|cx| term.update(cx, |t, cx| t.pump_ui_events(cx)));
+        cx.update(|cx| term.update(cx, |t, cx| t.advance(cx)));
         assert!(box_open(cx), "回报泵应接线补框");
     }
 
@@ -5161,7 +5347,7 @@ done
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             cx.run_until_parked();
-            cx.update(|cx| term.update(cx, |term, cx| term.pump_ui_events(cx)));
+            cx.update(|cx| term.update(cx, |term, cx| term.advance(cx)));
             let loading = cx.update(|cx| {
                 matches!(
                     term.read(cx).state.app.overlay,
@@ -6299,7 +6485,16 @@ done
                     ..Default::default()
                 },
                 cx,
-                |window, cx| cx.new(|cx| GPUIAgentTerminal::new(session, window, cx)),
+                |window, cx| {
+                    cx.new(|cx| {
+                        GPUIAgentTerminal::new_with_sink(
+                            session,
+                            SinkMode::Manual,
+                            window,
+                            cx,
+                        )
+                    })
+                },
             )
             .expect("open test window")
         });
@@ -6547,8 +6742,14 @@ done
                     },
                     cx,
                     |window, cx| {
-                        let terminal =
-                            cx.new(|cx| GPUIAgentTerminal::new(session, window, cx));
+                        let terminal = cx.new(|cx| {
+                            GPUIAgentTerminal::new_with_sink(
+                                session,
+                                SinkMode::Manual,
+                                window,
+                                cx,
+                            )
+                        });
                         terminal.read(cx).input_focus().focus(window, cx);
                         terminal
                     },
@@ -6559,6 +6760,75 @@ done
             .expect("render frame");
         cx.run_until_parked();
         (handle, entity)
+    }
+
+    /// 显式推进形态的回报通道：入队后状态不变、推进后按序全部生效、
+    /// 通道关闭时静默退出（spec: embedder-contract「唤醒机制由调用方选择」）。
+    ///
+    /// 功能: 开 `Manual` 形态窗口 → 经组件自身 `ui_tx` 入队两条回报 → 断言
+    ///       未推进时状态不变 → `advance` 后断言按序生效（后写胜出）→ 换入
+    ///       已关闭的接收端再推进 → 不 panic；
+    /// 输入: 测试上下文（fake pi 提供会话）；
+    /// 输出: 断言通过（实体 Drop 回收 fake pi）。
+    #[gpui_kit::test]
+    fn manual_sink_advance_applies_queued_events_in_order(cx: &mut TestAppContext) {
+        let path = write_stub("sink-advance");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        cx.update(gpui_kit::init);
+        let (_handle, term) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(800.), px(600.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        GPUIAgentTerminal::new_with_sink(
+                            session,
+                            SinkMode::Manual,
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            )
+            .expect("open test window")
+        });
+
+        // 入队两条回报：不推进时状态不应变化（泵未被唤醒）。
+        cx.update(|cx| {
+            term.update(cx, |term, _| {
+                term.ui_tx
+                    .send(UiEvent::Info("first".into()))
+                    .expect("入队 first");
+                term.ui_tx
+                    .send(UiEvent::Info("second".into()))
+                    .expect("入队 second");
+                assert!(term.state.app.notice.is_none(), "入队后未推进不应生效");
+            });
+        });
+        // 推进：两条按序全部生效（notice 为后写值 → 顺序可证）。
+        cx.update(|cx| term.update(cx, |term, cx| term.advance(cx)));
+        let notice = cx.update(|cx| term.read(cx).state.app.notice.clone());
+        assert_eq!(
+            notice.map(|(t, _)| t),
+            Some("second".into()),
+            "推进后两条回报应按序生效"
+        );
+
+        // 通道已关：try_recv 得 Disconnected 即静默退出，不 panic。
+        cx.update(|cx| {
+            term.update(cx, |term, cx| {
+                let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
+                drop(tx);
+                term.ui_rx = Some(rx);
+                term.advance_ui_events(cx);
+            });
+        });
     }
 
     /// 用给定会话以宿主形态（from_parts）开窗并聚焦输入窗——会话仍由测试
@@ -6602,7 +6872,14 @@ done
                     cx,
                     |window, cx| {
                         let terminal = cx.new(|cx| {
-                            GPUIAgentTerminal::from_parts(actor, commander, probe, window, cx)
+                            GPUIAgentTerminal::from_parts_with_sink(
+                                actor,
+                                commander,
+                                probe,
+                                SinkMode::Manual,
+                                window,
+                                cx,
+                            )
                         });
                         terminal.read(cx).input_focus().focus(window, cx);
                         terminal
@@ -6774,7 +7051,7 @@ done
     ) -> String {
         cx.run_until_parked();
         cx.update(|cx| {
-            term.update(cx, |term, cx| term.pump_ui_events(cx));
+            term.update(cx, |term, cx| term.advance(cx));
             // 断言内建编辑器（用户可见）文本，而非 App 镜像（task 6.2 措辞）。
             term.read(cx).textarea.read(cx).value().to_string()
         })
@@ -6874,7 +7151,7 @@ done
         // 3) 泵回报 → 回填 + 补全重算 → skill:demo 入菜单（轮询 ≤2s）。
         let mut found = false;
         for _ in 0..80 {
-            cx.update(|cx| term.update(cx, |term, cx| term.pump_ui_events(cx)));
+            cx.update(|cx| term.update(cx, |term, cx| term.advance(cx)));
             found = cx.update(|cx| {
                 term.read(cx)
                     .state
@@ -7157,7 +7434,7 @@ done
         assert_eq!(editor_text(cx, &term), "", "带参 model 提交后输入应清空");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
-            cx.update(|cx| term.update(cx, |term, cx| term.pump_ui_events(cx)));
+            cx.update(|cx| term.update(cx, |term, cx| term.advance(cx)));
             cx.update_window(handle, |_, window, cx| window.render_frame(cx))
                 .expect("render");
             cx.run_until_parked();
@@ -7315,9 +7592,9 @@ done
             .expect("kick 命令应成功");
         let ev = cx.update(|cx| {
             let t = term.read(cx);
-            t.sub_rx
+            t.events_rx
                 .as_ref()
-                .expect("from_parts 测试态应留存自订阅接收端")
+                .expect("from_parts 显式推进形态应留存自订阅接收端")
                 .recv_timeout(Duration::from_secs(2))
         });
         match ev {

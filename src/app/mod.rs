@@ -26,6 +26,7 @@ mod terminal;
 pub mod embed;
 pub mod host_api; // 宿主会话操作句柄（add-host-session-api D1：embed/GPUI 同源）
 pub mod theme;
+pub mod render_oracle; // 整帧取格观测口（render-oracle D7：draw 格子序列重建整帧）
 pub mod virtual_terminal;
 pub mod tools; // GPUI/跨模块经 crate::app::tools 直取（task3.3 穿参）
 pub(crate) mod view; // GPUI 复用补全窗口常量等（add-gpui-overlays D4：仅加法）
@@ -33,7 +34,6 @@ mod wrap;
 
 use std::io;
 use std::sync::mpsc::{Receiver, Sender};
-use std::thread;
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -47,7 +47,7 @@ use crate::app::editor::EditorBuffer;
 use crate::app::event::AsyncKind;
 use crate::wait::{WaitState, read_wait};
 /// 核心事件回报通道载荷（GPUI 前端接 `handle_key` 回报，additive 导出）。
-pub use crate::app::event::UiEvent;
+pub use crate::app::event::{EventSink, UiEvent};
 /// 中性 cell 布局行/段（wrap 抽核产物，GPUI 渲染面直绘用，additive 导出）。
 pub use crate::app::wrap::{GridLine, GridSeg};
 /// GPUI 条目渲染的偏好类型（additive 导出；chat 模块本身保持私有）。
@@ -274,6 +274,12 @@ pub struct App {
     /// 工具桥的会话文件共享句柄（仅有桥形态注册；`session_file` 变化时同步，
     /// 供桥写伴生等待文件定位——`add-session-wait` design D2）。
     session_handle: Option<std::sync::Arc<std::sync::RwLock<Option<std::path::PathBuf>>>>,
+    /// 稳定会话路径槽（design D2：控制面的读取点，**身份永不更换**）。
+    ///
+    /// 与 `session_handle` 的分工：桥句柄晚到时只换 `session_handle`，本槽保持
+    /// 同一 `Arc`——`HostApi` 持有它即可永远读到当前路径，`register_session_handle`
+    /// 因此无需重建控制面（反向补焊消失）。`sync_session_handle` 每次双写两者。
+    path_slot: std::sync::Arc<std::sync::RwLock<Option<std::path::PathBuf>>>,
     /// 当前会话的等待状态（伴生文件的缓存视图，与 `Phase` 正交——design D7）。
     ///
     /// 只在四个确定点重读（design D3）：探活/切会话、`tool_execution_end`、
@@ -401,6 +407,7 @@ impl App {
             last_ctrl_c: None,
             session_file: None,
             session_handle: None,
+            path_slot: std::sync::Arc::new(std::sync::RwLock::new(None)),
             wait: None,
             input_locked: false,
             compact_queue: Vec::new(),
@@ -437,31 +444,48 @@ impl App {
         self.sync_session_handle();
     }
 
-    /// 取会话文件共享句柄（宿主会话操作句柄的原料之一）。
+    /// 取已注册的工具桥句柄（仅有桥形态；无桥为 `None`）。
     ///
-    /// 功能: 暴露与工具桥 / embed 同一份会话路径真相的共享句柄；
+    /// 功能: 暴露桥的会话路径共享句柄（供诊断/桥侧对账）；
     /// 输入: 无
-    /// 输出: Some(共享句柄) = 探活时已注入；None = 尚未建立会话通路
+    /// 输出: `Some(桥句柄)` = 已注册；`None` = 无桥形态。
+    ///       **读当前会话路径请用 [`Self::path_slot`]**
     pub fn session_handle(
         &self,
     ) -> Option<std::sync::Arc<std::sync::RwLock<Option<std::path::PathBuf>>>> {
         self.session_handle.clone()
     }
 
-    /// 把当前 `session_file` 同步进已注册的桥句柄。
+    /// 取稳定会话路径槽（宿主会话操作句柄的原料之一）。
     ///
-    /// 输入: 无（读 self.session_file / session_handle）；输出: 无返回；
-    ///       未注册句柄时为无操作，锁中毒时取中毒值继续写（不 panic）
+    /// 功能: 暴露控制面读取点——与桥句柄、`session_file` 同一份路径真相，
+    ///       且**身份永不更换**（桥句柄晚到也不影响已持有者）；
+    /// 输入: 无
+    /// 输出: 稳定槽句柄（恒 `Some` 包装的槽本身；无会话时槽内为 `None`）
+    pub fn path_slot(
+        &self,
+    ) -> std::sync::Arc<std::sync::RwLock<Option<std::path::PathBuf>>> {
+        self.path_slot.clone()
+    }
+
+    /// 把当前 `session_file` 同步进稳定路径槽与已注册的桥句柄（双写）。
+    ///
+    /// 输入: 无（读 self.session_file / path_slot / session_handle）；
+    /// 输出: 无返回；稳定槽恒写（控制面读点），桥句柄未注册时只写槽；
+    ///       锁中毒时取中毒值继续写（不 panic）
     fn sync_session_handle(&self) {
-        let Some(handle) = &self.session_handle else {
-            return;
-        };
         let path = self
             .session_file
             .as_ref()
             .map(std::path::PathBuf::from);
-        let mut guard = handle.write().unwrap_or_else(|e| e.into_inner());
-        *guard = path;
+        {
+            let mut guard = self.path_slot.write().unwrap_or_else(|e| e.into_inner());
+            *guard = path.clone();
+        }
+        if let Some(handle) = &self.session_handle {
+            let mut guard = handle.write().unwrap_or_else(|e| e.into_inner());
+            *guard = path;
+        }
     }
 
     /// 从 `get_state` 结果落地会话路径并同步桥句柄（探活与 StateApplied 同源）。
@@ -526,62 +550,33 @@ impl App {
 
     /// 交付反馈：校验等待 → 写交付意向 → 注入 `[反馈 <id>] 正文` → 清账。
     ///
+    /// 功能: 解析会话路径后交 [`crate::wait::deliver`]（磁盘与 RPC 核心，
+    ///       与宿主控制面共用同一份实现）；交付完成后重读等待状态；
     /// 输入: wait_id — 期望交付的等待标识（与当前不符即拒绝）；body — 业务
     ///       反馈正文（原样保留在前缀之后）；commander — 命令句柄
-    /// 输出: `Ok(`[`DeliverOutcome`]`)`；校验失败（无等待/标识不符）返回
-    ///       `Err` 且**不注入**；注入失败保持交付意向不清账（重启按 transcript
-    ///       幂等补齐，design D4）；副作用为写/清伴生文件与刷新 `self.wait`
+    /// 输出: `Ok(`[`DeliverOutcome`]`)`；校验失败/注入失败返回 `Err` 且**不注入**；
+    ///       注入失败保持交付意向不清账（重启按 transcript 幂等补齐，design D4）；
+    ///       副作用为写/清伴生文件与刷新 `self.wait`
     pub fn deliver(
         &mut self,
         wait_id: &str,
         body: &str,
         commander: &CommandSender,
     ) -> Result<crate::wait::DeliverOutcome, String> {
-        use crate::wait::{WaitStatus, clear_wait, read_wait, write_wait};
-
         let path = self
             .session_file
             .clone()
             .ok_or_else(|| "当前没有会话，无法交付".to_string())?;
-        let session = std::path::Path::new(&path);
-        // 校验：读文件而非缓存（交付以磁盘真相为准，缓存只供渲染）。
-        let state = read_wait(session)
-            .ok_or_else(|| format!("会话未处于等待（请求 waitId={wait_id}）"))?;
-        if state.wait_id != wait_id {
-            return Err(format!(
-                "等待标识不符：当前 {}，请求 {wait_id}",
-                state.wait_id
-            ));
-        }
-
-        // write-ahead：先记交付意向（含完整注入消息），注入中断也能在重启后
-        // 按 transcript 补齐（design D4）。
-        let message = crate::wait::feedback_message(wait_id, body);
-        let mut delivering = state.clone();
-        delivering.status = WaitStatus::Delivering;
-        delivering.message = Some(message.clone());
-        write_wait(session, &delivering).map_err(|e| format!("写交付意向失败: {e}"))?;
-
-        // 前缀由本层拼（幂等键），正文原样；followUp = 忙时排队、闲时开新轮。
-        let payload = serde_json::json!({
-            "type": "prompt",
-            "message": message,
-            "streamingBehavior": "followUp",
-        });
-        let resp = commander
-            .send_command(payload, Duration::from_secs(15), ResponsePolicy::RequireSuccess)
-            .map_err(|e| format!("注入反馈失败（等待保留，可重试）: {e}"))?;
-
-        if let Err(e) = clear_wait(session) {
-            return Err(format!("反馈已注入但清账失败（勿重复交付）: {e}"));
-        }
+        let out = crate::wait::deliver(std::path::Path::new(&path), wait_id, body, commander)?;
         // 确定点④：交付完成后重读，输入随即解禁。
         self.refresh_wait();
-        Ok(crate::wait::DeliverOutcome::from_disposition(&resp))
+        Ok(out)
     }
 
     /// 启动补齐中断的交付（write-ahead 幂等恢复，design D4）。
     ///
+    /// 功能: 解析会话路径后交 [`crate::wait::recover_pending`]（磁盘与 RPC
+    ///       核心）；处理完成后重读等待状态；
     /// 输入: commander — 命令句柄（仅在需要重注时用到）
     /// 输出: `Ok(None)` = 无待处理或已注入过（清账完成）；`Ok(Some(outcome))` =
     ///       本次重注的结果；`Err` = 重注失败（交付意向保留，下次启动再补）。
@@ -590,42 +585,12 @@ impl App {
         &mut self,
         commander: &CommandSender,
     ) -> Result<Option<crate::wait::DeliverOutcome>, String> {
-        use crate::wait::{WaitStatus, clear_wait, read_wait, transcript_contains};
-
         let Some(path) = self.session_file.clone() else {
             return Ok(None);
         };
-        let session = std::path::Path::new(&path);
-        let Some(state) = read_wait(session) else {
-            return Ok(None);
-        };
-        if state.status != WaitStatus::Delivering {
-            return Ok(None); // 还在等待，交付尚未开始
-        }
-
-        let needle = state
-            .message
-            .clone()
-            .unwrap_or_else(|| crate::wait::feedback_message(&state.wait_id, ""));
-        if transcript_contains(session, &needle) {
-            // 已注入过 → 只清账，不重复注入
-            clear_wait(session).map_err(|e| format!("清账失败: {e}"))?;
-            self.refresh_wait();
-            return Ok(None);
-        }
-
-        // 未注入 → 用存下的原文重注（与首次注入字节一致，查重才可靠）
-        let payload = serde_json::json!({
-            "type": "prompt",
-            "message": needle,
-            "streamingBehavior": "followUp",
-        });
-        let resp = commander
-            .send_command(payload, Duration::from_secs(15), ResponsePolicy::RequireSuccess)
-            .map_err(|e| format!("重注反馈失败（交付意向保留）: {e}"))?;
-        clear_wait(session).map_err(|e| format!("反馈已重注但清账失败: {e}"))?;
+        let out = crate::wait::recover_pending(std::path::Path::new(&path), commander)?;
         self.refresh_wait();
-        Ok(Some(crate::wait::DeliverOutcome::from_disposition(&resp)))
+        Ok(out)
     }
 
     /// 取预览渲染上下文（task3.3；gpui 模块跨隐私访问用——TUI 产线在
@@ -1032,6 +997,12 @@ impl App {
                         // 宿主非交互接管（add-host-session-api D4）：只翻标志，
                         // 闸门条件在 handle_key；重绘以刷新黄条与输入区占位。
                         self.set_input_locked(on);
+                        need_draw = true;
+                    }
+                    Ok(UiEvent::RefreshWait) => {
+                        // 控制面交付后要求重读伴生等待文件（design D3）：
+                        // 无等待则关框解锁、有等待则置位，与交付同源。
+                        self.refresh_wait();
                         need_draw = true;
                     }
                     // Idle timeout：无状态变化不重绘；但运行中工具需要每秒走字
@@ -1840,7 +1811,7 @@ impl App {
         self.edit_previews.insert(id.to_string(), EditPreviewState::Pending);
         let tool_id = id.to_string();
         let tx = report_tx.clone();
-        std::thread::spawn(move || {
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
             let result = compute_edit_preview(&input);
             let _ = tx.send(UiEvent::EditPreview { tool_id, result });
         });
@@ -2040,7 +2011,7 @@ impl App {
         });
         self.log_event("overlay", "open session selector");
         let report = report_tx.clone();
-        thread::spawn(move || {
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
             let data = crate::app::sessions::list_sessions_json();
             let _ = report.send(UiEvent::AsyncData {
                 kind: AsyncKind::SessionList,
@@ -2066,7 +2037,7 @@ impl App {
     ) {
         let report = report_tx.clone();
         let cmd = commander.clone();
-        thread::spawn(move || {
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
             let first_resp = match cmd.send_command(
                 first,
                 Duration::from_secs(30),
@@ -2146,7 +2117,7 @@ impl App {
         let seq = *seq;
         let current = self.session_file.clone();
         let report = report_tx.clone();
-        thread::spawn(move || {
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
             // 删除校验以**项目子目录**为父（文件实际所在层）
             let (dir, _) = crate::app::sessions::project_sessions_dir();
             match crate::app::sessions::delete_session_file(&path, &dir, current.as_deref()) {
@@ -2443,7 +2414,7 @@ impl App {
     ) {
         let report = report_tx.clone();
         let cmd = commander.clone();
-        thread::spawn(move || {
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
             let data = cmd.send_command(
                 serde_json::json!({"type": "get_commands"}),
                 Duration::from_secs(15),
@@ -3337,7 +3308,7 @@ impl App {
             if self.state.bash_running {
                 self.log_event("key", "esc → abort_bash");
                 let cmd = commander.clone();
-                thread::spawn(move || {
+                crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
                     // 中止失败容忍：原 bash 请求会正常返回结果
                     let _ = cmd.send_command(
                         serde_json::json!({"type": "abort_bash"}),
@@ -3650,7 +3621,7 @@ impl App {
         let search = args.to_string();
         let report = report_tx.clone();
         let cmd = commander.clone();
-        thread::spawn(move || {
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
             let list = cmd.send_command(
                 serde_json::json!({"type": "get_available_models"}),
                 Duration::from_secs(30),
@@ -3726,7 +3697,7 @@ impl App {
         let want = args.to_string();
         let report = report_tx.clone();
         let cmd = commander.clone();
-        thread::spawn(move || {
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
             let list = cmd.send_command(
                 serde_json::json!({"type": "get_available_thinking_levels"}),
                 Duration::from_secs(30),
@@ -3829,7 +3800,7 @@ impl App {
         let current = self.state.model.clone();
         let report = report_tx.clone();
         let cmd = commander.clone();
-        thread::spawn(move || {
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
             let list = cmd.send_command(
                 serde_json::json!({"type": "get_available_models"}),
                 Duration::from_secs(30),
@@ -4227,7 +4198,7 @@ impl App {
         self.log_event("key", "esc streaming → abort + restore queue");
         let report = report_tx.clone();
         let cmd = commander.clone();
-        thread::spawn(move || {
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
             // abort：生成可能已结束，业务失败可容忍
             let _ = cmd.send_command(
                 serde_json::json!({"type": "abort"}),
@@ -4262,7 +4233,7 @@ impl App {
         self.log_event("dequeue", "clear_queue requested");
         let report = report_tx.clone();
         let cmd = commander.clone();
-        thread::spawn(move || {
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
             match cmd.send_command(
                 serde_json::json!({"type": "clear_queue"}),
                 Duration::from_secs(10),
@@ -4288,7 +4259,7 @@ impl App {
     ) {
         let report = report_tx.clone();
         let cmd = commander.clone();
-        thread::spawn(move || {
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
             let policy = if require_success {
                 ResponsePolicy::RequireSuccess
             } else {
@@ -4520,7 +4491,7 @@ impl App {
     ) {
         let report = report_tx.clone();
         let cmd = commander.clone();
-        thread::spawn(move || {
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
             match cmd.send_command(command, Duration::from_secs(60), ResponsePolicy::RequireSuccess)
             {
                 Ok(data) => {
@@ -10556,6 +10527,54 @@ done
 
         client.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 稳定路径槽（design D2）：桥句柄晚到只换写穿目标，槽身份不变——
+    /// 控制面（`HostApi` 持槽）因此**无需重建**，`register_session_handle`
+    /// 不再反向补焊。
+    #[test]
+    fn path_slot_identity_survives_bridge_registration() {
+        use std::sync::{Arc, RwLock};
+
+        let mut app = App::new();
+        app.note_session_file(&serde_json::json!({
+            "sessionFile": "/d/2026-01-01T00-00-00-000Z_aaaa.jsonl"
+        }));
+
+        // 控制面在桥注册**之前**就取走槽（= build 期 HostApi 的取法）
+        let slot = app.path_slot();
+        let host = crate::app::host_api::HostApi::headless(
+            crate::rpc::RpcClient::spawn("/bin/sh", &[]).expect("spawn 假 pi").command_sender(),
+            slot.clone(),
+        );
+        assert_eq!(host.session_id().as_deref(), Some("aaaa"), "探活即可见");
+
+        // 桥句柄晚到：只换写穿目标，槽的 Arc 身份不变
+        let bridge: Arc<RwLock<Option<std::path::PathBuf>>> =
+            Arc::new(RwLock::new(None));
+        app.set_session_handle(bridge.clone());
+        assert!(
+            Arc::ptr_eq(&slot, &app.path_slot()),
+            "槽身份必须稳定（否则控制面要重建）"
+        );
+        // 双写：桥句柄也拿到当前路径
+        assert_eq!(
+            bridge.read().unwrap().as_deref(),
+            Some(std::path::Path::new("/d/2026-01-01T00-00-00-000Z_aaaa.jsonl")),
+            "桥句柄应被写穿"
+        );
+
+        // 控制面**未重建**也读到切换后的新路径
+        app.note_session_file(&serde_json::json!({
+            "sessionFile": "/d/2026-01-01T00-00-00-000Z_bbbb.jsonl"
+        }));
+        assert_eq!(host.session_id().as_deref(), Some("bbbb"), "未重建也跟上");
+        assert_eq!(
+            bridge.read().unwrap().as_deref(),
+            Some(std::path::Path::new("/d/2026-01-01T00-00-00-000Z_bbbb.jsonl")),
+            "桥句柄同步"
+        );
+        assert!(Arc::ptr_eq(&slot, &app.path_slot()), "槽身份仍稳定");
     }
 }
 
