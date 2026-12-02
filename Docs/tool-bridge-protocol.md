@@ -1,6 +1,9 @@
-# 工具桥协议底稿 (explore 阶段, 待 propose)
+# 工具桥协议底稿（已固化为规格）
 
-> 状态: 探索结论的固化, **不是规格**。正式规格随 OpenSpec change 产出。
+> 状态: 本文是 explore 阶段的**设计依据与协议字段级笔记**，本身不是规格。
+> 正式行为契约已随 `add-tool-bridge` 归档产出：
+> [`openspec/specs/tool-bridge/spec.md`](../openspec/specs/tool-bridge/spec.md)
+> （11 条需求）；字段与帧格式细节仍以本文为准。
 > 结论来源: `/opsx-explore` 关于「启动 pi 时注入工具声明」的讨论。
 
 ## 1. 目标与非目标
