@@ -464,6 +464,25 @@ pub(crate) fn editor_hint(phase: Phase) -> &'static str {
     }
 }
 
+/// 输入区占位文本（ratatui/GPUI 双前端共源，`add-host-session-api` 2.3）。
+///
+/// 功能: 按「等待 / 业务接管 / 空闲」三态给出输入区占位串；等待优先于
+///       接管（二者同时存在时呈现等待占位，与闸门黄条的优先级一致）。
+/// 输入: wait_active — 会话是否处于等待；locked — 宿主是否已接管输入
+/// 输出: Some(占位串) = 需显示；None = 空闲（沿用现状：无占位）
+// 产线唯一调用方在 `gpui-support` 特性内；默认构建仅测试使用，故按特性门控
+// 降级告警，而不是改成 `pub` 放大可见面。
+#[cfg_attr(not(feature = "gpui-support"), allow(dead_code))]
+pub(crate) const fn input_placeholder(wait_active: bool, locked: bool) -> Option<&'static str> {
+    if wait_active {
+        Some("等待反馈中…")
+    } else if locked {
+        Some("由业务接管中…")
+    } else {
+        None
+    }
+}
+
 /// 输入区总高（含上下边框；随行数增长、上限 8——ratatui/GPUI 双前端共源，
 /// task 5.4）。
 ///
@@ -736,6 +755,26 @@ mod tests {
         assert_eq!(truncate("abcdef", 0), "");
         // CJK-safe: no panic, respects char boundaries
         assert_eq!(truncate("中文测试", 3), "中文…");
+    }
+
+    /// 输入区占位三态（`add-host-session-api` 2.3）：等待 / 接管 / 空闲；
+    /// 二者同时存在时等待优先（与闸门黄条的优先级一致）。
+    #[test]
+    fn input_placeholder_three_states_and_precedence() {
+        // 空闲：沿用现状，无占位
+        assert_eq!(input_placeholder(false, false), None);
+        // 等待
+        assert_eq!(input_placeholder(true, false), Some("等待反馈中…"));
+        // 接管
+        assert_eq!(input_placeholder(false, true), Some("由业务接管中…"));
+        // 二者同时存在 → 至少呈现其一（等待优先）
+        assert_eq!(input_placeholder(true, true), Some("等待反馈中…"));
+        // 两种占位必须可区分
+        assert_ne!(
+            input_placeholder(false, true),
+            input_placeholder(true, false),
+            "接管与等待占位必须不同"
+        );
     }
 
     /// 多行 MCP 警告同形输入折叠为单行（逐行 trim、空格衔接、无换行）。
@@ -1688,6 +1727,7 @@ mod render_tests {
             items: vec![
                 SessionItem {
                     path: PathBuf::from("/s/cur.jsonl"),
+                    id: "cur".into(),
                     name: Some("当前会话".into()),
                     first_message: String::new(),
                     modified: Some(SystemTime::now()),
@@ -1695,6 +1735,7 @@ mod render_tests {
                 },
                 SessionItem {
                     path: PathBuf::from("/s/old.jsonl"),
+                    id: "old".into(),
                     name: None,
                     first_message: "第一次的提问内容预览".into(),
                     modified: Some(
@@ -1733,6 +1774,7 @@ mod render_tests {
         let confirming = Overlay::SessionSelect {
             items: vec![SessionItem {
                 path: PathBuf::from("/s/x.jsonl"),
+                id: "x".into(),
                 name: Some("x".into()),
                 first_message: String::new(),
                 modified: None,

@@ -9,6 +9,7 @@
 //! 特性关闭时本文件及其子模块不参与编译，默认构建零 gpui/kameo 依赖。
 
 pub mod actor;
+pub mod debug; // 调试子系统与调试视图（add-host-session-api D8，外围）
 pub mod input;
 pub mod message_box;
 pub mod overlay;

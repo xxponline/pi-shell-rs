@@ -20,6 +20,7 @@ use crossterm::event::KeyEvent;
 use ratatui::layout::Size;
 
 use crate::app::event::{spawn_event_sources, UiEvent};
+use crate::app::host_api::HostApi;
 use crate::app::terminal::TerminalGuard;
 use crate::app::virtual_terminal::{AnsiBuffer, VirtualBackend};
 use crate::app::App;
@@ -62,6 +63,9 @@ pub struct EmbeddedApp {
     /// 当前会话文件的共享句柄（与工具桥或 App 同一份；`is_wait` 据此定位
     /// 伴生等待文件——`add-session-wait` design D2/D6）。
     session_handle: std::sync::Arc<std::sync::RwLock<Option<PathBuf>>>,
+    /// 宿主会话操作句柄（`add-host-session-api` D1）：三原料与事件循环线程
+    /// 共享同一份真相，与 GPUI DebugView 调的是同一份实现。
+    host: HostApi,
 }
 
 impl EmbeddedApp {
@@ -154,6 +158,12 @@ impl EmbeddedApp {
         let running_in_thread = running.clone();
 
         let commander = client.command_sender();
+        // 宿主会话操作句柄：commander 克隆 + 共享会话句柄 + 事件回流通道。
+        let host = HostApi::new(
+            commander.clone(),
+            session_handle.clone(),
+            sources.keys.clone(),
+        );
         let events = sources.events;
         let report = sources.report;
         let thread = thread::spawn(move || {
@@ -172,6 +182,7 @@ impl EmbeddedApp {
             running,
             thread: Mutex::new(Some(thread)),
             session_handle,
+            host,
         })
     }
 
@@ -265,6 +276,64 @@ impl EmbeddedApp {
             .unwrap_or_else(|_| Err("事件循环已退出，无法交付".to_string()))
     }
 
+    /// 取当前会话标识。
+    ///
+    /// 功能: 经共享会话句柄由文件名派生（与 pi `header.id` 同源）；
+    /// 输入: 无
+    /// 输出: `Some(标识)` = 已有会话；`None` = 尚无或文件名不合规。
+    ///       纯读，不产生任何命令往返
+    pub fn session_id(&self) -> Option<String> {
+        self.host.session_id()
+    }
+
+    /// 列出当前可切换的会话。
+    ///
+    /// 功能: 复用人机会话选择器的同一数据源（cwd 作用域）；
+    /// 输入: 无
+    /// 输出: 会话列表（mtime 倒序，每项含 `id`）；目录缺失或不可读时为空
+    pub fn list_session(&self) -> Vec<crate::app::host_api::SessionItem> {
+        self.host.list_session()
+    }
+
+    /// 切换到指定会话（严格完成语义）。
+    ///
+    /// 功能: 校验标识 → 三连 RPC → 有界等待本地会话句柄同步；
+    /// 输入: session_id — 目标会话标识（须在 cwd 作用域内可列出）
+    /// 输出: `(true, "")` = 已切换且本地已同步（随后 `session_id()` 立即
+    ///       为新值）；`(false, reason)` = 标识查无 / 即当前会话 / 任一步
+    ///       失败 / 同步超时。校验不通过时不发出任何命令
+    pub fn switch_session(&self, session_id: &str) -> (bool, String) {
+        self.host.switch_session(session_id)
+    }
+
+    /// 新建会话（严格完成语义）。
+    ///
+    /// 功能: 三连 RPC → 有界等待本地会话句柄从旧值变为新值；
+    /// 输入: 无
+    /// 输出: `(true, "")` = 已新建且本地已同步；`(false, reason)` = 任一步
+    ///       失败或同步超时
+    pub fn new_session(&self) -> (bool, String) {
+        self.host.new_session()
+    }
+
+    /// 业务接管输入（锁）：Agent 只与业务层交互。
+    ///
+    /// 功能: 单向入队翻转输入闸门标志，白名单与等待期间逐字一致；
+    /// 输入: 无
+    /// 输出: 无返回值；不等待处理结果
+    pub fn lock_input(&self) {
+        self.host.set_input_locked(true);
+    }
+
+    /// 解除业务接管：恢复人机交互。
+    ///
+    /// 功能: 单向入队清除输入闸门标志；
+    /// 输入: 无
+    /// 输出: 无返回值；无自动解除条件，只能由宿主显式调用
+    pub fn unlock_input(&self) {
+        self.host.set_input_locked(false);
+    }
+
     /// 关闭会话：请求退出事件循环并等待线程结束（线程侧杀 pi 子进程）。
     /// 幂等。
     pub fn shutdown(&self) {
@@ -320,6 +389,31 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         path
+    }
+
+    /// 造一个最小假 pi 并连出宿主会话句柄（测试里字面构造 `EmbeddedApp` 用）。
+    ///
+    /// 功能: 起只回 success 的假 pi，把它的命令句柄与给定通道/句柄组好
+    ///       [`HostApi`]；
+    /// 输入: tx — 事件回流通道；handle — 会话路径共享句柄
+    /// 输出: (HostApi, RpcClient, 临时目录)——调用方负责 shutdown 与清理目录
+    fn dummy_host(
+        tx: Sender<UiEvent>,
+        handle: Arc<std::sync::RwLock<Option<PathBuf>>>,
+    ) -> (HostApi, crate::rpc::RpcClient, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "hostapi-dummy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let stub = write_stub(&dir);
+        let client = crate::rpc::RpcClient::spawn(stub.to_str().unwrap(), &[]).expect("起假 pi");
+        let host = HostApi::new(client.command_sender(), handle, tx);
+        (host, client, dir)
     }
 
     /// 等待文件出现并返回内容（超时 panic）。
@@ -676,13 +770,16 @@ process.stdin.on("data", (chunk) => {
         let (tx, rx) = std::sync::mpsc::channel();
         let size = Arc::new(Mutex::new(Size::new(10, 4)));
         let backend = VirtualBackend::with_shared_size(size.clone());
+        let handle = std::sync::Arc::new(std::sync::RwLock::new(None));
+        let (host, client, cdir) = dummy_host(tx.clone(), handle.clone());
         let app = EmbeddedApp {
             keys: tx,
             ansi: backend.buffer(),
             size,
             running: Arc::new(AtomicBool::new(true)),
             thread: Mutex::new(None),
-            session_handle: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            session_handle: handle,
+            host,
         };
 
         app.inject_wheel(-3);
@@ -702,6 +799,9 @@ process.stdin.on("data", (chunk) => {
             UiEvent::Click { x, y } => assert_eq!((x, y), (12, 7), "坐标原样透传"),
             other => panic!("期望 Click, 得到 {other:?}"),
         }
+
+        client.shutdown();
+        let _ = fs::remove_dir_all(&cdir);
     }
 
     /// 宿主配色注入（design D5）：`set_theme` 把完整配色原样送进 keys 通道
@@ -731,13 +831,16 @@ process.stdin.on("data", (chunk) => {
         let (tx, rx) = std::sync::mpsc::channel();
         let size = Arc::new(Mutex::new(Size::new(10, 4)));
         let backend = VirtualBackend::with_shared_size(size.clone());
+        let handle = std::sync::Arc::new(std::sync::RwLock::new(None));
+        let (host, client, cdir) = dummy_host(tx.clone(), handle.clone());
         let app = EmbeddedApp {
             keys: tx,
             ansi: backend.buffer(),
             size,
             running: Arc::new(AtomicBool::new(true)),
             thread: Mutex::new(None),
-            session_handle: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            session_handle: handle,
+            host,
         };
 
         let injected = crate::app::theme::TuiTheme {
@@ -750,6 +853,9 @@ process.stdin.on("data", (chunk) => {
             UiEvent::Theme(t) => assert_eq!(t, injected, "配色载荷原样透传"),
             other => panic!("期望 Theme, 得到 {other:?}"),
         }
+
+        client.shutdown();
+        let _ = fs::remove_dir_all(&cdir);
     }
 
     /// embed 等待面（spec「上层业务可查询」「交付反馈并重新进入对话」）：
@@ -850,6 +956,143 @@ done
                 break;
             }
             assert!(Instant::now() < deadline, "反馈未发出: {text}");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        app.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 取 ANSI 输出的可见文本（剥掉 CSI 序列；ratatui 用光标定位逐字重绘）。
+    ///
+    /// 输入: s — 含 ANSI 转义的字符串
+    /// 输出: 仅可见字符的字符串
+    fn visible(s: &str) -> String {
+        let mut out = String::new();
+        let mut it = s.chars().peekable();
+        while let Some(c) = it.next() {
+            if c == '\u{1b}' && it.peek() == Some(&'[') {
+                it.next();
+                for n in it.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&n) {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// 宿主会话接口六件套（`add-host-session-api` 5.1）：经 `EmbeddedApp`
+    /// 调用，返回形状与 `HostApi` 一致；接管/解除经事件回流在真实事件循环
+    /// 上生效。
+    #[test]
+    fn host_session_api_delegates_through_embedded_app() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hostapi-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&dir).expect("建临时目录");
+        let log = dir.join("recv.log");
+        let nfile = dir.join("n.txt");
+
+        // 假 pi：get_state 递增返回 sessionFile（供 new_session 观察本地同步），
+        // 其余一律 success；请求全部落日志。
+        let script = r#"#!/bin/sh
+log="__LOG__"
+nfile="__NFILE__"
+dir="__DIR__"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$log"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *get_state*)
+      n=$(cat "$nfile" 2>/dev/null || echo 0)
+      n=$((n+1))
+      printf '%s' "$n" > "$nfile"
+      printf '{"type":"response","id":"%s","success":true,"data":{"sessionFile":"%s/2026-01-01T00-00-00-000Z_s%s.jsonl"}}\n' "$id" "$dir" "$n" ;;
+    *)
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id" ;;
+  esac
+done
+"#
+            .replace("__LOG__", &log.display().to_string())
+            .replace("__NFILE__", &nfile.display().to_string())
+            .replace("__DIR__", &dir.display().to_string());
+        let stub = dir.join("fake-pi.sh");
+        fs::write(&stub, script).expect("写假 pi");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let app = EmbeddedApp::spawn(EmbedConfig {
+            pi_bin: Some(stub.to_string_lossy().into_owned()),
+            cwd: Some(dir.clone()),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        })
+        .expect("embed spawn");
+
+        // ① session_id：探活的 get_state 已把 sessionFile 同步进共享句柄
+        assert_eq!(app.session_id().as_deref(), Some("s1"), "标识由文件名派生");
+
+        // ② list_session：与选择器同一数据源
+        assert_eq!(
+            app.list_session().len(),
+            pi_shell_rs::app::sessions::list_current_sessions().len(),
+            "应与 /resume 选择器同源"
+        );
+
+        // ③ switch_session 校验分支：不发命令、形状与 HostApi 一致
+        let (ok1, reason1) = app.switch_session("s1");
+        assert!(!ok1 && reason1.contains("已是当前会话"), "{reason1}");
+        let (ok2, reason2) = app.switch_session("definitely-ghost-id");
+        assert!(!ok2 && reason2.contains("会话不存在"), "{reason2}");
+
+        // ④ new_session：三连后本地句柄变更 → true，标识立即为新值
+        let (ok3, reason3) = app.new_session();
+        assert!(ok3, "新建应成功: {reason3}");
+        assert!(reason3.is_empty(), "成功时 reason 应为空: {reason3}");
+        assert_eq!(app.session_id().as_deref(), Some("s2"), "返回后标识立即可信");
+
+        // ⑤ lock_input：接管期间提交被拦，命令零发出
+        app.lock_input();
+        app.inject_text("blocked-msg");
+        app.inject_key(KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        thread::sleep(Duration::from_millis(300));
+        let sent = fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            !sent.contains("blocked-msg"),
+            "接管期间不应发出 prompt: {sent}"
+        );
+        // 黄条经 ANSI 可见（接管的可观察反馈）
+        let ansi = visible(&String::from_utf8_lossy(&app.take_ansi()));
+        assert!(ansi.contains("由业务接管中"), "应有接管黄条: {ansi}");
+
+        // ⑥ unlock_input：恢复后提交照常发出
+        app.unlock_input();
+        app.inject_text("after-unlock");
+        app.inject_key(KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            if text.contains("after-unlock") {
+                assert!(text.contains(r#""type":"prompt""#), "{text}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "解除后未发出 prompt: {text}");
             thread::sleep(Duration::from_millis(20));
         }
 

@@ -24,6 +24,7 @@ mod settings_io;
 pub(crate) mod tree; // GPUI 浮层渲染只读访问（TreeRow/FilterMode；add-gpui-overlays D4）
 mod terminal;
 pub mod embed;
+pub mod host_api; // 宿主会话操作句柄（add-host-session-api D1：embed/GPUI 同源）
 pub mod theme;
 pub mod virtual_terminal;
 pub mod tools; // GPUI/跨模块经 crate::app::tools 直取（task3.3 穿参）
@@ -278,6 +279,9 @@ pub struct App {
     /// 只在四个确定点重读（design D3）：探活/切会话、`tool_execution_end`、
     /// 交付完成。终端 TUI 无桥时靠它实现只读禁入（design D6）。
     pub(crate) wait: Option<WaitState>,
+    /// 宿主非交互接管标志（`add-host-session-api` D4）：为真时输入闸门生效，
+    /// 白名单与等待期间逐字一致；仅由宿主显式 lock/unlock 翻转，无自动解除。
+    input_locked: bool,
     /// compaction 进行中本地排队的提交文本（压缩结束按序补发）。
     compact_queue: Vec<String>,
     /// 斜杠补全菜单状态（spec：斜杠命令候选触发与过滤）。
@@ -398,6 +402,7 @@ impl App {
             session_file: None,
             session_handle: None,
             wait: None,
+            input_locked: false,
             compact_queue: Vec::new(),
             completion: autocomplete::CompletionState::default(),
             models_cache: Vec::new(),
@@ -430,6 +435,17 @@ impl App {
     ) {
         self.session_handle = Some(handle);
         self.sync_session_handle();
+    }
+
+    /// 取会话文件共享句柄（宿主会话操作句柄的原料之一）。
+    ///
+    /// 功能: 暴露与工具桥 / embed 同一份会话路径真相的共享句柄；
+    /// 输入: 无
+    /// 输出: Some(共享句柄) = 探活时已注入；None = 尚未建立会话通路
+    pub fn session_handle(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::RwLock<Option<std::path::PathBuf>>>> {
+        self.session_handle.clone()
     }
 
     /// 把当前 `session_file` 同步进已注册的桥句柄。
@@ -487,6 +503,25 @@ impl App {
         self.overlay = None;
         self.pending_overlays.clear();
         self.completion.close();
+    }
+
+    /// 设置宿主非交互接管标志（`add-host-session-api` D4）。
+    ///
+    /// 功能: 翻转输入闸门标志，白名单与等待期间逐字一致；
+    /// 输入: on — true = 接管（锁输入），false = 解除；无自动解除条件
+    /// 输出: 无返回值；副作用为标志变更（闸门在 `handle_key` 取用，
+    ///       渲染端下一帧刷新黄条与输入区占位）
+    pub fn set_input_locked(&mut self, on: bool) {
+        self.input_locked = on;
+    }
+
+    /// 读取宿主非交互接管标志。
+    ///
+    /// 功能: 供渲染层与调试视图读取当前接管态；
+    /// 输入: 无
+    /// 输出: true = 接管中，false = 未接管
+    pub fn input_locked(&self) -> bool {
+        self.input_locked
     }
 
     /// 交付反馈：校验等待 → 写交付意向 → 注入 `[反馈 <id>] 正文` → 清账。
@@ -809,7 +844,28 @@ impl App {
                         | Ok(UiEvent::PointerUp)
                 )
             };
-            batch.sort_by_key(|e| if is_input(e) { 0 } else { 1 });
+            // 屏障（`add-host-session-api`）：首个 `SetInputLocked` **之后**
+            // 到达的输入类事件不得越过锁前置——否则同批次内晚于锁的按键会
+            // 先于锁生效，`lock_input()` 后立即注入的输入会穿透闸门。输入
+            // 前置只对锁之前已到达的事件生效，FIFO 语义不变。
+            let barrier = batch
+                .iter()
+                .position(|e| matches!(e, Ok(UiEvent::SetInputLocked { .. })));
+            if let Some(b) = barrier {
+                let mut hoisted = Vec::new();
+                let mut rest = Vec::new();
+                for (i, ev) in batch.into_iter().enumerate() {
+                    if i < b && is_input(&ev) {
+                        hoisted.push(ev);
+                    } else {
+                        rest.push(ev);
+                    }
+                }
+                hoisted.extend(rest);
+                batch = hoisted;
+            } else {
+                batch.sort_by_key(|e| if is_input(e) { 0 } else { 1 });
+            }
             let mut need_draw = false;
             for ev in batch {
                 let input_ev = is_input(&ev);
@@ -970,6 +1026,12 @@ impl App {
                         // 结果经一次性通道回传（宿主阻塞等待）。
                         let r = self.deliver(&wait_id, &body, commander);
                         let _ = reply.send(r);
+                        need_draw = true;
+                    }
+                    Ok(UiEvent::SetInputLocked { on }) => {
+                        // 宿主非交互接管（add-host-session-api D4）：只翻标志，
+                        // 闸门条件在 handle_key；重绘以刷新黄条与输入区占位。
+                        self.set_input_locked(on);
                         need_draw = true;
                     }
                     // Idle timeout：无状态变化不重绘；但运行中工具需要每秒走字
@@ -3081,18 +3143,19 @@ impl App {
         // 否则浮层先吞键、闸门永远够不着（design D5）。
         let intent = Self::key_intent(key, self.state.phase == Phase::Streaming);
 
-        // 等待闸门（add-session-wait，Q1=c 全禁）：仅放行滚动与退出/中止，
-        // 其余（编辑/提交/斜杠/浮层/选择器/补全/双击 Esc）一律拦下并给黄条。
-        if self.wait.is_some() && !Self::wait_gate_allows(intent, self.editor.is_empty()) {
-            let id = self
-                .wait
-                .as_ref()
-                .map(|w| w.wait_id.as_str())
-                .unwrap_or_default();
-            self.notice = Some((
-                format!("等待反馈中（{id}）：输入已禁用，滚动/退出仍可用"),
-                Color::Yellow,
-            ));
+        // 等待/接管闸门（add-session-wait Q1=c 全禁；`add-host-session-api` D4
+        // 合流）：仅放行滚动与退出/中止，其余（编辑/提交/斜杠/浮层/选择器/
+        // 补全/双击 Esc）一律拦下并给黄条——两个触发源共用同一白名单。
+        if (self.wait.is_some() || self.input_locked)
+            && !Self::wait_gate_allows(intent, self.editor.is_empty())
+        {
+            let msg = match &self.wait {
+                Some(w) => {
+                    format!("等待反馈中（{}）：输入已禁用，滚动/退出仍可用", w.wait_id)
+                }
+                None => "由业务接管中：输入已禁用，滚动/退出仍可用".to_string(),
+            };
+            self.notice = Some((msg, Color::Yellow));
             self.log_event("key", "wait gate blocked");
             return;
         }
@@ -10332,6 +10395,164 @@ done
         );
         assert!(app.should_quit, "空输入 ctrl+d 照常退出");
         assert!(!prompt_sent(), "全程未发命令");
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 输入闸门合流（`add-host-session-api` D4）：等待与接管两个触发源的
+    /// 放行/拦截集合逐项相等——同一串按键在两种状态下产生完全相同的可观测
+    /// 结果，且均不发出任何命令。
+    #[test]
+    fn input_gate_identical_for_wait_and_lock() {
+        use crate::wait::{WaitMarker, WaitState, write_wait};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        /// 跑一串覆盖各意图的按键，逐步记录可观测结果。
+        fn probe(
+            app: &mut App,
+            commander: &crate::rpc::CommandSender,
+            tx: &std::sync::mpsc::Sender<UiEvent>,
+        ) -> Vec<String> {
+            let k = |code, mods| KeyEvent::new(code, mods);
+            let mut out = Vec::new();
+            let mut rec = |app: &App, tag: &str| {
+                out.push(format!(
+                    "{tag}: notice={} editor={:?} overlay={} quit={}",
+                    app.notice.is_some(),
+                    app.editor.text(),
+                    app.overlay.is_some(),
+                    app.should_quit
+                ));
+            };
+            // 编辑 → 拦
+            app.editor.replace("");
+            app.handle_key(k(KeyCode::Char('a'), KeyModifiers::NONE), commander, tx);
+            rec(app, "edit");
+            // 提交 → 拦
+            app.handle_key(k(KeyCode::Enter, KeyModifiers::NONE), commander, tx);
+            rec(app, "submit");
+            // 斜杠命令 → 拦
+            app.editor.replace("/model");
+            app.handle_key(k(KeyCode::Enter, KeyModifiers::NONE), commander, tx);
+            rec(app, "slash");
+            // 浮层入口 ctrl+l → 拦
+            app.handle_key(
+                k(KeyCode::Char('l'), KeyModifiers::CONTROL),
+                commander,
+                tx,
+            );
+            rec(app, "overlay");
+            // 滚动 → 放行
+            app.notice = None;
+            app.handle_key(k(KeyCode::PageUp, KeyModifiers::NONE), commander, tx);
+            rec(app, "scroll");
+            // 非空 ctrl+d（删字符）→ 拦
+            app.editor.replace("keep");
+            app.handle_key(
+                k(KeyCode::Char('d'), KeyModifiers::CONTROL),
+                commander,
+                tx,
+            );
+            rec(app, "ctrl+d-nonempty");
+            // 空输入 ctrl+d（退出）→ 放行
+            app.editor.replace("");
+            app.handle_key(
+                k(KeyCode::Char('d'), KeyModifiers::CONTROL),
+                commander,
+                tx,
+            );
+            rec(app, "ctrl+d-empty");
+            out
+        }
+
+        let (client, dir, log) = selector_fake_pi("gate-equiv");
+        let commander = client.command_sender();
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        let sent_bytes = || std::fs::read_to_string(&log).unwrap_or_default().len();
+
+        // 触发源 A：等待
+        let mut wait_app = App::new();
+        let session = dir.join("s.jsonl");
+        write_wait(
+            &session,
+            &WaitState::waiting(&WaitMarker::new("w1"), "test_wait", "c1"),
+        )
+        .expect("写等待文件");
+        wait_app.note_session_file(&serde_json::json!({
+            "sessionFile": session.to_string_lossy()
+        }));
+        assert!(wait_app.wait.is_some(), "前置：处于等待");
+        let before_a = sent_bytes();
+        let out_a = probe(&mut wait_app, &commander, &tx);
+        let sent_a = sent_bytes() - before_a;
+
+        // 触发源 B：接管（无等待）
+        let mut lock_app = App::new();
+        lock_app.set_input_locked(true);
+        assert!(lock_app.input_locked(), "前置：已接管");
+        assert!(lock_app.wait.is_none(), "前置：不在等待");
+        let before_b = sent_bytes();
+        let out_b = probe(&mut lock_app, &commander, &tx);
+        let sent_b = sent_bytes() - before_b;
+
+        assert_eq!(out_a, out_b, "两触发源逐项结果应相等");
+        assert_eq!(sent_a, 0, "等待态不应发命令");
+        assert_eq!(sent_b, 0, "接管态不应发命令");
+        // 接管态的黄条文案与等待态区分
+        let notice = lock_app.notice.clone().expect("接管拦截应给说明");
+        assert!(notice.0.contains("由业务接管中"), "{}", notice.0);
+        assert_eq!(notice.1, Color::Yellow, "黄条说明");
+
+        // 解除后恢复：编辑与提交照常
+        lock_app.set_input_locked(false);
+        lock_app.editor.replace("hello");
+        lock_app.handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &commander,
+            &tx,
+        );
+        assert!(lock_app.editor.text().contains('x'), "解除后可编辑");
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 解除接管后完全恢复（`add-host-session-api`）：接管期间提交被拦且
+    /// 不清空、零命令；解除后提交照常发出并清空输入框，与未接管时一致。
+    #[test]
+    fn unlock_restores_submit_and_clears_input() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (client, dir, log) =
+            recording_commander("unlock", r#"{"steering":[],"followUp":[]}"#);
+        let commander = client.command_sender();
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        let mut app = App::new();
+        app.set_input_locked(true);
+
+        // 接管期间：提交被拦，输入不清空，命令零发出
+        app.editor.replace("blocked msg");
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &commander,
+            &tx,
+        );
+        assert_eq!(app.editor.text(), "blocked msg", "接管期间提交被拦且不清空");
+        assert!(
+            std::fs::read_to_string(&log).unwrap_or_default().is_empty(),
+            "接管期间零命令"
+        );
+
+        // 解除：提交照常发出并清空输入框
+        app.set_input_locked(false);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &commander,
+            &tx,
+        );
+        let content = read_log_until(&log, "blocked msg", 2000).expect("解除后应发出 prompt");
+        assert!(content.contains(r#""type":"prompt""#), "{content}");
+        assert_eq!(app.editor.text(), "", "提交后输入框清空");
 
         client.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

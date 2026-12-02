@@ -18,6 +18,9 @@ use crate::wait::clear_wait;
 pub struct SessionItem {
     /// 会话文件绝对路径。
     pub path: PathBuf,
+    /// 会话标识（与 pi `header.id` 同源，由文件名派生）；文件名不满足
+    /// `<时间戳>_<id>.jsonl` 形态时为空串。
+    pub id: String,
     /// 用户命名（来自最后一条 session_info），无则 None。
     pub name: Option<String>,
     /// 首条 user 消息预览（截断 60 字符），无则空串。
@@ -26,6 +29,25 @@ pub struct SessionItem {
     pub modified: Option<SystemTime>,
     /// 会话创建时的工作目录（header.cwd；旧会话可能为空串）。
     pub cwd: String,
+}
+
+/// 从会话文件路径派生会话标识。
+///
+/// 功能: 取文件名中首个 `_` 之后、`.jsonl` 之前的段作为会话标识。pi 侧
+///       文件名为 `<ISO时间戳>_<id>.jsonl`，时间戳段的 `[:.]` 已被换成
+///       连字符、不含 `_`，故首个 `_` 即标识起点，标识内部的 `_` 原样保留。
+/// 输入: path — 会话文件路径
+/// 输出: Some(标识)；非 `.jsonl`、不含 `_` 或标识为空时返回 None（不猜测）
+pub fn session_id_from_path(path: &Path) -> Option<String> {
+    if path.extension()?.to_str()? != "jsonl" {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    let (_, id) = stem.split_once('_')?;
+    if id.is_empty() {
+        return None;
+    }
+    Some(id.to_string())
 }
 
 /// 解析会话根目录：env > settings.sessionDir > ~/.pi/agent/sessions。
@@ -84,14 +106,29 @@ pub fn safe_dir_name(cwd: &Path) -> String {
 /// 输出: 当前项目的会话列表（mtime 倒序）；自定义根时按 header.cwd 过滤
 pub fn list_current_sessions() -> Vec<SessionItem> {
     let (dir, filter_cwd) = project_sessions_dir();
-    let mut items = list_sessions(&dir);
+    let items = list_sessions(&dir);
     if filter_cwd {
         let cwd = std::env::current_dir()
-            .map(|p| p.to_string_lossy().trim_end_matches('/').to_string())
+            .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
-        items.retain(|i| i.cwd.trim_end_matches('/') == cwd);
+        filter_by_cwd(items, &cwd)
+    } else {
+        items
     }
+}
+
+/// 按工作目录过滤会话列表（自定义会话根时收敛到当前项目）。
+///
+/// 功能: 保留 `header.cwd` 与当前工作目录一致的条目，两侧均去除尾部 `/`；
+///       cwd 取不到（空串）时只保留 cwd 亦为空的条目。
+/// 输入: items — 待过滤的会话列表；cwd — 当前工作目录
+/// 输出: 过滤后的列表（保持原顺序）
+fn filter_by_cwd(items: Vec<SessionItem>, cwd: &str) -> Vec<SessionItem> {
+    let cwd = cwd.trim_end_matches('/');
     items
+        .into_iter()
+        .filter(|i| i.cwd.trim_end_matches('/') == cwd)
+        .collect()
 }
 
 /// 目录解析优先级（纯函数，便于测试）。
@@ -206,6 +243,8 @@ pub fn parse_session_file(path: &Path) -> Option<SessionItem> {
     let modified = fs::metadata(path).ok()?.modified().ok();
     Some(SessionItem {
         path: path.to_path_buf(),
+        // 畸形文件名回退空串（`list_sessions` 只喂 `.jsonl`，此处不再判扩展名）。
+        id: session_id_from_path(path).unwrap_or_default(),
         name,
         first_message: first_message.unwrap_or_default(),
         modified,
@@ -348,8 +387,11 @@ pub fn parse_sessions_json(data: &Value) -> Vec<SessionItem> {
     };
     arr.iter()
         .filter_map(|v| {
+            let path = PathBuf::from(v.get("path")?.as_str()?);
+            let id = session_id_from_path(&path).unwrap_or_default();
             Some(SessionItem {
-                path: PathBuf::from(v.get("path")?.as_str()?),
+                path,
+                id,
                 name: v.get("name").and_then(|n| n.as_str()).map(String::from),
                 first_message: v
                     .get("firstMessage")
@@ -426,7 +468,82 @@ mod tests {
         assert_eq!(item.name, None);
         assert_eq!(item.first_message, "hello there");
         assert!(item.modified.is_some());
+        assert_eq!(item.id, "abc", "应由文件名首段下划线之后派生");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_id_from_path_covers_four_inputs() {
+        // 有会话：标准 pi 文件名（时间戳段已把 [:.] 换成连字符）
+        assert_eq!(
+            session_id_from_path(Path::new(
+                "/d/2026-12-02T10-30-00-000Z_1764abc123.jsonl"
+            ))
+            .as_deref(),
+            Some("1764abc123")
+        );
+        // 自定义 id 内含 `_` 与 `.`：整段保留，不得截断
+        assert_eq!(
+            session_id_from_path(Path::new("/d/2026-01-01T00-00-00-000Z_my_id.v2.jsonl"))
+                .as_deref(),
+            Some("my_id.v2")
+        );
+        // 非 .jsonl
+        assert_eq!(session_id_from_path(Path::new("/d/2026-01-01_abc.txt")), None);
+        // 无下划线段
+        assert_eq!(session_id_from_path(Path::new("/d/abc123.jsonl")), None);
+        // 标识为空 / 路径为空：不猜测
+        assert_eq!(
+            session_id_from_path(Path::new("/d/2026-01-01T00-00-00-000Z_.jsonl")),
+            None
+        );
+        assert_eq!(session_id_from_path(Path::new("")), None);
+    }
+
+    #[test]
+    fn parse_session_file_malformed_name_yields_empty_id() {
+        let dir = temp_dir("badname");
+        let p = write_file(
+            &dir,
+            "no-underscore.jsonl",
+            concat!(
+                r#"{"type":"session","id":"x","timestamp":"2026-01-01T00:00:00Z","cwd":"/w"}"#,
+                "\n"
+            ),
+        );
+        let item = parse_session_file(&p).expect("parse ok");
+        assert_eq!(item.id, "", "畸形文件名回退空串且不 panic");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_by_cwd_keeps_only_current_project() {
+        let mk = |path: &str, cwd: &str| SessionItem {
+            path: PathBuf::from(path),
+            id: String::new(),
+            name: None,
+            first_message: String::new(),
+            modified: None,
+            cwd: cwd.to_string(),
+        };
+        // 项目模式：只留当前 cwd，尾部 `/` 不敏感，原顺序保持
+        let items = vec![
+            mk("/a/1.jsonl", "/w/proj"),
+            mk("/a/2.jsonl", "/w/other"),
+            mk("/a/3.jsonl", "/w/proj/"),
+        ];
+        let got = filter_by_cwd(items, "/w/proj");
+        assert_eq!(got.len(), 2, "应只留当前项目: {got:?}");
+        assert_eq!(got[0].path, PathBuf::from("/a/1.jsonl"));
+        assert_eq!(got[1].path, PathBuf::from("/a/3.jsonl"));
+
+        // cwd 取不到（空串）→ 只保留 header.cwd 亦为空的条目
+        let got = filter_by_cwd(
+            vec![mk("/a/4.jsonl", ""), mk("/a/5.jsonl", "/w")],
+            "",
+        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].path, PathBuf::from("/a/4.jsonl"));
     }
 
     #[test]
@@ -491,7 +608,7 @@ mod tests {
             r#"{"type":"session","id":"o","timestamp":"t","cwd":"/w"}"#, "\n"
         ));
         std::thread::sleep(std::time::Duration::from_millis(30));
-        write_file(&dir, "newer.jsonl", concat!(
+        write_file(&dir, "20260101-000000_newer.jsonl", concat!(
             r#"{"type":"session","id":"n","timestamp":"t","cwd":"/w"}"#, "\n",
             r#"{"type":"session_info","name":"newer"}"#, "\n"
         ));
@@ -501,7 +618,9 @@ mod tests {
         let items = list_sessions(&dir);
         assert_eq!(items.len(), 2, "只收 jsonl 且能解析的: {items:?}");
         assert_eq!(items[0].name.as_deref(), Some("newer"), "mtime 倒序");
+        assert_eq!(items[0].id, "newer", "id 由文件名首段下划线之后派生");
         assert_eq!(items[1].name, None);
+        assert_eq!(items[1].id, "", "无下划线段回退空串");
 
         // 目录不存在 → 空
         assert!(list_sessions(&dir.join("nope")).is_empty());

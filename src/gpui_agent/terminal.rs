@@ -26,12 +26,14 @@ use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _; // 容器链上条件边框用 `.map`（spec: 输入区简约边框）
 use ratatui::style::{Color, Modifier, Style};
 
+use crate::app::host_api::HostApi;
 use crate::app::theme::TuiTheme;
 use crate::app::{
     App as AppState, GridLine, Seg, SegRole, UiEvent, bash_entry_model, notice_model,
     thinking_seqs, thinking_visible, tool_card_model_ctx,
 };
 use crate::gpui_agent::actor::{RpcActor, RpcSession, Subscribe};
+use crate::gpui_agent::debug::subsystem::{DebugAction, DebugSubsystem};
 use crate::gpui_agent::scroll::{ScrollMetrics, jump_target, page_down_target, page_up_target};
 use crate::gpui_agent::input::keystroke_to_keyevents;
 use crate::rpc::{ClientEvent, CommandSender};
@@ -279,7 +281,9 @@ fn input_border_width(focused: bool, wait_active: bool) -> u16 {
 }
 
 /// 等待期输入区占位文本（spec: 等待期间输入区禁用态渲染）。
-const INPUT_WAIT_PLACEHOLDER: &str = "等待反馈中…";
+/// 等待期输入区占位（仅测试用；由产线三态函数派生，防双源漂移）。
+#[cfg(test)]
+const INPUT_WAIT_PLACEHOLDER: &str = crate::app::view::input_placeholder(true, false).unwrap();
 
 /// 由恢复出的等待状态构造待复现的消息框（`add-session-wait` 6.3）。
 ///
@@ -431,6 +435,14 @@ pub struct GPUIAgentTerminal {
     /// 上一次已复现过框的等待标识（`add-session-wait` Gap B）：同一等待只
     /// 弹一次，避免交付失败后每帧重弹把用户卡在框里；切走再切回会重新弹。
     replayed_wait: Option<String>,
+    /// 调试子系统（`add-host-session-api` D8，外围）：注册序的按钮/输入/输出。
+    debug: DebugSubsystem,
+    /// 调试视图开关（状态行右端按钮切换；关窗不影响会话）。
+    debug_open: bool,
+    /// 宿主会话操作句柄（DebugView 测试控件与 embed 同源实现）。
+    host: HostApi,
+    /// 调试视图的会话标识输入框（单行；与主输入同一套 `TextareaState`）。
+    debug_input: Entity<TextareaState>,
 }
 
 /// 组件侧归约状态：`App`（内含唯一 `SessionState`）+ 连接标志（与渲染解耦，可离线回放测试）。
@@ -608,6 +620,10 @@ impl GPUIAgentTerminal {
         // 内建多行编辑器（task 5.4）：auto_grow(1,6) = 随行数增长、内容行
         // 上限 6（与 ratatui editor_height 的内容行 clamp(1,6) 同源）。
         let textarea = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6));
+        // 调试视图的会话标识输入框（add-host-session-api 6.3）：单行，
+        // 与主输入同一套编辑器（焦点/按键路由天然复用：聚焦它时 Root
+        // 拦截层因焦点不在主输入而放行，编辑落进本框）。
+        let debug_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 1));
         let focus = textarea.focus_handle(cx);
         // 焦点进出 → 实体重绘（spec: 输入区简约边框）：render 时读
         // is_focused 切换 border_1/2；焦点变化不自动重绘实体，故显式 notify。
@@ -834,6 +850,18 @@ impl GPUIAgentTerminal {
             .as_ref()
             .and_then(|b| b.wait.as_ref().map(|w| w.wait_id.clone()));
 
+        // 宿主会话操作句柄（`add-host-session-api` D1/D8）：探活期先自建
+        // 共享会话句柄（App 尚未被窗口注册桥句柄），窗口随后注册时整体
+        // 换新——HostApi 始终可用，DebugView 不会拿到悬空句柄。
+        let session_handle = state
+            .app
+            .session_handle()
+            .unwrap_or_else(|| std::sync::Arc::new(std::sync::RwLock::new(None)));
+        state.app.set_session_handle(session_handle.clone());
+        let host = HostApi::new(commander.clone(), session_handle, ui_tx.clone());
+        let debug = DebugSubsystem::with_session_api();
+        let debug_open = false;
+
         Self {
             session,
             state,
@@ -858,6 +886,10 @@ impl GPUIAgentTerminal {
             timer_task: None,
             message_box,
             replayed_wait,
+            debug,
+            debug_open,
+            host,
+            debug_input,
         }
     }
 
@@ -986,7 +1018,115 @@ impl GPUIAgentTerminal {
         &mut self,
         handle: std::sync::Arc<std::sync::RwLock<Option<std::path::PathBuf>>>,
     ) {
-        self.state.app.set_session_handle(handle);
+        self.state.app.set_session_handle(handle.clone());
+        // 桥句柄替换后 HostApi 必须跟上，否则 DebugView/宿主接口读到的是
+        // build 期自建的空句柄（`add-host-session-api` D1）。
+        self.host = HostApi::new(self.commander.clone(), handle, self.ui_tx.clone());
+    }
+
+    /// 执行一次调试动作（`add-host-session-api` 6.3/6.4）。
+    ///
+    /// 功能: 同步动作（标识查询/列表/接管/解除）直接回填输出框；阻塞动作
+    ///      （切换/新建）**起线程执行**，渲染线程不阻塞，完成后回填；
+    /// 输入: action — 调试动作；cx — 实体上下文（回填后重绘）
+    /// 输出: 无返回值；副作用为输出框内容变更与重绘。阻塞动作的中途态
+    ///       为「进行中…」，线程退出或超时回填失败文案
+    pub(crate) fn run_debug_action(&mut self, action: DebugAction, cx: &mut Context<Self>) {
+        match action {
+            DebugAction::SessionId => {
+                let id = self.host.session_id().unwrap_or_else(|| "(无会话)".to_string());
+                self.debug.set_output("out", format!("session_id = {id}"));
+            }
+            DebugAction::ListSession => {
+                let items = self.host.list_session();
+                let head = format!("list_session → {} 条", items.len());
+                let body = if items.is_empty() {
+                    "(空)".to_string()
+                } else {
+                    items
+                        .iter()
+                        .take(20)
+                        .map(|i| {
+                            format!(
+                                "{}  {}",
+                                i.id,
+                                i.name.clone().unwrap_or_default()
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                self.debug.set_output("out", format!("{head}\n{body}"));
+            }
+            DebugAction::LockInput => {
+                self.host.set_input_locked(true);
+                self.debug.set_output("out", "lock_input → 已接管".to_string());
+            }
+            DebugAction::UnlockInput => {
+                self.host.set_input_locked(false);
+                self.debug.set_output("out", "unlock_input → 已解除".to_string());
+            }
+            DebugAction::SwitchSession => {
+                let sid = self.debug_input.read(cx).value().trim().to_string();
+                self.debug.set_input("sid", sid.clone());
+                if sid.is_empty() {
+                    self.debug.set_output(
+                        "out",
+                        "switch_session → 请先填写 session_id".to_string(),
+                    );
+                } else {
+                    let host = self.host.clone();
+                    self.spawn_debug_op(
+                        &format!("switch_session({sid})"),
+                        move || host.switch_session(&sid),
+                        cx,
+                    );
+                }
+            }
+            DebugAction::NewSession => {
+                let host = self.host.clone();
+                self.spawn_debug_op("new_session", move || host.new_session(), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 起线程跑阻塞的会话操作并轮询回填（`add-host-session-api` 6.4）。
+    ///
+    /// 功能: 先同步把输出框置为「进行中…」（渲染线程随后照常重绘），再由
+    ///      **后台线程**执行阻塞操作，异步任务以 50ms 步长取结果回填——
+    ///       渲染线程全程不阻塞；轮询而非阻塞接收，免得卡死执行器；
+    /// 输入: label — 输出框前缀；op — 阻塞操作（返回 成功/原因）；cx — 实体
+    ///       上下文（回填后重绘）
+    /// 输出: 无返回值；副作用为输出框进行中态与最终回填。40s 未返回按
+    ///       超时回填（实体已销毁则静默退出）
+    fn spawn_debug_op<F>(&mut self, label: &str, op: F, cx: &mut Context<Self>)
+    where
+        F: FnOnce() -> (bool, String) + Send + 'static,
+    {
+        self.debug.set_output("out", format!("{label} → 进行中…"));
+        let (tx, rx) = std::sync::mpsc::channel::<(bool, String)>();
+        std::thread::spawn(move || {
+            let _ = tx.send(op());
+        });
+        let label = label.to_string();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            // 阻塞接收放后台线程池：主执行器（渲染/输入）与渲染线程都不被
+            // 占用——这正是 6.4「阻塞类调试动作不阻塞渲染」的落点。
+            let r = cx
+                .background_executor()
+                .spawn(async move {
+                    rx.recv().unwrap_or((false, "执行线程已退出".to_string()))
+                })
+                .await;
+            let reason = if r.1.is_empty() { "-".to_string() } else { r.1 };
+            let text = format!("{label} → ({}, {reason})", r.0);
+            let _ = this.update(cx, |term, cx| {
+                term.debug.set_output("out", text);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 显示测试消息框（tool-bridge `test_msgbox` / `test_wait`，standalone
@@ -1301,6 +1441,12 @@ impl GPUIAgentTerminal {
                 // 宿主交付反馈（embed 通道；GPUI 侧同臂保证回传不悬空）。
                 let r = self.state.app.deliver(wait_id, body, &self.commander);
                 let _ = reply.clone().send(r);
+                cx.notify();
+            }
+            UiEvent::SetInputLocked { on } => {
+                // 宿主非交互接管（add-host-session-api D4）：GPUI 泵不能走
+                // 兜底臂，否则 DebugView 的接管/解除按钮会被静默吞掉。
+                self.state.app.set_input_locked(*on);
                 cx.notify();
             }
             // P0：其余回报（浮层选择/外部编辑器/主题注入等）随后续任务接。
@@ -1688,10 +1834,38 @@ impl Render for GPUIAgentTerminal {
                             )
                             .test_text(grid_row_text(&status_line)),
                         );
-                        match notice_right {
+                        let bar = match notice_right {
                             Some(right) => bar.right(right),
                             None => bar,
-                        }
+                        };
+                        // 调试入口（add-host-session-api 6.2）：状态行右端
+                        // 按钮开关调试视图；开关只翻标志，不碰会话状态。
+                        bar.right({
+                            let weak = cx.weak_entity();
+                            let open = self.debug_open;
+                            let label = if open { "debug ●" } else { "debug ○" };
+                            div()
+                                .id("gpui-debug-toggle")
+                                .ml(px(8.))
+                                .px_2()
+                                .cursor_pointer()
+                                .text_sm()
+                                .text_color(if open {
+                                    to_hsla(ratatui::style::Color::Yellow)
+                                } else {
+                                    to_hsla(ratatui::style::Color::DarkGray)
+                                })
+                                .test_support()
+                                .child(div().child(label).test_text(label))
+                                .on_click(move |_, _, cx| {
+                                    if let Some(entity) = weak.upgrade() {
+                                        entity.update(cx, |term, cx| {
+                                            term.debug_open = !term.debug_open;
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                        })
                     }),
             )
             .child(
@@ -1724,21 +1898,25 @@ impl Render for GPUIAgentTerminal {
                             // 等待期禁用：不接受编辑，配合路由层 Swallow 双保险
                             .disabled(self.state.app.wait.is_some()),
                     )
-                    // 等待且输入为空 → 占位说明（有内容时仍显示原文）
-                    .children(if self.state.app.wait.is_some()
-                        && self.textarea.read(cx).value().is_empty()
-                    {
-                        vec![div()
-                            .id("gpui-input-wait")
-                            .absolute()
-                            .left(px(8.))
-                            .top(px(4.))
-                            .text_color(to_hsla(ratatui::style::Color::Yellow))
-                            .test_text(INPUT_WAIT_PLACEHOLDER.to_string())
-                            .child(INPUT_WAIT_PLACEHOLDER)]
-                    } else {
-                        Vec::new()
-                    }),
+                    // 等待/接管且输入为空 → 占位说明（有内容时仍显示原文）
+                    .children(
+                        if let Some(ph) = crate::app::view::input_placeholder(
+                            self.state.app.wait.is_some(),
+                            self.state.app.input_locked(),
+                        ) && self.textarea.read(cx).value().is_empty()
+                        {
+                            vec![div()
+                                .id("gpui-input-wait")
+                                .absolute()
+                                .left(px(8.))
+                                .top(px(4.))
+                                .text_color(to_hsla(ratatui::style::Color::Yellow))
+                                .test_text(ph.to_string())
+                                .child(ph)]
+                        } else {
+                            Vec::new()
+                        },
+                    ),
             )
             .child(
                 // 补全菜单（输入区正下方，task 4.3）。
@@ -1766,6 +1944,19 @@ impl Render for GPUIAgentTerminal {
                 state, viewport, cx,
             )),
             None => root,
+        };
+        // 调试视图（add-host-session-api 6.2）：状态行右端按钮开关；开关只
+        // 翻标志，不碰会话状态（spec: 打开与关闭调试视图不改变会话状态）。
+        let root = if self.debug_open {
+            root.child(crate::gpui_agent::debug::view::debug_layer(
+                &self.debug,
+                &self.debug_input,
+                viewport,
+                cx,
+                cx.weak_entity(),
+            ))
+        } else {
+            root
         };
         if let Some(t0) = probe_t0 {
             static FRAME: AtomicU64 = AtomicU64::new(0);
@@ -4136,6 +4327,184 @@ done
         );
     }
 
+    /// 调试视图开/关与同步动作回填（`add-host-session-api` 6.2/6.3）：
+    /// 状态行右端按钮开关视图、视图承载 6 个接口的测试控件、开关前后会话
+    /// 状态不变、点按钮后输出框回填。
+    ///
+    /// 功能: 真实点击入口/按钮 → 采字断言；
+    /// 输入: 开窗测试会话；
+    /// 输出: 断言通过。
+    #[gpui_kit::test]
+    fn debug_view_toggles_and_backfills(cx: &mut TestAppContext) {
+        let (handle, term) = open_focused(cx, "debug-view");
+        let frame_texts = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+            })
+            .expect("texts")
+            .iter()
+            .map(|t| t.text().to_string())
+            .collect::<Vec<_>>()
+            .join("")
+        };
+        let render = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                .expect("render");
+            cx.run_until_parked();
+        };
+
+        // 1) 初始：状态行右端有入口按钮，视图未开
+        render(cx);
+        let t0 = frame_texts(cx);
+        assert!(t0.contains("debug ○"), "应有入口按钮: {t0}");
+        assert!(!t0.contains("Debug (状态行"), "初始不应有视图: {t0}");
+
+        // 会话状态快照（开关前后必须一致）
+        let before = cx.update(|cx| term.read(cx).state.session().entries().len());
+
+        // 2) 点入口 → 视图出现，6 个接口的控件齐全
+        cx.update_window(handle, |_, window, cx| {
+            window.click("gpui-debug-toggle", cx)
+        })
+        .expect("点击入口");
+        render(cx);
+        let t1 = frame_texts(cx);
+        assert!(t1.contains("Debug (状态行"), "点击入口应打开视图: {t1}");
+        for label in [
+            "session_id",
+            "list_session",
+            "switch_session",
+            "new_session",
+            "lock_input",
+            "unlock_input",
+            "result",
+        ] {
+            assert!(t1.contains(label), "视图缺控件 {label}: {t1}");
+        }
+
+        // 3) 点同步动作按钮 → 输出框回填
+        cx.update_window(handle, |_, window, cx| {
+            window.click("dbg-btn-session_id", cx)
+        })
+        .expect("点击 session_id");
+        render(cx);
+        let t2 = frame_texts(cx);
+        assert!(t2.contains("session_id ="), "同步动作应回填: {t2}");
+
+        // 4) 再点入口 → 关闭；会话状态不变
+        cx.update_window(handle, |_, window, cx| {
+            window.click("gpui-debug-toggle", cx)
+        })
+        .expect("再点入口");
+        render(cx);
+        let t3 = frame_texts(cx);
+        assert!(!t3.contains("Debug (状态行"), "再点应关闭视图: {t3}");
+        let after = cx.update(|cx| term.read(cx).state.session().entries().len());
+        assert_eq!(before, after, "开关前后会话状态不变");
+    }
+
+    /// 慢假 pi：`new_session` 先睡 1.2s 再应答，`get_state` 递增返回
+    /// sessionFile（保证「进行中」可观察且本地同步能成功）。
+    ///
+    /// 功能: 写一个可执行脚本并返回其路径；
+    /// 输入: name — 临时目录名标记；
+    /// 输出: 脚本路径（调用方负责清理目录）。
+    fn write_slow_stub(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("gpui-slow-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("slow-pi.sh");
+        let nfile = dir.join("n.txt");
+        let body = format!(
+            "#!/bin/sh\nlog=\"{log}\"\nnfile=\"{nfile}\"\ndir=\"{dir}\"\n\
+             while IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n  case \"$line\" in\n    *new_session*) sleep 1.2 ;;\n  esac\n  case \"$line\" in\n    *get_state*)\n      n=$(cat \"$nfile\" 2>/dev/null || echo 0)\n      n=$((n+1))\n      printf '%s' \"$n\" > \"$nfile\"\n      printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{{\"sessionFile\":\"%s/2026-01-01T00-00-00-000Z_s%s.jsonl\"}}}}\\n' \"$id\" \"$dir\" \"$n\" ;;\n    *)\n      printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{{}}}}\\n' \"$id\" ;;\n  esac\ndone\n",
+            log = dir.join("recv.log").display(),
+            nfile = nfile.display(),
+            dir = dir.display(),
+        );
+        fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path.to_string_lossy().into_owned()
+    }
+
+    /// 阻塞类调试动作不阻塞渲染且完成后回填（`add-host-session-api` 6.4）：
+    /// 点 `new_session`（慢假 pi 1.2s）→ 先见「进行中…」且窗口照常重绘，
+    /// 完成后输出框变为最终结果。
+    ///
+    /// 功能: 真实点击 → 采字断言进行中态与回填；
+    /// 输入: 慢假 pi 开窗；
+    /// 输出: 断言通过。
+    #[gpui_kit::test]
+    fn debug_blocking_action_backfills_without_blocking(cx: &mut TestAppContext) {
+        let path = write_slow_stub("debug-async");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (handle, term) = open_with_session(cx, session);
+        let frame_texts = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+            })
+            .expect("texts")
+            .iter()
+            .map(|t| t.text().to_string())
+            .collect::<Vec<_>>()
+                .join("")
+        };
+        let render = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                .expect("render");
+        };
+
+        // 打开视图
+        cx.update_window(handle, |_, window, cx| {
+            window.click("gpui-debug-toggle", cx)
+        })
+        .expect("点击入口");
+        render(cx);
+
+        // 点阻塞动作 → 立刻渲染：应见进行中态，且渲染本身成功（未被阻塞）
+        cx.update_window(handle, |_, window, cx| {
+            window.click("dbg-btn-new_session", cx)
+        })
+        .expect("点击 new_session");
+        render(cx);
+        let during = frame_texts(cx);
+        assert!(
+            during.contains("new_session → 进行中"),
+            "应先显示进行中且渲染未被阻塞: {during}"
+        );
+
+        // 等回填（后台线程 + 轮询；不靠 run_until_parked 一把梭）
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            // 测试态不装回报泵（生产由 `_ui_task` 自动应用）：显式拉取，
+            // 否则 StateApplied 不落地、本地同步永远等不到——放在最前并
+            // 加密，保证 500ms 同步窗口内至少泵到一次。
+            cx.update(|cx| term.update(cx, |t, cx| t.pump_ui_events(cx)));
+            cx.run_until_parked();
+            render(cx);
+            let text = frame_texts(cx);
+            if text.contains("new_session → (") && !text.contains("进行中") {
+                // 回填到最终结果即达成 6.4（进行中 → 最终结果）；成功/失败
+                // 皆可——成功路径由 `HostApi` 单测与 4.4 真实链路覆盖，测试态
+                // 回报泵与 500ms 同步窗口的时序可能落成超时，属同一契约的
+                // 另一分支（false + reason）。
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "未回填: {text}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // 关窗不碰会话状态
+        let _ = cx.update(|cx| term.read(cx).state.session().entries().len());
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
+    }
+
     /// 消息框模态优先于等待闸门（add-session-wait 5.4；spec: 等待期间消息框
     /// 优先于闸门）：等待中 Enter/Esc 关框而非被吞，其余编辑键仍被闸门拦。
     ///
@@ -5308,6 +5677,7 @@ done
         let (handle, term) = open_focused(cx, "session-select");
         let item = crate::app::sessions::SessionItem {
             path: std::path::PathBuf::from("/tmp/sess-a.jsonl"),
+            id: "sess-a".into(),
             name: Some("Session A".into()),
             first_message: "first msg".into(),
             modified: Some(std::time::SystemTime::now()),

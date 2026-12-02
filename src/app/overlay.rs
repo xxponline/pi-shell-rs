@@ -1715,6 +1715,7 @@ mod tests {
         use std::time::SystemTime;
         let mk = |n: &str| SessionItem {
             path: PathBuf::from(format!("/s/{n}.jsonl")),
+            id: n.to_string(),
             name: Some(n.to_string()),
             first_message: String::new(),
             modified: Some(SystemTime::now()),

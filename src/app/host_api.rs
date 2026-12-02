@@ -1,0 +1,578 @@
+//! 宿主会话操作句柄（`add-host-session-api` D1）。
+//!
+//! embed 与 GPUI DebugView 各自持有 `commander` / `session_handle` / `ui_tx`
+//! 三样原料，本模块把它们收成一个句柄，两边调用**同一份实现**——避免为
+//! 调试台另写一套平行逻辑。
+//!
+//! 依赖方向：`gpui_agent → app`（单向），本模块不感知任何前端。
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::RwLock;
+use std::sync::mpsc::Sender;
+
+use crate::app::event::{AsyncKind, UiEvent};
+use crate::app::sessions::{list_current_sessions, session_id_from_path};
+use crate::rpc::{CommandSender, ResponsePolicy};
+
+/// 会话列表条目（宿主 API 的返回类型；定义在会话模块，此处再导出使其对
+/// 宿主可命名——`app::sessions` 本身是 crate 可见）。
+pub use crate::app::sessions::SessionItem;
+
+/// 宿主会话操作句柄：5 个宿主接口的唯一实现。
+///
+/// 三原料各自的角色：
+/// - `commander` —— 直连 pi 发命令（切换/新建的三连 RPC）
+/// - `session_handle` —— 与 App / 工具桥共享的会话路径真相（判定"当前会话"
+///   与有界同步等待的观察点）
+/// - `ui_tx` —— 单向入队到事件循环（apply、输入闸门标志）
+#[derive(Clone)]
+pub struct HostApi {
+    /// 命令句柄（直连 RPC）。
+    commander: CommandSender,
+    /// 会话路径共享句柄（与 App / 桥同一份）。
+    session_handle: Arc<RwLock<Option<PathBuf>>>,
+    /// 事件回流通道（单向入队，不等待处理结果）。
+    ui_tx: Sender<UiEvent>,
+    /// 会话列表目录覆盖。产线恒 `None`（用选择器同源的 cwd 作用域目录）；
+    /// 测试注入固定临时目录，避免并发争抢全局 `PI_CODING_AGENT_SESSION_DIR`
+    /// （该 env 会被其它测试读取，注入即竞态）。
+    session_dir: Option<PathBuf>,
+}
+
+impl HostApi {
+    /// 构造宿主会话操作句柄。
+    ///
+    /// 功能: 把三样原料收成可克隆的句柄；
+    /// 输入: commander — 命令句柄；session_handle — 会话路径共享句柄；
+    ///       ui_tx — 事件回流通道
+    /// 输出: `Self`；句柄可 `Clone`，多处并发持有安全（原料本身线程安全）
+    pub fn new(
+        commander: CommandSender,
+        session_handle: Arc<RwLock<Option<PathBuf>>>,
+        ui_tx: Sender<UiEvent>,
+    ) -> Self {
+        Self {
+            commander,
+            session_handle,
+            ui_tx,
+            session_dir: None,
+        }
+    }
+
+    /// 用指定会话目录构造（仅测试：隔离全局 env 竞态）。
+    ///
+    /// 功能: 覆盖 [`Self::list_session`] 的数据源为固定目录；
+    /// 输入: dir — 会话目录
+    /// 输出: `Self`；产线不使用本构造器（走 [`Self::new`]）
+    #[cfg(test)]
+    pub fn with_session_dir(mut self, dir: PathBuf) -> Self {
+        self.session_dir = Some(dir);
+        self
+    }
+
+    /// 取当前会话标识。
+    ///
+    /// 功能: 由共享会话路径派生标识（文件名首个 `_` 之后的段，与 pi
+    ///       `header.id` 同源）；
+    /// 输入: 无
+    /// 输出: `Some(标识)` = 已有会话；`None` = 尚无会话或文件名不合规。
+    ///       纯读，不产生任何命令往返
+    pub fn session_id(&self) -> Option<String> {
+        let path = {
+            let guard = self
+                .session_handle
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        }?;
+        session_id_from_path(&path)
+    }
+
+    /// 列出当前可切换的会话。
+    ///
+    /// 功能: 复用人机会话选择器的同一数据源（cwd 作用域）；
+    /// 输入: 无
+    /// 输出: 会话列表（mtime 倒序，每项含 `id`）；目录缺失或不可读时为空。
+    ///       与 `/resume` 选择器所列一致，不含任何命令往返
+    pub fn list_session(&self) -> Vec<SessionItem> {
+        match &self.session_dir {
+            Some(dir) => crate::app::sessions::list_sessions(dir),
+            None => list_current_sessions(),
+        }
+    }
+
+    /// 设置宿主非交互接管（锁/解锁输入）。
+    ///
+    /// 功能: 把闸门标志单向入队给事件循环，白名单与等待期间逐字一致；
+    /// 输入: on — true = 接管（锁输入），false = 解除
+    /// 输出: 无返回值；**不等待处理结果**，通道已关闭时静默丢弃（不 panic）
+    pub fn set_input_locked(&self, on: bool) {
+        let _ = self.ui_tx.send(UiEvent::SetInputLocked { on });
+    }
+
+    /// 取命令句柄（切换/新建会话等需直连 RPC 的调用方使用）。
+    ///
+    /// 功能: 暴露克隆的命令句柄；
+    /// 输入: 无
+    /// 输出: `CommandSender` 克隆（通道 sender，可跨线程并发发送）
+    pub fn commander(&self) -> CommandSender {
+        self.commander.clone()
+    }
+
+    /// 单跳 RPC 超时（与人机切换链一致）。
+    const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    /// 本地会话句柄同步期限（`add-host-session-api` D3：有界自旋）。
+    const LOCAL_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+    /// 同步自旋步长。
+    const SYNC_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+    /// 切换到指定会话（严格完成语义）。
+    ///
+    /// 功能: 校验标识 → 三连 RPC（切换会话 → 刷新会话状态 → 重建消息）→
+    ///       有界等待本地会话句柄同步为目标会话；
+    /// 输入: session_id — 目标会话标识（须在 cwd 作用域内可列出）
+    /// 输出: `(true, "")` = 已切换且本地已同步；`(false, reason)` = 未切换
+    ///       或未完成（标识查无 / 即当前会话 / 任一步失败 / 同步超时）。
+    ///       校验不通过时**不发出任何命令**
+    pub fn switch_session(&self, session_id: &str) -> (bool, String) {
+        // ① 即当前会话 → 不发起（先于范围校验，当前会话可能不在 cwd 作用域）
+        if self.session_id().as_deref() == Some(session_id) {
+            return (false, "已是当前会话".to_string());
+        }
+        // ② 范围内查无 → 不发起
+        let Some(item) = self.list_session().into_iter().find(|i| i.id == session_id) else {
+            return (false, format!("会话不存在: {session_id}"));
+        };
+        // ③ 三连
+        let target = item.path.clone();
+        if let Err(e) = self.session_chain_first(&serde_json::json!({
+            "type": "switch_session",
+            "sessionPath": target.to_string_lossy()
+        })) {
+            return (false, e);
+        }
+        // ④ 有界等本地同步（D3：返回 true 后 session_id() 立即可信）
+        match self.wait_local_sync(|p| p == Some(target.as_path())) {
+            Ok(()) => (true, String::new()),
+            Err(e) => (false, e),
+        }
+    }
+
+    /// 新建会话（严格完成语义）。
+    ///
+    /// 功能: 三连 RPC（新建会话 → 刷新会话状态 → 重建消息）→ 有界等待
+    ///       本地会话句柄从旧值变为新值；
+    /// 输入: 无
+    /// 输出: `(true, "")` = 已新建且本地已同步；`(false, reason)` = 任一步
+    ///       失败或同步超时
+    pub fn new_session(&self) -> (bool, String) {
+        let before = self.current_path();
+        if let Err(e) = self.session_chain_first(&serde_json::json!({"type": "new_session"})) {
+            return (false, e);
+        }
+        match self.wait_local_sync(|p| p != before.as_deref()) {
+            Ok(()) => (true, String::new()),
+            Err(e) => (false, e),
+        }
+    }
+
+    /// 执行会话操作首跳并回填后两跳 apply（三连的骨架，`switch`/`new` 共用）。
+    ///
+    /// 功能: 首跳命令（含 `cancelled` 判定）→ `get_state` → `get_messages`，
+    ///       后两跳的结果经 `ui_tx` 单向入队交事件循环 apply（不在此阻塞）；
+    /// 输入: first — 首跳命令 JSON（`switch_session` / `new_session`）
+    /// 输出: `Ok(())` = 三跳全部成功且 apply 已入队；`Err(reason)` = 任一跳
+    ///       失败或被取消（此时不入队 apply）
+    fn session_chain_first(&self, first: &serde_json::Value) -> Result<(), String> {
+        let resp = self
+            .commander
+            .send_command(first.clone(), Self::RPC_TIMEOUT, ResponsePolicy::RequireSuccess)
+            .map_err(|e| format!("会话操作失败: {e}"))?;
+        if resp.get("cancelled").and_then(|c| c.as_bool()).unwrap_or(false) {
+            return Err("操作被取消".to_string());
+        }
+        let state = self
+            .commander
+            .send_command(
+                serde_json::json!({"type": "get_state"}),
+                Self::RPC_TIMEOUT,
+                ResponsePolicy::RequireSuccess,
+            )
+            .map_err(|e| format!("刷新会话状态失败: {e}"))?;
+        let messages = self
+            .commander
+            .send_command(
+                serde_json::json!({"type": "get_messages"}),
+                Self::RPC_TIMEOUT,
+                ResponsePolicy::RequireSuccess,
+            )
+            .map_err(|e| format!("重建消息失败: {e}"))?;
+        let _ = self.ui_tx.send(UiEvent::AsyncData {
+            kind: AsyncKind::StateApplied,
+            seq: 0,
+            data: state,
+        });
+        let _ = self.ui_tx.send(UiEvent::AsyncData {
+            kind: AsyncKind::Messages,
+            seq: 0,
+            data: messages,
+        });
+        Ok(())
+    }
+
+    /// 读当前会话路径（共享句柄，中毒时退化读取）。
+    ///
+    /// 功能: 取共享句柄里的会话路径快照；
+    /// 输入: 无
+    /// 输出: `Some(路径)` = 已有会话；`None` = 尚无
+    fn current_path(&self) -> Option<PathBuf> {
+        let guard = self
+            .session_handle
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    }
+
+    /// 有界自旋等待本地会话句柄满足条件（`add-host-session-api` D3）。
+    ///
+    /// 功能: 以 [`Self::SYNC_POLL`] 步长轮询共享句柄直到条件成立或期限到；
+    /// 输入: pred — 判定函数（入参为当前会话路径）；期限用
+    ///       [`Self::LOCAL_SYNC_TIMEOUT`]
+    /// 输出: `Ok(())` = 条件成立；`Err("本地同步超时")` = 期限内未成立
+    fn wait_local_sync(&self, pred: impl Fn(Option<&Path>) -> bool) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + Self::LOCAL_SYNC_TIMEOUT;
+        loop {
+            if pred(self.current_path().as_deref()) {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("本地同步超时".to_string());
+            }
+            std::thread::sleep(Self::SYNC_POLL);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// 造一个指向给定路径的共享会话句柄。
+    fn handle(path: Option<&str>) -> Arc<RwLock<Option<PathBuf>>> {
+        Arc::new(RwLock::new(path.map(PathBuf::from)))
+    }
+
+    /// 造一个只记录、不执行的假命令句柄。
+    fn fake_commander() -> CommandSender {
+        crate::rpc::RpcClient::spawn("/bin/sh", &[])
+            .expect("spawn 假 pi")
+            .command_sender()
+    }
+
+    #[test]
+    fn session_id_reads_shared_handle_without_command() {
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        let api = HostApi::new(
+            fake_commander(),
+            handle(Some("/d/2026-12-02T10-30-00-000Z_abc123.jsonl")),
+            tx,
+        );
+        assert_eq!(api.session_id().as_deref(), Some("abc123"));
+
+        // 无会话 → None，不猜测
+        let (tx2, _rx2) = std::sync::mpsc::channel::<UiEvent>();
+        let api2 = HostApi::new(fake_commander(), handle(None), tx2);
+        assert_eq!(api2.session_id(), None);
+
+        // 文件名不合规 → None
+        let (tx3, _rx3) = std::sync::mpsc::channel::<UiEvent>();
+        let api3 = HostApi::new(fake_commander(), handle(Some("/d/no-underscore.jsonl")), tx3);
+        assert_eq!(api3.session_id(), None);
+    }
+
+    #[test]
+    fn list_session_matches_selector_source_and_carries_id() {
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        let api = HostApi::new(fake_commander(), handle(None), tx);
+        let items = api.list_session();
+        // 同源：与 `/resume` 选择器用的是同一个函数
+        assert_eq!(items.len(), list_current_sessions().len());
+        // 每项的 id 与自身路径派生一致（带下划线才有值）
+        for it in &items {
+            assert_eq!(
+                it.id,
+                session_id_from_path(&it.path).unwrap_or_default(),
+                "id 应与路径派生一致: {:?}",
+                it.path
+            );
+        }
+    }
+
+    #[test]
+    fn set_input_locked_enqueues_exactly_one_event() {
+        let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
+        let api = HostApi::new(fake_commander(), handle(None), tx);
+
+        api.set_input_locked(true);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiEvent::SetInputLocked { on: true })
+        ));
+        assert!(rx.try_recv().is_err(), "应只发出一个事件");
+
+        api.set_input_locked(false);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiEvent::SetInputLocked { on: false })
+        ));
+    }
+
+    #[test]
+    fn set_input_locked_silently_drops_when_channel_closed() {
+        let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
+        let api = HostApi::new(fake_commander(), handle(None), tx);
+        drop(rx);
+        // 通道已关闭：静默丢弃，不 panic
+        api.set_input_locked(true);
+        api.set_input_locked(false);
+    }
+
+    #[test]
+    fn host_api_is_cloneable() {
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        let api = HostApi::new(fake_commander(), handle(Some("/d/x_y.jsonl")), tx);
+        let api2 = api.clone();
+        assert_eq!(api.session_id(), api2.session_id());
+        let _ = Path::new("/d/x_y.jsonl");
+    }
+
+    /// 造一个按脚本应答的假 pi：命令行含 `fail_on` 子串时回 `success:false`。
+    ///
+    /// 功能: 起一个记录全部入站命令并按规则应答的子进程；
+    /// 输入: tag — 临时目录名标记；fail_on — 触发失败的子串（传不匹配值 = 全成功）
+    /// 输出: (client, 临时目录, 命令日志路径)
+    fn scripted_pi(tag: &str, fail_on: &str) -> (crate::rpc::RpcClient, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "hostapi-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("recv.log");
+        let script = r#"#!/bin/sh
+log="__LOG__"
+fail="__FAIL__"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$log"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *"$fail"*)
+      printf '{"type":"response","id":"%s","success":false,"error":"boom"}\n' "$id" ;;
+    *)
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id" ;;
+  esac
+done
+"#
+            .replace("__LOG__", &log.display().to_string())
+            .replace("__FAIL__", fail_on);
+        let path = dir.join("pi.sh");
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let client = crate::rpc::RpcClient::spawn(path.to_str().unwrap(), &[]).expect("起假 pi");
+        (client, dir, log)
+    }
+
+    /// 写一个合法的最小会话文件（文件名决定 id）。
+    fn write_session(path: &Path) {
+        std::fs::write(
+            path,
+            concat!(
+                r#"{"type":"session","id":"x","timestamp":"2026-01-01T00:00:00Z","cwd":"/w"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// 4.1 标识校验：即当前会话 / 范围内查无 —— 均不发出任何命令。
+    #[test]
+    fn switch_session_rejects_without_sending_any_command() {
+        let (client, dir, log) = scripted_pi("valid", "no-such-command");
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        let api = HostApi::new(
+            client.command_sender(),
+            handle(Some("/d/2026-01-01T00-00-00-000Z_cur.jsonl")),
+            tx,
+        )
+        .with_session_dir(dir.clone());
+
+        // 即当前会话
+        let (ok, reason) = api.switch_session("cur");
+        assert!(!ok, "不应切换");
+        assert!(reason.contains("已是当前会话"), "{reason}");
+        // 范围内查无（目录里没有任何会话文件）
+        let (ok2, reason2) = api.switch_session("ghost-id");
+        assert!(!ok2, "不应切换");
+        assert!(reason2.contains("会话不存在"), "{reason2}");
+
+        // 命令零发出
+        let sent = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(sent.is_empty(), "校验失败不应发命令: {sent}");
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 4.2 成功路径：三连后有界同步，返回 true 时 `session_id()` 立即可信。
+    #[test]
+    fn switch_session_success_syncs_before_return() {
+        let (client, dir, _log) = scripted_pi("ok", "no-such-command");
+        let a = dir.join("2026-01-01T00-00-00-000Z_aaaa.jsonl");
+        let b = dir.join("2026-01-01T00-00-00-000Z_bbbb.jsonl");
+        write_session(&a);
+        write_session(&b);
+
+        let shared = handle(Some(a.to_str().unwrap()));
+        let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
+        let api = HostApi::new(client.command_sender(), shared.clone(), tx)
+            .with_session_dir(dir.clone());
+        assert_eq!(api.session_id().as_deref(), Some("aaaa"), "前置：当前为 aaaa");
+
+        // 扮演事件循环：收到 StateApplied 就把共享句柄改成目标（apply 内联）
+        let h = shared.clone();
+        let b2 = b.clone();
+        let consumer = std::thread::spawn(move || {
+            while let Ok(ev) = rx.recv() {
+                if matches!(
+                    ev,
+                    UiEvent::AsyncData {
+                        kind: AsyncKind::StateApplied,
+                        ..
+                    }
+                ) {
+                    *h.write().unwrap_or_else(|e| e.into_inner()) = Some(b2.clone());
+                }
+            }
+        });
+
+        let (ok, reason) = api.switch_session("bbbb");
+        assert!(ok, "应切换成功: {reason}");
+        assert!(reason.is_empty(), "成功时 reason 应为空: {reason}");
+        assert_eq!(
+            api.session_id().as_deref(),
+            Some("bbbb"),
+            "D3：返回 true 后 session_id() 立即可信"
+        );
+
+        drop(api); // 关通道 → 消费线程退出
+        let _ = consumer.join();
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 4.2 失败路径：首跳被拒 → false + reason，且不入队 apply。
+    #[test]
+    fn switch_session_reports_command_failure() {
+        let (client, dir, _log) = scripted_pi("fail", "switch_session");
+        let a = dir.join("2026-01-01T00-00-00-000Z_aaaa.jsonl");
+        let b = dir.join("2026-01-01T00-00-00-000Z_bbbb.jsonl");
+        write_session(&a);
+        write_session(&b);
+        let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
+        let api = HostApi::new(client.command_sender(), handle(Some(a.to_str().unwrap())), tx)
+            .with_session_dir(dir.clone());
+
+        let (ok, reason) = api.switch_session("bbbb");
+        assert!(!ok, "首跳失败不应报成功");
+        assert!(reason.contains("会话操作失败"), "{reason}");
+        assert!(rx.try_recv().is_err(), "失败时不应入队 apply");
+        // 当前会话未变
+        assert_eq!(api.session_id().as_deref(), Some("aaaa"));
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 4.2 超时路径：三连成功但本地句柄不跟 → 500ms 后 false + 超时原因。
+    #[test]
+    fn switch_session_reports_local_sync_timeout() {
+        let (client, dir, _log) = scripted_pi("timeout", "no-such-command");
+        let a = dir.join("2026-01-01T00-00-00-000Z_aaaa.jsonl");
+        let b = dir.join("2026-01-01T00-00-00-000Z_bbbb.jsonl");
+        write_session(&a);
+        write_session(&b);
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        let api = HostApi::new(client.command_sender(), handle(Some(a.to_str().unwrap())), tx)
+            .with_session_dir(dir.clone());
+
+        let t0 = std::time::Instant::now();
+        let (ok, reason) = api.switch_session("bbbb");
+        let elapsed = t0.elapsed();
+        assert!(!ok, "未同步不应报成功");
+        assert!(reason.contains("本地同步超时"), "{reason}");
+        assert!(
+            elapsed >= HostApi::LOCAL_SYNC_TIMEOUT,
+            "应等满期限才超时: {elapsed:?}"
+        );
+        assert_eq!(
+            api.session_id().as_deref(),
+            Some("aaaa"),
+            "超时后当前会话不变"
+        );
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 4.3 新建会话：成功（句柄变更）与被拒两条路径。
+    #[test]
+    fn new_session_success_and_failure() {
+        // 成功：句柄从旧值变为新值
+        let (client, dir, _log) = scripted_pi("newok", "no-such-command");
+        let a = dir.join("2026-01-01T00-00-00-000Z_aaaa.jsonl");
+        write_session(&a);
+        let shared = handle(Some(a.to_str().unwrap()));
+        let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
+        let api = HostApi::new(client.command_sender(), shared.clone(), tx);
+        let h = shared.clone();
+        let consumer = std::thread::spawn(move || {
+            while let Ok(ev) = rx.recv() {
+                if matches!(
+                    ev,
+                    UiEvent::AsyncData {
+                        kind: AsyncKind::StateApplied,
+                        ..
+                    }
+                ) {
+                    *h.write().unwrap_or_else(|e| e.into_inner()) =
+                        Some(Path::new("/d/2026-01-01T00-00-00-000Z_new.jsonl").to_path_buf());
+                }
+            }
+        });
+        let (ok, reason) = api.new_session();
+        assert!(ok, "应新建成功: {reason}");
+        assert_eq!(api.session_id().as_deref(), Some("new"));
+        drop(api);
+        let _ = consumer.join();
+        client.shutdown();
+
+        // 被拒：假 pi 对 new_session 回 success:false
+        let (client2, dir2, _log2) = scripted_pi("newfail", "new_session");
+        let (tx2, _rx2) = std::sync::mpsc::channel::<UiEvent>();
+        let api2 = HostApi::new(client2.command_sender(), handle(Some(a.to_str().unwrap())), tx2);
+        let (ok2, reason2) = api2.new_session();
+        assert!(!ok2, "被拒不应报成功");
+        assert!(reason2.contains("会话操作失败"), "{reason2}");
+        client2.shutdown();
+        let _ = std::fs::remove_dir_all(&dir2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

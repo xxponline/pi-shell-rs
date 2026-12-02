@@ -79,6 +79,12 @@ pub enum UiEvent {
         /// 结果回传通道（宿主阻塞至主线程处理完）。
         reply: Sender<std::result::Result<crate::wait::DeliverOutcome, String>>,
     },
+    /// 宿主非交互接管（`EmbeddedApp::lock_input`/`unlock_input`）：翻转输入
+    /// 闸门标志，白名单与等待期间一致（`add-host-session-api` D4）。
+    SetInputLocked {
+        /// true = 接管（锁输入），false = 解除。
+        on: bool,
+    },
 }
 
 /// 异步数据类别（决定主线程如何消费）。
