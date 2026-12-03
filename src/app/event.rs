@@ -148,6 +148,9 @@ pub enum AsyncKind {
     Tree,
     /// get_session_stats 响应：填充信息面板（按 seq）。
     Stats,
+    /// get_session_stats 响应：归约进状态行的累计 totals / 上下文档快照
+    /// （`SessionState::apply_session_stats`；不涉浮层 seq）。
+    StatsSnapshot,
     /// get_available_models 响应：填充 /model 参数补全缓存。
     ArgCacheModels,
     /// get_available_thinking_levels 响应：填充 /thinking 参数补全缓存。

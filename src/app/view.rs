@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
-use pi_shell_rs::session::{Phase, SessionState, Usage};
+use pi_shell_rs::session::{ContextUsage, Phase, SessionState, StatsSnapshot, Usage};
 
 use crate::app::chat::RenderFlags;
 use crate::app::layout_cache::LayoutCache;
@@ -290,25 +290,98 @@ fn fmt_cost(total: f64) -> Option<String> {
     }
 }
 
-/// 用量行 span 序列：`1.2k↑/340↓/8kcache` + 可选 `$0.012`。
+/// 最近一次 usage 的缓存命中率（百分比）：
+/// `cacheRead/(input+cacheRead+cacheWrite)`。
 ///
-/// 输入: usage — 含 token 与 cost 的用量快照
-/// 输出: 可拼入状态行的 span 序列（cost 为 0 时省略费用段）
-fn usage_spans(usage: &Usage) -> Vec<Span<'static>> {
+/// 输入: usage — 最近一次请求的用量快照（可空）
+/// 输出: Some(百分比)；usage 缺失或 prompt token 总量为 0 时 None（隐藏 CH%）
+fn cache_hit_rate(usage: Option<&Usage>) -> Option<f64> {
+    let usage = usage?;
+    let prompt = usage.input + usage.cache_read + usage.cache_write;
+    if prompt == 0 {
+        return None;
+    }
+    Some(usage.cache_read as f64 / prompt as f64 * 100.0)
+}
+
+/// 累计用量组 span：`↑1.2k ↓340 R8k W0` + 可选累计费用。
+///
+/// 输入: stats — get_session_stats 快照
+/// 输出: 一个可拼入状态行的 span 组（同一组内空格分隔；费用为 0 时省略）
+fn cumulative_spans(stats: &StatsSnapshot) -> Vec<Span<'static>> {
     let mut spans = vec![Span::styled(
         format!(
-            "{}/{}↑↓/{}cache",
-            fmt_tokens(usage.input),
-            fmt_tokens(usage.output),
-            fmt_tokens(usage.cache_read)
+            "↑{} ↓{} R{} W{}",
+            fmt_tokens(stats.input),
+            fmt_tokens(stats.output),
+            fmt_tokens(stats.cache_read),
+            fmt_tokens(stats.cache_write)
         ),
         Style::default().fg(Color::DarkGray),
     )];
-    if let Some(cost) = fmt_cost(usage.cost_total) {
+    if let Some(cost) = fmt_cost(stats.cost_total) {
         spans.push(Span::styled(
             format!(" {cost}"),
             Style::default().fg(Color::Green),
         ));
+    }
+    spans
+}
+
+/// 上下文档 span：`45.2%/1.0M`（或 `?/1.0M`）+ 可选 ` (auto)`。
+///
+/// 输入: context — 上下文用量（窗口 + 百分比）；auto — 自动压缩开关
+/// 输出: Some(带色 span)；百分比 >90 红、>70 黄（`percent=None` 不着色）；
+///       未知百分比显示 `?`；`auto == Some(true)` 时追加 ` (auto)`
+fn context_span(context: &ContextUsage, auto: Option<bool>) -> Span<'static> {
+    let auto_suffix = if auto == Some(true) { " (auto)" } else { "" };
+    let window = fmt_tokens(context.window);
+    // 压缩后尚无新响应：pi 同款降级为 `?/<window>`（不带百分号）。
+    let text = match context.percent {
+        Some(p) => format!("{p:.1}%/{window}{auto_suffix}"),
+        None => format!("?/{window}{auto_suffix}"),
+    };
+    let color = match context.percent {
+        Some(p) if p > 90.0 => Some(Color::Red),
+        Some(p) if p > 70.0 => Some(Color::Yellow),
+        _ => None,
+    };
+    let style = match color {
+        Some(c) => Style::default().fg(c),
+        None => Style::default(),
+    };
+    Span::styled(text, style)
+}
+
+/// 状态行用量段装配（累计 totals · CH% · 上下文档）。
+///
+/// 输入: state — 会话状态（`stats` 快照、`usage`、`auto_compaction`）
+/// 输出: 可拼入状态行的 span 序列（组间双空格、尾随双空格）：
+///       累计段仅 `stats` 到达时产出，CH% 仅 usage 到达时产出（两路独立），
+///       上下文档仅 `stats.context` 存在时产出；全缺时返回空（整段隐藏）
+fn header_usage_spans(state: &SessionState) -> Vec<Span<'static>> {
+    let mut groups: Vec<Vec<Span<'static>>> = Vec::new();
+    if let Some(stats) = &state.stats {
+        groups.push(cumulative_spans(stats));
+    }
+    if let Some(rate) = cache_hit_rate(state.usage.as_ref()) {
+        groups.push(vec![Span::styled(
+            format!("CH{rate:.1}%"),
+            Style::default().fg(Color::DarkGray),
+        )]);
+    }
+    if let Some(context) = state.stats.as_ref().and_then(|s| s.context.as_ref()) {
+        groups.push(vec![context_span(context, state.auto_compaction)]);
+    }
+    let mut spans = Vec::new();
+    for (i, group) in groups.into_iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw("  "));
+        }
+        spans.extend(group);
+    }
+    if !spans.is_empty() {
+        spans.push(Span::raw("  "));
     }
     spans
 }
@@ -355,10 +428,8 @@ pub(crate) fn header_line(
             Style::default().fg(Color::Magenta),
         ));
     }
-    if let Some(usage) = &state.usage {
-        spans.extend(usage_spans(usage));
-        spans.push(Span::raw("  "));
-    }
+    // 用量段（累计 totals · CH% · 上下文档）——数据全缺时整段不产出。
+    spans.extend(header_usage_spans(state));
     if let Some(text) = status_text {
         // 状态段：先按剩余可见宽度预算（design D4），再解析 ANSI 保色、
         // 剔除转义残留，前后各留一列空格（沿用原 " {text} " 呼吸感）。
@@ -908,6 +979,44 @@ mod tests {
         assert!(ab_width >= 2, "{ab_width}");
     }
 
+    /// 窄宽度降级（add-status-line-context-usage 3.5）：左段满载 + 长提示
+    /// 时上下文档不被提示挤出，且整行仍为单条逻辑行（渲染端裁剪单行）。
+    #[test]
+    fn header_narrow_width_keeps_context_and_single_line() {
+        let mut state = SessionState::new();
+        state.apply_get_state(&serde_json::json!({
+            "model": {"id": "m", "name": "MiMo Pro"},
+            "sessionName": "a-rather-long-session-name"
+        }));
+        state.stats = Some(StatsSnapshot {
+            input: 1200,
+            output: 340,
+            cache_read: 8000,
+            cache_write: 12,
+            total_tokens: 9552,
+            cost_total: 0.012,
+            context: Some(ContextUsage {
+                window: 1024000,
+                percent: Some(45.2),
+            }),
+        });
+        state.usage = Some(Usage {
+            input: 0,
+            cache_read: 950,
+            cache_write: 50,
+            ..Default::default()
+        });
+        let long_notice = "x".repeat(120);
+        let line = header_line(&state, None, Some((&long_notice, Color::Red)), None, 60);
+        let visible = header_visible(&line);
+        // 左段（含上下文档）不被长提示挤出
+        assert!(visible.contains("45.2%/1.0M"), "{visible}");
+        // 提示按 width 截断（单行、带省略标记）
+        assert!(visible.ends_with('…'), "{visible}");
+        // 单条逻辑行：无换行符（渲染端裁剪为一行）
+        assert!(!visible.contains('\n'), "{visible}");
+    }
+
     /// 状态行等待标识（add-session-wait 4.3）：三种相位/等待组合——
     /// 空闲无等待、空闲等待中、流式（等待不掩盖相位区分）。
     #[test]
@@ -1364,32 +1473,180 @@ mod render_tests {
         assert_eq!(fmt_cost(12.5).as_deref(), Some("$12.50"));
     }
 
-    #[test]
-    fn usage_spans_hide_zero_cost_and_show_tokens() {
-        let mut usage = Usage {
-            input: 1234,
-            output: 340,
-            cache_read: 8000,
-            cache_write: 0,
-            total_tokens: 9574,
-            cost_input: 0.0,
-            cost_output: 0.0,
-            cost_cache_read: 0.0,
-            cost_cache_write: 0.0,
-            cost_total: 0.0,
-        };
-        let spans = usage_spans(&usage);
-        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(text.contains("1.2k"), "{text}");
-        assert!(text.contains("340"), "{text}");
-        assert!(!text.contains('$'), "cost 为 0 不得显示: {text}");
+    /// 构造累计快照（测试用）：tokens=给定值、cost 可带、context 可选。
+    fn stats_fixture(
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        cost: f64,
+        context: Option<(u64, Option<f64>)>,
+    ) -> StatsSnapshot {
+        StatsSnapshot {
+            input,
+            output,
+            cache_read,
+            cache_write,
+            total_tokens: input + output + cache_read + cache_write,
+            cost_total: cost,
+            context: context.map(|(window, percent)| ContextUsage { window, percent }),
+        }
+    }
 
-        usage.cost_total = 0.012;
-        let text: String = usage_spans(&usage)
+    /// 用量段纯渲染：累计 totals + 累计费用（0 隐藏）。
+    #[test]
+    fn cumulative_spans_show_totals_and_hide_zero_cost() {
+        let stats = stats_fixture(1200, 340, 8000, 0, 0.0, None);
+        let spans = cumulative_spans(&stats);
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.contains("↑1.2k"), "{text}");
+        assert!(text.contains("↓340"), "{text}");
+        assert!(text.contains("R8.0k"), "{text}");
+        assert!(text.contains("W0"), "{text}");
+        assert!(!text.contains('$'), "累计 cost 为 0 不得显示: {text}");
+
+        let stats = stats_fixture(1200, 340, 8000, 12, 0.012, None);
+        let text: String = cumulative_spans(&stats)
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
         assert!(text.contains("$0.012"), "{text}");
+    }
+
+    /// CH%：由最近一次 usage 计算；usage 缺失或 prompt 总量 0 时隐藏。
+    #[test]
+    fn cache_hit_rate_formula_and_hiding() {
+        // usage 缺失 → 隐藏
+        assert_eq!(cache_hit_rate(None), None);
+        // prompt=0（全零）→ 隐藏
+        let zero = Usage::default();
+        assert_eq!(cache_hit_rate(Some(&zero)), None);
+        // 950/(0+950+50) = 95.0%
+        let usage = Usage {
+            input: 0,
+            cache_read: 950,
+            cache_write: 50,
+            ..Default::default()
+        };
+        assert_eq!(cache_hit_rate(Some(&usage)).map(|r| (r * 10.0).round() / 10.0), Some(95.0));
+        // input 计入分母：25/(950+25+25)=2.5%
+        let usage = Usage {
+            input: 950,
+            cache_read: 25,
+            cache_write: 25,
+            ..Default::default()
+        };
+        assert_eq!(cache_hit_rate(Some(&usage)).map(|r| (r * 10.0).round() / 10.0), Some(2.5));
+
+        // 状态行装配：stats 与 usage 齐备 → 累计段 + CH% + 上下文档
+        let mut state = SessionState::new();
+        state.stats = Some(stats_fixture(
+            0,
+            0,
+            950,
+            50,
+            0.0,
+            Some((1024000, Some(45.2))),
+        ));
+        state.usage = Some(Usage {
+            input: 0,
+            cache_read: 950,
+            cache_write: 50,
+            ..Default::default()
+        });
+        let text: String = header_usage_spans(&state)
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(text.contains("CH95.0%"), "{text}");
+        assert!(text.contains("45.2%/1.0M"), "{text}");
+    }
+
+    /// 上下文档：`45.2%/1.0M`、`?/1.0M` 降级、阈值着色、`(auto)` 后缀。
+    #[test]
+    fn context_span_format_color_and_auto_suffix() {
+        // 正常 + (auto)
+        let span = context_span(
+            &ContextUsage {
+                window: 1024000,
+                percent: Some(45.2),
+            },
+            Some(true),
+        );
+        assert_eq!(span.content.as_ref(), "45.2%/1.0M (auto)");
+        assert_eq!(span.style.fg, None, "未超 70% 不着色");
+
+        // 关闭/未知 → 无后缀
+        let span = context_span(
+            &ContextUsage {
+                window: 1024000,
+                percent: Some(45.2),
+            },
+            Some(false),
+        );
+        assert_eq!(span.content.as_ref(), "45.2%/1.0M");
+
+        // 阈值着色：>70 黄、>90 红
+        let yellow = context_span(
+            &ContextUsage {
+                window: 1024000,
+                percent: Some(75.0),
+            },
+            None,
+        );
+        assert_eq!(yellow.style.fg, Some(Color::Yellow));
+        let red = context_span(
+            &ContextUsage {
+                window: 1024000,
+                percent: Some(92.0),
+            },
+            None,
+        );
+        assert_eq!(red.style.fg, Some(Color::Red));
+
+        // percent=null → `?/1.0M`（不着色）
+        let unknown = context_span(
+            &ContextUsage {
+                window: 1024000,
+                percent: None,
+            },
+            Some(true),
+        );
+        assert_eq!(unknown.content.as_ref(), "?/1.0M (auto)");
+        assert_eq!(unknown.style.fg, None);
+    }
+
+    /// 状态行装配降级：stats 缺失（切会话空窗/未到达）→ 整段隐藏。
+    #[test]
+    fn header_usage_spans_hide_when_stats_absent() {
+        let state = SessionState::new();
+        assert!(header_usage_spans(&state).is_empty(), "全缺 → 无用量段");
+
+        // 仅 usage（stats 未到）→ 只出 CH%（两路独立）
+        let mut only_usage = SessionState::new();
+        only_usage.usage = Some(Usage {
+            input: 0,
+            cache_read: 950,
+            cache_write: 50,
+            ..Default::default()
+        });
+        let text: String = header_usage_spans(&only_usage)
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(text.contains("CH95.0%"), "{text}");
+        assert!(!text.contains("/1.0k"), "无 stats → 无上下文档: {text}");
+
+        // 仅 stats 无 usage → 累计段 + 上下文档，无 CH%
+        let mut only_stats = SessionState::new();
+        only_stats.stats = Some(stats_fixture(10, 0, 0, 0, 0.0, Some((1000, Some(1.0)))));
+        let text: String = header_usage_spans(&only_stats)
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(text.contains("↑10"), "{text}");
+        assert!(text.contains("1.0%/1.0k"), "{text}");
+        assert!(!text.contains("CH"), "{text}");
     }
 
     #[test]
@@ -1400,22 +1657,21 @@ mod render_tests {
             "model": {"id":"m","name":"MiMo Pro"},
             "thinkingLevel": "high"
         }));
-        state.usage = Some(Usage {
-            input: 2000,
-            output: 500,
-            cache_read: 100,
-            cache_write: 0,
-            total_tokens: 2600,
-            cost_input: 0.0,
-            cost_output: 0.0,
-            cost_cache_read: 0.0,
-            cost_cache_write: 0.0,
-            cost_total: 1.5,
-        });
-        let buf = render_to_buffer(&state, "", 100, 10);
+        // 累计快照（状态行用量段唯一来源）+ 自动压缩开
+        state.stats = Some(stats_fixture(
+            2000,
+            500,
+            100,
+            0,
+            1.5,
+            Some((1024000, Some(45.2))),
+        ));
+        state.auto_compaction = Some(true);
+        let buf = render_to_buffer(&state, "", 120, 10);
         assert!(buf.contains("MiMo Pro"), "{buf}");
-        assert!(buf.contains("2.0k"), "{buf}");
+        assert!(buf.contains("↑2.0k"), "{buf}");
         assert!(buf.contains("$1.50"), "{buf}");
+        assert!(buf.contains("45.2%/1.0M (auto)"), "{buf}");
 
         // 字段缺失：空状态不 panic、不显示误导值
         let empty = SessionState::new();

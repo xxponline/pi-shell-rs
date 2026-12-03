@@ -719,6 +719,10 @@ impl GPUIAgentTerminal {
             &ui_tx,
             state.app.settings_path(),
         );
+        // 状态行累计 totals / 上下文档首拉（与 ratatui 启动握手同源边沿）。
+        state
+            .app
+            .request_stats_snapshot(&commander, &ui_tx, true);
 
         // 回报通道（task 6.2）：异步命令应答/排队回填不依赖下一次按键。
         // 注入点选择（spec: embedder-contract「唤醒机制由调用方选择」）：
@@ -1541,8 +1545,15 @@ impl GPUIAgentTerminal {
                 self.state.app.notice = Some((err.clone(), Color::Red));
             }
             UiEvent::AsyncData { kind, seq, data } => {
-                self.state.app.handle_async_data(*kind, *seq, data);
-                self.state.app.refresh_completion();
+                // 与终端 TUI 同一入口（归约 + 补全重算 + 换模型 stats 边沿）。
+                let (app, commander) = (&mut self.state.app, &self.commander);
+                app.handle_async_data_with_edges(
+                    *kind,
+                    *seq,
+                    data,
+                    commander,
+                    &self.ui_tx,
+                );
             }
             UiEvent::CommandsFetched(data) => {
                 self.state.app.apply_commands_fetched(data);
@@ -9302,13 +9313,27 @@ done
     /// `render_header` 同源装配）。
     ///
     /// 功能: text_only fixture 灌入后渲染一帧，断言状态行文本快照含
-    ///       phase 标签、model 前缀与用量串；
+    ///       phase 标签、model 前缀、累计用量、上下文档与 (auto) 后缀；
     /// 输入: fixture 场景；输出: 断言通过。
     #[gpui_kit::test]
     fn status_line_snapshot_shows_model_and_usage(cx: &mut TestAppContext) {
         let (handle, term) = open_focused(cx, "status");
         cx.update(|cx| {
             term.update(cx, |term, _| feed_fixture(term, "text_only"));
+        });
+        // 状态行累计 totals / 上下文档（add-status-line-context-usage 3.4）：
+        // 注入 get_session_stats 快照 + 自动压缩开（共享层语义，GPUI 不另存）。
+        cx.update(|cx| {
+            term.update(cx, |term, _| {
+                term.state.app.state.apply_session_stats(&serde_json::json!({
+                    "tokens": {"input": 1200, "output": 340, "cacheRead": 8000,
+                               "cacheWrite": 0, "total": 9540},
+                    "cost": 0.012,
+                    "contextUsage": {"tokens": 462848, "contextWindow": 1024000,
+                                     "percent": 45.2}
+                }));
+                term.state.app.state.auto_compaction = Some(true);
+            });
         });
         // 瞬时提示（status_bar 右段）：注入 ParseError → 红色 notice。
         cx.update(|cx| {
@@ -9338,10 +9363,43 @@ done
         assert!(status.contains("○ idle"), "phase 标签应在场: {status:?}");
         assert!(status.contains("thinking:low"), "thinking 应在场: {status:?}");
         assert!(status.contains("model:doubao"), "model 应在场: {status:?}");
-        assert!(status.contains("↑↓/"), "用量应在场: {status:?}");
+        assert!(status.contains("↑1.2k"), "累计输入 token 应在场: {status:?}");
+        assert!(status.contains("↓340"), "累计输出 token 应在场: {status:?}");
+        assert!(status.contains("$0.012"), "累计费用应在场: {status:?}");
+        assert!(
+            status.contains("45.2%/1.0M"),
+            "上下文档应在场: {status:?}"
+        );
+        // 左段满载（累计段 + 上下文档）时右槽预算归零：提示让位、状态行
+        // 仍为单行（spec：左段不被提示挤出视口）。清空快照后重绘，提示
+        // 按既有预算恢复显示。
+        assert!(
+            !status.contains("[parse_error] boom"),
+            "左段满载时提示让位: {status:?}"
+        );
+        cx.update(|cx| {
+            term.update(cx, |term, _| {
+                term.state.app.state.stats = None;
+                term.state.app.state.auto_compaction = None;
+            });
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render");
+        cx.run_until_parked();
+        let texts = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+            })
+            .expect("texts");
+        let status: String = texts
+            .iter()
+            .filter(|t| t.path().contains(&ElementId::Name("gpui-status".into())))
+            .map(|t| t.text().to_string())
+            .collect::<Vec<_>>()
+            .join("");
         assert!(
             status.contains("[parse_error] boom"),
-            "瞬时提示（右段）应在场: {status:?}"
+            "快照清空后瞬时提示（右段）恢复: {status:?}"
         );
     }
 

@@ -122,8 +122,8 @@ label（条目名；`/` 菜单中 value==label 视觉不变）。
 ## 界面布局
 
 ```
-○ idle  session-name  thinking:off  model:xxx  1.2k/340↓/8kcache $0.012
-                                          ← 状态行（phase·会话名·模型·用量/费用）
+○ idle  session-name  thinking:off  model:xxx  ↑1.2k ↓340 R8.0k W0 $0.012  CH98.3%  45.2%/1.0M (auto)
+                                          ← 状态行（phase·会话名·模型·累计用量·上下文·提示）
 ┌────────────────────────────────────┐
 │ You: 你的消息                       │  滚动消息区（PageUp/PageDown 回看，默认贴底跟随）
 │ # H1 heading                       │  assistant 回复按 markdown 渲染
@@ -146,6 +146,29 @@ label（条目名；`/` 菜单中 value==label 视觉不变）。
 │ > MiMo-V2.6-Pro   (provider) │   扩展 select/confirm/input/editor
 └──────────────────────────────┘   对话（editor 为多行：Enter 提交·Alt+Enter 换行）
 ```
+
+### 状态行用量段（add-status-line-context-usage）
+
+左段依次为：**累计用量** `↑input ↓output RcacheRead WcacheWrite`、**累计费用**
+`$x.xxx`（为 0 时省略）、**缓存命中率** `CHxx.x%`、**上下文占用**
+`45.2%/1.0M (auto)`。
+
+- **累计语义**：上一段数字来自 pi `get_session_stats` 的全会话累计
+  `tokens`/`cost`（含 compaction / toolResult usage），不是"上一次请求"。
+- **刷新时机**：启动握手、切会话链、`agent_end`、`compaction_end`、换模型
+  各刷一次；流式期间按 1s 节流随 `message_update` 刷新。刷新失败静默保留
+  上一次数字（同一会话内滞后 ≤1s），不弹错误条。
+- **切会话空窗**：transcript 重建瞬间清空快照，累计段/上下文档/CH% 整段
+  隐藏，新会话 stats 到达后恢复（避免旧会话的 `$0.012` 挂在新会话上）。
+- **CH%**：由最近一次 usage 计算 `cacheRead/(input+cacheRead+cacheWrite)`；
+  usage 未达（切会话后首响应前）或分母为 0 时隐藏。
+- **上下文档**：百分比来自 pi `contextUsage.percent`；`>70%` 黄、`>90%` 红；
+  压缩后 pi 返回 `percent: null` → 显示 `?/1.0M`（尚无新响应，不能给出可信
+  百分比）；`contextUsage` 缺失（模型无上下文窗口）时整段隐藏。
+- **`(auto)`**：`autoCompactionEnabled=true` 时追加；关闭或未知不显示。
+  来源 `get_state`，`/settings` 里切换 `autoCompact` 后本地同步翻转。
+- **单行约束**：左段变宽会收紧右端提示预算；左段满载时提示让位（不撑高
+  状态行、不遮挡输入区）。
 
 ## 键位
 
@@ -346,7 +369,8 @@ PI_GPUI_RENDER_PROBE=1 cargo run --bin pi-shell-gpui --features gpui-support
   剥除 kit 内建底色/圆角/聚焦光环，编辑语义仍由内建编辑器自理。
 - 渲染优先用 gpui-kit 内建控件：消息区 = 内建虚拟滚动 + 内建 markdown
   （代码高亮随 kit 特性），输入区 = 内建 TextArea（auto_grow 1..6 行、
-  内建光标/撤销），状态行 = 内建 status_bar（phase/model/用量 + 提示右段）。
+  内建光标/撤销），状态行 = 内建 status_bar（phase/model/累计用量/上下文档 +
+  提示右段，语义与 TUI 同源）。
 - 全局键位与 TUI 语义一致：enter 提交（流式带 `steeringBehavior:"steer"`）、
   alt+enter 排队、esc 流式中断/空闲无操作、ctrl+c 清空；shift+enter 换行；
   **ctrl+t / ctrl+o 切换 thinking / 工具卡全局展开**（与 `key_intent` 同源

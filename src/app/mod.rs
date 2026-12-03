@@ -269,6 +269,8 @@ pub struct App {
     overlay_seq: u64,
     /// 上一次 ctrl+c 的时刻（双击退出判定）。
     last_ctrl_c: Option<std::time::Instant>,
+    /// 上一次发出 `get_session_stats` 的时刻（流式节流判据，≥1s）。
+    last_stats_fetch: Option<std::time::Instant>,
     /// 当前会话文件路径（get_state 刷新；选择器标记/删除校验用）。
     pub(crate) session_file: Option<String>,
     /// 工具桥的会话文件共享句柄（仅有桥形态注册；`session_file` 变化时同步，
@@ -405,6 +407,7 @@ impl App {
             pending_overlays: VecDeque::new(),
             overlay_seq: 0,
             last_ctrl_c: None,
+            last_stats_fetch: None,
             session_file: None,
             session_handle: None,
             path_slot: std::sync::Arc::new(std::sync::RwLock::new(None)),
@@ -729,6 +732,8 @@ impl App {
             let settings_path = self.settings_path();
             Self::fetch_commands_quiet(&client.command_sender(), &sources.report, settings_path);
         }
+        // 状态行累计 totals / 上下文档首拉（spec「启动握手后」边沿）。
+        self.request_stats_snapshot(&client.command_sender(), &sources.report, true);
         let mut terminal = guard.take_terminal();
 
         let commander = client.command_sender();
@@ -869,25 +874,14 @@ impl App {
                     }
                     Ok(UiEvent::Rpc(raw)) => {
                         self.log_event("rpc", &raw.to_string());
-                        if raw.get("type").and_then(|t| t.as_str()) == Some("extension_ui_request") {
-                            // 扩展 UI 请求走 App 层分发，不进 session 归约。
-                            self.handle_extension_request(&raw);
-                        } else {
-                            self.state.handle(&raw);
-                        }
-                        // compaction 结束边沿：补发压缩期间排队的提交
-                        if raw.get("type").and_then(|t| t.as_str()) == Some("compaction_end") {
-                            self.flush_compact_queue(commander, report_tx);
-                        }
-                        // 预览触发/清理钩子（task3.1/3.2，与 GPUI 同源）。
-                        self.after_session_event(&raw, report_tx);
+                        // 与 GPUI 同一入口（扩展 UI 分发 / 归约 / compaction 补发 /
+                        // 预览钩子 / stats 边沿）——单点语义，不复制。
+                        self.apply_core_event(&raw, commander, report_tx);
                         need_draw = true;
                     }
                     Ok(UiEvent::AsyncData { kind, seq, data }) => {
                         self.log_event("async", &format!("{kind:?} seq={seq}"));
-                        self.handle_async_data(kind, seq, &data);
-                        // 缓存类数据到达后重算补全（如 /model 参数候选）
-                        self.refresh_completion();
+                        self.handle_async_data_with_edges(kind, seq, &data, commander, report_tx);
                         need_draw = true;
                     }
                     Ok(UiEvent::ParseError(raw)) => {
@@ -2093,6 +2087,20 @@ impl App {
                     let _ = report.send(UiEvent::SendFailed(e.to_string()));
                 }
             }
+            // 切会话回落快照（spec「切会话链」边沿）：必须在 get_messages
+            // 之后发——`load_messages` 清空旧会话快照，新快照随后覆写；
+            // 失败静默（该 kind 不发 SendFailed）。
+            if let Ok(stats) = cmd.send_command(
+                serde_json::json!({"type": "get_session_stats"}),
+                Duration::from_secs(30),
+                ResponsePolicy::RequireSuccess,
+            ) {
+                let _ = report.send(UiEvent::AsyncData {
+                    kind: AsyncKind::StatsSnapshot,
+                    seq: 0,
+                    data: stats,
+                });
+            }
         });
     }
 
@@ -2821,6 +2829,8 @@ impl App {
             0 => {
                 let next = !auto_compaction.unwrap_or(false);
                 *auto_compaction = Some(next);
+                // 本地同步翻转（状态行 `(auto)` 即时生效，不等下一次 get_state）。
+                self.state.auto_compaction = Some(next);
                 Self::spawn_async(
                     commander,
                     report_tx,
@@ -3025,6 +3035,8 @@ impl App {
         }
         // 预览触发/清理钩子（task3.1/3.2，与 TUI UiEvent::Rpc 臂同源）。
         self.after_session_event(raw, report_tx);
+        // 状态行 stats 刷新边沿（spec「状态行 stats 刷新时机」，两前端同源）。
+        self.on_stats_event(raw, commander, report_tx);
     }
 
     /// 状态栏扩展状态段文本（design D2）：所有状态格按 key 字母序以空格
@@ -4475,6 +4487,62 @@ impl App {
         }
     }
 
+    /// 刷新状态行的累计 totals / 上下文档快照（`get_session_stats`）。
+    ///
+    /// 功能: 边沿（启动/切会话/agent_end/compaction_end/换模型）与流式
+    ///       节流两条路径发同一条命令；节流路径 1s 内只发一次，边沿路径
+    ///       （`force=true`）不受窗口限制——spec：agent_end 到达即刷新；
+    /// 输入: commander/report_tx — 发送与回报通道；force — 是否跳过节流；
+    /// 输出: 无返回值；副作用为记 `last_stats_fetch` 并发一次异步命令
+    ///       （响应经 `AsyncKind::StatsSnapshot` 回流，失败静默保留旧值）
+    pub(crate) fn request_stats_snapshot(
+        &mut self,
+        commander: &CommandSender,
+        report_tx: &Sender<UiEvent>,
+        force: bool,
+    ) {
+        const MIN_INTERVAL: Duration = Duration::from_secs(1);
+        if !force
+            && let Some(prev) = self.last_stats_fetch
+            && prev.elapsed() < MIN_INTERVAL
+        {
+            return; // 流式节流：避免每个 message_update 都发请求
+        }
+        self.last_stats_fetch = Some(std::time::Instant::now());
+        Self::spawn_async(
+            commander,
+            report_tx,
+            serde_json::json!({ "type": "get_session_stats" }),
+            AsyncKind::StatsSnapshot,
+            0,
+            None,
+        );
+    }
+
+    /// 会话事件到 stats 刷新边沿的映射（spec「状态行 stats 刷新时机」）。
+    ///
+    /// 功能: `agent_end` / `compaction_end` → 强制刷新（回合收束、压缩后
+    ///       percent 可能转 null）；`message_update` → 节流刷新；其余事件
+    ///       不触发；
+    /// 输入: raw — pi 事件 JSON；commander/report_tx — 发送与回报通道；
+    /// 输出: 无返回值；副作用为可能发一次 `get_session_stats`
+    fn on_stats_event(
+        &mut self,
+        raw: &serde_json::Value,
+        commander: &CommandSender,
+        report_tx: &Sender<UiEvent>,
+    ) {
+        match raw.get("type").and_then(|t| t.as_str()) {
+            Some("agent_end") | Some("compaction_end") => {
+                self.request_stats_snapshot(commander, report_tx, true);
+            }
+            Some("message_update") => {
+                self.request_stats_snapshot(commander, report_tx, false);
+            }
+            _ => {}
+        }
+    }
+
     /// 一次性线程执行命令，结果经 AsyncData / SendFailed 回到主循环。
     ///
     /// 输入: commander — 命令句柄；report_tx — 回报通道；command — 命令对象；
@@ -4502,7 +4570,11 @@ impl App {
                     let _ = report.send(UiEvent::AsyncData { kind, seq, data });
                 }
                 Err(e) => {
-                    let _ = report.send(UiEvent::SendFailed(e.to_string()));
+                    // 状态行快照刷新失败静默（spec：保留旧值、不告警）；
+                    // 其余类别仍走红色通知通道。
+                    if kind != AsyncKind::StatsSnapshot {
+                        let _ = report.send(UiEvent::SendFailed(e.to_string()));
+                    }
                 }
             }
         });
@@ -4549,6 +4621,30 @@ impl App {
         self.state.compacting = keep_compacting;
         self.state.pending_count = keep_pending;
         self.user_tool_expanded.clear();
+    }
+
+    /// 异步数据入口 + 缓存重算 + 换模型边沿的 stats 刷新（两前端共用）。
+    ///
+    /// 功能: 先走 `handle_async_data` 归约，再重算补全（如 /model 参数候选）；
+    ///       `ModelApplied` / `CycleModel` 成功后强制刷新 stats（spec「换模型」
+    ///       边沿，上下文窗口随模型变）；
+    /// 输入: kind/seq/data — 同 [`Self::handle_async_data`]；
+    ///       commander/report_tx — 刷新请求的发送与回报通道；
+    /// 输出: 无返回值；副作用为状态归约 + 补全重算 + 可能的 stats 请求
+    pub(crate) fn handle_async_data_with_edges(
+        &mut self,
+        kind: AsyncKind,
+        seq: u64,
+        data: &serde_json::Value,
+        commander: &CommandSender,
+        report_tx: &Sender<UiEvent>,
+    ) {
+        self.handle_async_data(kind, seq, data);
+        // 缓存类数据到达后重算补全（如 /model 参数候选）
+        self.refresh_completion();
+        if matches!(kind, AsyncKind::ModelApplied | AsyncKind::CycleModel) {
+            self.request_stats_snapshot(commander, report_tx, true);
+        }
     }
 
     /// 消费异步数据：填充选择器 / 回填模型与 thinking 状态。
@@ -4834,6 +4930,13 @@ impl App {
                     *lines = Self::session_info_lines(data, &self.state);
                     *loading = false;
                 }
+                // 同一响应顺手喂状态行快照（不额外发请求）。
+                self.state.apply_session_stats(data);
+            }
+            AsyncKind::StatsSnapshot => {
+                // 状态行累计 totals / 上下文档（失败不清快照——失败走
+                // SendFailed，本臂不被调用）。
+                self.state.apply_session_stats(data);
             }
             AsyncKind::SessionList => {
                 if let Some(Overlay::SessionSelect {
@@ -7265,6 +7368,259 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 带会话统计应答的假 pi：记录每条请求，`get_session_stats` 返回完整
+    /// SessionStats（累计 tokens/cost + contextUsage），其余命令仅回 success。
+    ///
+    /// 输入: tag — 临时目录后缀；stats_ok — false 时该命令回 success:false
+    ///       （验证失败静默路径）
+    /// 输出: (RpcClient, 临时目录, 请求日志路径)
+    fn stats_fake_pi(
+        tag: &str,
+        stats_ok: bool,
+        null_percent: bool,
+    ) -> (pi_shell_rs::rpc::RpcClient, std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "stats-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("recv.log");
+        // percent=null 变体：压缩后尚无新响应（pi 同款降级来源）。
+        let stats_case = if stats_ok && null_percent {
+            r#"    *get_session_stats*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"sessionId":"s1","tokens":{"input":1200,"output":340,"cacheRead":8000,"cacheWrite":0,"total":9540},"cost":0.012,"contextUsage":{"tokens":null,"contextWindow":1024000,"percent":null}}}\n' "$id" ;;
+"#
+        } else if stats_ok {
+            r#"    *get_session_stats*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"sessionId":"s1","tokens":{"input":1200,"output":340,"cacheRead":8000,"cacheWrite":0,"total":9540},"cost":0.012,"contextUsage":{"tokens":462848,"contextWindow":1024000,"percent":45.2}}}\n' "$id" ;;
+"#
+        } else {
+            r#"    *get_session_stats*)
+      printf '{"type":"response","id":"%s","success":false,"error":"stats unavailable"}\n' "$id" ;;
+"#
+        };
+        let script = format!(
+            r#"#!/bin/sh
+log="{log}"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$log"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+{stats_case}    *) printf '{{"type":"response","id":"%s","success":true}}\n' "$id" ;;
+  esac
+done
+"#,
+            log = log.display(),
+            stats_case = stats_case
+        );
+        let path = dir.join("pi.sh");
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let client = pi_shell_rs::rpc::RpcClient::spawn(path.to_str().unwrap(), &[]).unwrap();
+        (client, dir, log)
+    }
+
+    /// 统计请求次数（日志中命令出现次数）。
+    fn stats_request_count(log: &std::path::Path) -> usize {
+        std::fs::read_to_string(log)
+            .map(|c| c.matches("get_session_stats").count())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn stats_refresh_throttles_streaming_but_edges_force() {
+        let (client, dir, log) = stats_fake_pi("throttle", true, false);
+        let commander = client.command_sender();
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        let mut app = App::new();
+
+        // 首次（无窗口）→ 发出
+        app.request_stats_snapshot(&commander, &tx, false);
+        assert!(
+            read_log_until(&log, "get_session_stats", 2000).is_some_and(|c| c.contains("get_session_stats")),
+            "首次应发出 get_session_stats"
+        );
+        // 窗口内再次（流式路径）→ 跳过
+        app.request_stats_snapshot(&commander, &tx, false);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(stats_request_count(&log), 1, "1s 内流式重复触发只发一次");
+        // 边沿路径（force）→ 不受窗口限制
+        app.request_stats_snapshot(&commander, &tx, true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && stats_request_count(&log) < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(stats_request_count(&log), 2, "force 应跳过节流");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stats_refresh_edges_map_and_failure_is_silent() {
+        let (client, dir, log) = stats_fake_pi("edges", true, false);
+        let commander = client.command_sender();
+        let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
+        let mut app = App::new();
+
+        // agent_end → 强制刷新
+        app.apply_core_event(&serde_json::json!({"type":"agent_end"}), &commander, &tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && stats_request_count(&log) < 1 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(stats_request_count(&log), 1, "agent_end 应触发刷新");
+
+        // compaction_end 不因节流窗口被吞（spec：压缩后 ? 降级需立即生效）
+        app.apply_core_event(&serde_json::json!({"type":"compaction_end"}), &commander, &tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && stats_request_count(&log) < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(stats_request_count(&log), 2, "compaction_end 应强制刷新");
+
+        // message_update → 节流刷新（窗口内第二条被吞）
+        app.apply_core_event(&serde_json::json!({"type":"message_update"}), &commander, &tx);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(stats_request_count(&log), 2, "刚刷过的流式事件应被节流");
+
+        // 响应到达 → 快照落地
+        let mut snapshot = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && snapshot.is_none() {
+            if let Ok(UiEvent::AsyncData { kind, seq, data }) =
+                rx.recv_timeout(std::time::Duration::from_millis(300))
+            {
+                snapshot = Some((kind, seq, data));
+            }
+        }
+        let (kind, seq, data) = snapshot.expect("应收到 stats 响应");
+        assert_eq!(kind, AsyncKind::StatsSnapshot);
+        app.handle_async_data_with_edges(kind, seq, &data, &commander, &tx);
+        let stats = app.state.stats.as_ref().expect("快照应落地");
+        assert_eq!(stats.total_tokens, 9540);
+        assert_eq!(stats.context.as_ref().unwrap().window, 1024000);
+
+        // 失败静默：success:false → 不落 SendFailed、不清旧快照
+        let (client2, dir2, _log2) = stats_fake_pi("statsfail", false, false);
+        let commander2 = client2.command_sender();
+        let (tx2, rx2) = std::sync::mpsc::channel::<UiEvent>();
+        app.last_stats_fetch = None;
+        app.request_stats_snapshot(&commander2, &tx2, true);
+        let err = rx2.recv_timeout(std::time::Duration::from_secs(3));
+        assert!(
+            !matches!(err, Ok(UiEvent::SendFailed(_))),
+            "快照刷新失败不得弹红条: {err:?}"
+        );
+        assert_eq!(
+            app.state.stats.as_ref().map(|s| s.total_tokens),
+            Some(9540),
+            "失败保留旧快照"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// 端到端（add-status-line-context-usage 4.1）：agent_end 边沿发出
+    /// get_session_stats，响应落地后状态行出现累计 totals 与上下文档；
+    /// compaction_end 后 pi 返回 percent=null → 状态行显示 `?/1.0M`。
+    #[test]
+    fn end_to_end_agent_end_and_compaction_update_header() {
+        // 阶段 1：agent_end → 45.2%/1.0M
+        let (client, dir, _log) = stats_fake_pi("e2e", true, false);
+        let commander = client.command_sender();
+        let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
+        let mut app = App::new();
+        app.apply_core_event(
+            &serde_json::json!({"type":"agent_end","messages":[]}),
+            &commander,
+            &tx,
+        );
+        // 模拟事件循环：收 AsyncData 直到快照落地
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && app.state.stats.is_none() {
+            if let Ok(UiEvent::AsyncData { kind, seq, data }) =
+                rx.recv_timeout(std::time::Duration::from_millis(300))
+            {
+                app.handle_async_data(kind, seq, &data);
+            }
+        }
+        let line = crate::app::view::header_line(&app.state, None, None, None, 160);
+        let visible: String = line.spans.iter().map(|s| s.content.to_string()).collect();
+        assert!(visible.contains("↑1.2k"), "{visible}");
+        assert!(visible.contains("$0.012"), "{visible}");
+        assert!(visible.contains("45.2%/1.0M"), "{visible}");
+
+        // 阶段 2：compaction_end → pi 回报 percent=null → `?/1.0M`
+        let (client2, dir2, _log2) = stats_fake_pi("e2e-null", true, true);
+        let commander2 = client2.command_sender();
+        let (tx2, rx2) = std::sync::mpsc::channel::<UiEvent>();
+        let mut app2 = App::new();
+        app2.apply_core_event(
+            &serde_json::json!({"type":"compaction_end"}),
+            &commander2,
+            &tx2,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && app2.state.stats.is_none() {
+            if let Ok(UiEvent::AsyncData { kind, seq, data }) =
+                rx2.recv_timeout(std::time::Duration::from_millis(300))
+            {
+                app2.handle_async_data(kind, seq, &data);
+            }
+        }
+        let line = crate::app::view::header_line(&app2.state, None, None, None, 160);
+        let visible: String = line.spans.iter().map(|s| s.content.to_string()).collect();
+        assert!(visible.contains("?/1.0M"), "压缩后应降级为 ?: {visible}");
+        assert!(!visible.contains("45.2%"), "{visible}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn session_switch_window_hides_then_restores_stats() {
+        let mut app = App::new();
+        app.state.apply_session_stats(&serde_json::json!({
+            "tokens": {"input": 1200, "output": 340, "cacheRead": 8000, "cacheWrite": 0, "total": 9540},
+            "cost": 0.012,
+            "contextUsage": {"tokens": 462848, "contextWindow": 1024000, "percent": 45.2}
+        }));
+        app.state.usage = Some(crate::session::Usage {
+            input: 1200,
+            output: 340,
+            cache_read: 8000,
+            cache_write: 0,
+            total_tokens: 9540,
+            ..Default::default()
+        });
+        assert!(app.state.stats.is_some());
+
+        // 切会话：transcript 重建 → 累计快照与 usage 清空（CH% 同步隐藏）
+        app.handle_async_data(AsyncKind::Messages, 0, &serde_json::json!({"messages":[]}));
+        assert!(app.state.stats.is_none(), "重建后旧会话累计必须清空");
+        assert!(app.state.usage.is_none(), "usage 清空 → CH% 隐藏");
+
+        // 新会话 stats 到达 → 恢复
+        app.handle_async_data(
+            AsyncKind::StatsSnapshot,
+            0,
+            &serde_json::json!({
+                "tokens": {"input": 5, "output": 1, "cacheRead": 0, "cacheWrite": 0, "total": 6},
+                "cost": 0.0,
+                "contextUsage": {"tokens": 6, "contextWindow": 1024000, "percent": 0.0}
+            }),
+        );
+        assert_eq!(app.state.stats.as_ref().map(|s| s.total_tokens), Some(6));
+    }
+
     #[test]
     fn tree_and_info_overlays_close_on_esc() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -8397,6 +8753,8 @@ done
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &commander, &tx);
         let content = read_log_until(&log, "set_auto_compaction", 2000).expect("应发送开关");
         assert!(content.contains(r#""enabled":false"#), "{content}");
+        // 本地同步翻转：状态行 `(auto)` 不等下一次 get_state 即隐藏
+        assert_eq!(app.state.auto_compaction, Some(false));
 
         // 下移到 autoRetry + Enter → set_auto_retry
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &commander, &tx);

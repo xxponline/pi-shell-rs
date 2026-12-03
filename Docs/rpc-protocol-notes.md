@@ -166,6 +166,21 @@ fullOutputPath?: string    ← 输出被截断时，完整结果在这
 
 **Rust 端重点**：`SessionEntry` 是 12 种 `type` 的联合体（`message` / `usage` / `compaction` / `branch_summary` / `label` / `model_change` / `thinking_level_change` / `custom` / `custom_message` / `context_edit` / `session_info`）。要完整复刻 UI，这些都得能渲染——至少得**不崩**。
 
+**`SessionStats`**（`get_session_stats.data`，pi 1.7.0 实测，`/tmp` 新会话）：
+```json
+{
+  "sessionFile": "...jsonl", "sessionId": "...",
+  "userMessages": 0, "assistantMessages": 0, "toolCalls": 0,
+  "toolResults": 0, "totalMessages": 0,
+  "tokens": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
+  "cost": 0,
+  "contextUsage": {"tokens": 0, "contextWindow": 1048576, "percent": 0}
+}
+```
+- `tokens.*` / `cost` 是**全会话累计**（含 `usage`、toolResult.usage、compaction/branch_summary usage）。
+- `contextUsage` 是**可选**字段（pi `getContextUsage()`：模型无上下文窗口时 entire 字段缺失）；压缩后尚无新响应时 pi 返回 `{"tokens": null, "contextWindow": N, "percent": null}` —— `percent` 为 null 即状态行的 `?/N` 降级来源。
+- 该响应即状态行累计 totals / 上下文档 / 费用的唯一数据源（`add-status-line-context-usage`）。
+
 ---
 
 ## 3. 事件流（这是 Rust UI 状态机的真正驱动源）

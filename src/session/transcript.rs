@@ -58,6 +58,37 @@ impl Usage {
     }
 }
 
+/// 上下文用量（对应 pi `contextUsage`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextUsage {
+    /// 上下文窗口 token 上限（pi `contextWindow`）。
+    pub window: u64,
+    /// 当前占用百分比（pi `percent`）；`None` = 压缩后尚无新响应（pi `null`）。
+    pub percent: Option<f64>,
+}
+
+/// `get_session_stats` 的累计用量与上下文用量快照。
+///
+/// 数值语义全部由 pi 侧计算（全会话累计 totals + 压缩失效判定后的上下文估算），
+/// 客户端只存与展示。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StatsSnapshot {
+    /// 全会话累计输入 token。
+    pub input: u64,
+    /// 全会话累计输出 token。
+    pub output: u64,
+    /// 全会话累计缓存读 token。
+    pub cache_read: u64,
+    /// 全会话累计缓存写 token。
+    pub cache_write: u64,
+    /// 全会话累计总 token（pi `tokens.total`）。
+    pub total_tokens: u64,
+    /// 全会话累计费用（美元，pi `cost`）；缺失为 0。
+    pub cost_total: f64,
+    /// 上下文用量；`None` = 响应无 `contextUsage`（模型无上下文窗口）。
+    pub context: Option<ContextUsage>,
+}
+
 /// One ordered transcript entry.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Entry {
@@ -105,6 +136,11 @@ pub struct SessionState {
     /// 探活得知的 pi 侧待处理消息计数（内容队列未达时供队列条计数呈现）。
     pub pending_count: u64,
     pub usage: Option<Usage>,
+    /// `get_session_stats` 快照（累计 totals + 上下文用量）；
+    /// `None` = 尚未到达或会话已重建清空（此时状态行整段隐藏）。
+    pub stats: Option<StatsSnapshot>,
+    /// 自动压缩开关（`get_state.autoCompactionEnabled`；`None` = 未知）。
+    pub auto_compaction: Option<bool>,
     pub transcript: Vec<Entry>,
     /// 手动压缩进行中（供上层拦截输入提交）。
     pub compacting: bool,
@@ -317,6 +353,8 @@ impl SessionState {
         self.pending_count = 0;
         self.compacting = false;
         self.usage = None;
+        // 累计快照属旧会话：整段隐藏直至新会话 stats 到达（design D3）。
+        self.stats = None;
         self.current_turn = turn;
     }
 
@@ -363,8 +401,8 @@ impl SessionState {
     /// 输入: v — get_state 的 data 对象（model/thinkingLevel/sessionName/
     ///       isStreaming/isCompacting/pendingMessageCount 等）
     /// 输出: 无返回值；设置 model/thinking_level/session_name，并应用
-    ///       流式相位、压缩标志与待处理计数；字段缺失或类型不符时
-    ///       保留既有值
+    ///       流式相位、压缩标志、待处理计数与自动压缩开关；字段缺失或
+    ///       类型不符时保留既有值
     pub fn apply_get_state(&mut self, v: &Value) {
         if let Some(model) = v.get("model") {
             // Model 形状: { id, name, ... }；优先 name，退回 id。
@@ -393,6 +431,52 @@ impl SessionState {
         if let Some(n) = v.get("pendingMessageCount").and_then(|x| x.as_u64()) {
             self.pending_count = n;
         }
+        if let Some(b) = v.get("autoCompactionEnabled").and_then(|x| x.as_bool()) {
+            self.auto_compaction = Some(b);
+        }
+    }
+
+    /// 把 `get_session_stats` 响应归约为累计用量与上下文用量快照。
+    ///
+    /// 输入: v — get_session_stats 的 data 对象（tokens/cost/contextUsage）；
+    ///       非对象或四个来源字段（tokens/cost/contextUsage）全缺时视为无
+    ///       有效载荷
+    /// 输出: 无返回值；有效时 `stats` 被整体替换（缺 tokens/cost 字段按 0，
+    ///       `contextUsage` 缺失 → `context=None`，其 `percent` 为 null →
+    ///       `percent=None`）；无效载荷保留既有快照（不清空、不报错）
+    pub fn apply_session_stats(&mut self, v: &Value) {
+        let Some(obj) = v.as_object() else {
+            return;
+        };
+        let tokens_obj = obj.get("tokens").and_then(|t| t.as_object());
+        let cost = obj.get("cost");
+        let context_usage = obj.get("contextUsage");
+        if tokens_obj.is_none() && cost.is_none() && context_usage.is_none() {
+            return; // 空对象/无关载荷：保留旧快照（不显示误导值）
+        }
+        let tok = |key: &str| -> u64 {
+            tokens_obj
+                .and_then(|t| t.get(key))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0)
+        };
+        let context = context_usage.and_then(|c| {
+            let window = c.get("contextWindow").and_then(|w| w.as_u64())?;
+            Some(ContextUsage {
+                window,
+                // 显式 null → None（压缩后未知）；字段缺失同样按未知。
+                percent: c.get("percent").and_then(|p| p.as_f64()),
+            })
+        });
+        self.stats = Some(StatsSnapshot {
+            input: tok("input"),
+            output: tok("output"),
+            cache_read: tok("cacheRead"),
+            cache_write: tok("cacheWrite"),
+            total_tokens: tok("total"),
+            cost_total: cost.and_then(|c| c.as_f64()).unwrap_or(0.0),
+            context,
+        });
     }
 
     /// 有序 transcript 条目（只读）。
@@ -2047,6 +2131,111 @@ mod tests {
         // 数值字段类型不符 → 视同缺失，保留既有值
         s.apply_get_state(&json!({"pendingMessageCount": "many"}));
         assert_eq!(s.pending_count, 3);
+    }
+
+    #[test]
+    fn apply_get_state_applies_auto_compaction_and_keeps_on_missing() {
+        let mut s = SessionState::new();
+        // 未知 → None（状态行不显示 (auto)）
+        assert_eq!(s.auto_compaction, None);
+        s.apply_get_state(&json!({"autoCompactionEnabled": true}));
+        assert_eq!(s.auto_compaction, Some(true));
+        // 缺失 → 保留旧值（与 isStreaming 同语义）
+        s.apply_get_state(&json!({"sessionId": "x"}));
+        assert_eq!(s.auto_compaction, Some(true));
+        // 显式 false → 翻转
+        s.apply_get_state(&json!({"autoCompactionEnabled": false}));
+        assert_eq!(s.auto_compaction, Some(false));
+        // 类型不符 → 视同缺失，保留既有值
+        s.apply_get_state(&json!({"autoCompactionEnabled": "yes"}));
+        assert_eq!(s.auto_compaction, Some(false));
+    }
+
+    #[test]
+    fn apply_session_stats_full_response() {
+        let mut s = SessionState::new();
+        s.apply_session_stats(&json!({
+            "sessionId": "s1",
+            "tokens": {"input": 1234, "output": 340, "cacheRead": 8000,
+                       "cacheWrite": 12, "total": 9586},
+            "cost": 0.0123,
+            "contextUsage": {"tokens": 462848, "contextWindow": 1024000, "percent": 45.2}
+        }));
+        let stats = s.stats.as_ref().expect("完整响应应落快照");
+        assert_eq!(stats.input, 1234);
+        assert_eq!(stats.output, 340);
+        assert_eq!(stats.cache_read, 8000);
+        assert_eq!(stats.cache_write, 12);
+        assert_eq!(stats.total_tokens, 9586);
+        assert!((stats.cost_total - 0.0123).abs() < 1e-9);
+        let ctx = stats.context.as_ref().expect("contextUsage 应落地");
+        assert_eq!(ctx.window, 1024000);
+        assert_eq!(ctx.percent, Some(45.2));
+    }
+
+    #[test]
+    fn apply_session_stats_without_context_usage_keeps_totals() {
+        let mut s = SessionState::new();
+        s.apply_session_stats(&json!({
+            "tokens": {"input": 10, "output": 20, "cacheRead": 0, "cacheWrite": 0, "total": 30},
+            "cost": 0.5
+        }));
+        let stats = s.stats.as_ref().expect("有 tokens 即落快照");
+        assert_eq!(stats.total_tokens, 30);
+        assert!(stats.context.is_none(), "无 contextUsage → 上下文档隐藏");
+    }
+
+    #[test]
+    fn apply_session_stats_null_percent_means_unknown() {
+        let mut s = SessionState::new();
+        // 压缩后 pi 返回 {tokens: null, percent: null}：窗口已知、百分比未知
+        s.apply_session_stats(&json!({
+            "tokens": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
+            "cost": 0.0,
+            "contextUsage": {"tokens": null, "contextWindow": 1024000, "percent": null}
+        }));
+        let ctx = s
+            .stats
+            .as_ref()
+            .and_then(|st| st.context.as_ref())
+            .expect("窗口已知应落地");
+        assert_eq!(ctx.window, 1024000);
+        assert_eq!(ctx.percent, None, "percent=null → 未知（显示 ?）");
+    }
+
+    #[test]
+    fn apply_session_stats_empty_or_foreign_payload_keeps_old() {
+        let mut s = SessionState::new();
+        // 空对象 → 不落快照（整段隐藏，不显示误导的 0）
+        s.apply_session_stats(&json!({}));
+        assert!(s.stats.is_none());
+        // 先有有效快照
+        s.apply_session_stats(&json!({"tokens": {"input": 5, "total": 5}, "cost": 0.1}));
+        assert_eq!(s.stats.as_ref().unwrap().total_tokens, 5);
+        // 之后来空/非对象载荷 → 保留旧快照（刷新失败不得清空）
+        s.apply_session_stats(&json!({}));
+        assert_eq!(s.stats.as_ref().unwrap().total_tokens, 5);
+        s.apply_session_stats(&json!("oops"));
+        assert_eq!(s.stats.as_ref().unwrap().total_tokens, 5);
+        // 缺 tokens 字段时按 0 落地（部分响应不报错）
+        s.apply_session_stats(&json!({"cost": 0.2}));
+        assert_eq!(s.stats.as_ref().unwrap().total_tokens, 0);
+        assert!(s.stats.as_ref().unwrap().context.is_none());
+    }
+
+    #[test]
+    fn load_messages_clears_stats_but_keeps_other_fields() {
+        let mut s = SessionState::new();
+        s.apply_session_stats(&json!({"tokens": {"input": 9, "total": 9}, "cost": 0.3}));
+        s.apply_get_state(&json!({"autoCompactionEnabled": true, "thinkingLevel": "low"}));
+        assert!(s.stats.is_some());
+
+        s.load_messages(&json!({"messages": []}));
+
+        // 累计快照属旧会话 → 清空（切会话空窗）；开关归 get_state，不受影响
+        assert!(s.stats.is_none(), "重建后旧会话累计必须清空");
+        assert_eq!(s.auto_compaction, Some(true));
+        assert_eq!(s.thinking_level.as_deref(), Some("low"));
     }
 
     #[test]
