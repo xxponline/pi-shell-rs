@@ -38,6 +38,10 @@ pub struct HostApi {
     /// 测试注入固定临时目录，避免并发争抢全局 `PI_CODING_AGENT_SESSION_DIR`
     /// （该 env 会被其它测试读取，注入即竞态）。
     session_dir: Option<PathBuf>,
+    /// 会话工作目录锚点（`fix-resume-list-cwd-scope` D3/D4）：pi 实际运行
+    /// 目录，与 `App::set_session_cwd` 同一值（已规范化）。`None` = 未注入，
+    /// 回退 pi-shell 进程 cwd（与选择器同源）。
+    session_cwd: Option<PathBuf>,
 }
 
 impl HostApi {
@@ -74,6 +78,7 @@ impl HostApi {
             session_handle,
             sink,
             session_dir: None,
+            session_cwd: None,
         }
     }
 
@@ -98,6 +103,20 @@ impl HostApi {
         self
     }
 
+    /// 用指定会话工作目录锚点构造（`fix-resume-list-cwd-scope` D3）。
+    ///
+    /// 功能: 让 [`Self::list_session`] 与 `/resume` 选择器锚在同一项目——
+    ///       gpui `--cwd` / embed `EmbedConfig.cwd` 与宿主进程 cwd 不一致时
+    ///       仍列出 pi 所在项目的会话；注入前统一规范化（同
+    ///       `App::set_session_cwd`），builder 形式不破坏既有 `new` 签名；
+    /// 输入: cwd — 会话工作目录（pi 实际运行目录；相对路径以进程 cwd 为
+    ///       基准绝对化）；`None` = 清空回退
+    /// 输出: `Self`（链式）；不影响 `session_handle` 与回流注入点
+    pub fn with_session_cwd(mut self, cwd: Option<PathBuf>) -> Self {
+        self.session_cwd = cwd.map(|p| crate::app::sessions::normalize_cwd(&p));
+        self
+    }
+
     /// 取当前会话标识。
     ///
     /// 功能: 由共享会话路径派生标识（文件名首个 `_` 之后的段，与 pi
@@ -118,14 +137,19 @@ impl HostApi {
 
     /// 列出当前可切换的会话。
     ///
-    /// 功能: 复用人机会话选择器的同一数据源（cwd 作用域）；
+    /// 功能: 复用人机会话选择器的同一数据源（cwd 作用域）；锚点优先取
+    ///       注入的会话工作目录（`with_session_cwd`），未注入回退 pi-shell
+    ///       进程 cwd——与 `/resume` 选择器同源；
     /// 输入: 无
     /// 输出: 会话列表（mtime 倒序，每项含 `id`）；目录缺失或不可读时为空。
     ///       与 `/resume` 选择器所列一致，不含任何命令往返
     pub fn list_session(&self) -> Vec<SessionItem> {
         match &self.session_dir {
             Some(dir) => crate::app::sessions::list_sessions(dir),
-            None => list_current_sessions(),
+            None => match &self.session_cwd {
+                Some(cwd) => crate::app::sessions::list_current_sessions_at(cwd),
+                None => list_current_sessions(),
+            },
         }
     }
 
@@ -370,6 +394,59 @@ mod tests {
                 it.path
             );
         }
+    }
+
+    #[test]
+    fn list_session_follows_injected_session_cwd() {
+        // D5 回归钉子：注入锚点 != 进程 cwd 时，列表必须来自注入项目；
+        // 若实现退回进程 cwd 语义，本用例会因看不到该会话而失败。
+        let (anchor, project_dir, file) = crate::app::sessions::anchor_fixture::plant("host-anchor");
+        // 无进程命令句柄：本用例只走本地数据面（不触碰 commander）。
+        let api = HostApi::new(
+            CommandSender::disconnected(),
+            handle(None),
+            EventSink::Detached,
+        )
+        .with_session_cwd(Some(anchor.clone()));
+        let items = api.list_session();
+        assert!(
+            items.iter().any(|i| i.path == file),
+            "注入项目目录的会话应在列表中: {:?}",
+            items.iter().map(|i| &i.path).collect::<Vec<_>>()
+        );
+        for it in &items {
+            assert!(
+                it.path.starts_with(&project_dir),
+                "列表项应落在注入项目目录 {:?}: {:?}",
+                project_dir,
+                it.path
+            );
+        }
+        // 与 /resume 选择器同源：同一锚点下集合与顺序一致
+        let selector: Vec<PathBuf> =
+            crate::app::sessions::parse_sessions_json(&crate::app::sessions::list_sessions_json_at(
+                &anchor,
+            ))
+            .into_iter()
+            .map(|i| i.path)
+            .collect();
+        assert_eq!(
+            items.iter().map(|i| i.path.clone()).collect::<Vec<_>>(),
+            selector,
+            "宿主 list_session 与选择器必须同源"
+        );
+
+        // 未注入锚点（旧语义）/ 锚点与进程 cwd 不同 → 看不到注入项目会话
+        let plain = HostApi::new(
+            CommandSender::disconnected(),
+            handle(None),
+            EventSink::Detached,
+        );
+        assert!(
+            !plain.list_session().iter().any(|i| i.path == file),
+            "防退化：未注入锚点不应列出注入项目会话"
+        );
+        crate::app::sessions::anchor_fixture::cleanup(&anchor, &project_dir, &file);
     }
 
     #[test]

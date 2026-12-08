@@ -239,6 +239,10 @@ pub fn run_with(opts: RunOptions) {
         Mount::Takeover(held.take().expect("会话已建立"))
     };
     let prompt = opts.prompt.clone();
+    // 会话作用域锚点（`fix-resume-list-cwd-scope` D3）：pi 实际运行目录——
+    // Takeover/Host 两条构造路径共用同一注入点（组件构造后、首帧前），
+    // 规范化由 App 侧统一完成；`None` 时仍为进程 cwd（行为不变）。
+    let session_cwd = opts.cwd.clone();
 
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
@@ -269,6 +273,9 @@ pub fn run_with(opts: RunOptions) {
             cx.set_global(crate::gpui_agent::theme::AppearanceSubscription(sub));
             let terminal = cx.new(|cx| mount.build(window, cx));
             terminal.update(cx, |term, cx| {
+                // 会话作用域锚点：`--cwd` 与 spawn 传给 pi 的 cwd 同值，
+                // 确保 /resume 与宿主 list_session 指向 pi 所在项目。
+                term.set_session_cwd(session_cwd.clone());
                 // 注册桥会话句柄：探活/切会话时 App 同步路径，桥据此写等待文件。
                 term.register_session_handle(session_handle.clone());
                 // 6.2 启动注入：写入并提交初始输入，无需人工输入即可复现场景。

@@ -108,6 +108,10 @@ impl EmbeddedApp {
                 .map_err(|e| format!("无法启动 pi ({binary}): {e}"))?;
 
         let mut app = App::new();
+        // 会话作用域锚点（`fix-resume-list-cwd-scope` D3）：pi 的实际运行目录，
+        // 与 spawn 传给 pi 的 cwd 同值——不同步时 `/resume` 与宿主
+        // `list_session` 会派生到启动目录的项目子目录。不改进程 cwd。
+        app.set_session_cwd(config.cwd.clone());
         app.set_terminal_sinks(crate::app::terminal::TerminalSinks {
             set_title: config.set_title,
             copy_text: config.copy_text,
@@ -173,7 +177,8 @@ impl EmbeddedApp {
             commander.clone(),
             app.path_slot(),
             EventSink::Channel(sources.keys.clone()),
-        );
+        )
+        .with_session_cwd(config.cwd.clone());
         let events = sources.events;
         let report = sources.report;
         let thread = crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Session, move || {
@@ -401,6 +406,70 @@ mod tests {
         path
     }
 
+    /// `EmbedConfig.cwd` 注入后：App 锚点与宿主 `list_session` 同指该项目。
+    ///
+    /// 功能: 复现 `EmbeddedApp::spawn` 的两处注入（`app.set_session_cwd`
+    ///       与 `HostApi::with_session_cwd`），断言锚点已规范化、宿主列表与
+    ///       选择器（`list_sessions_json_at`）集合完全一致且含该项目会话——
+    ///       `EmbedConfig.cwd` 与宿主进程 cwd 不同也不会回退到后者；
+    /// 输入: 无（自建临时锚点与夹具会话）
+    /// 输出: 无返回值；断言失败即注入链漏接或两侧锚点不一致
+    #[test]
+    fn embed_config_cwd_anchors_host_and_selector() {
+        let (anchor, project_dir, file) =
+            crate::app::sessions::anchor_fixture::plant("embed-anchor");
+        let config = EmbedConfig {
+            cwd: Some(anchor.clone()),
+            ..Default::default()
+        };
+
+        // ① App 侧：spawn 在 App::new() 后调用同一 setter
+        let mut app = App::new();
+        app.set_session_cwd(config.cwd.clone());
+        assert_eq!(
+            app.session_cwd(),
+            Some(anchor.as_path()),
+            "App 锚点应为规范化后的 EmbedConfig.cwd"
+        );
+
+        // ② 宿主侧：spawn 构造 HostApi 后调用同一 builder
+        let host = HostApi::new(
+            crate::rpc::CommandSender::disconnected(),
+            app.path_slot(),
+            EventSink::Detached,
+        )
+        .with_session_cwd(config.cwd.clone());
+        let items = host.list_session();
+        assert!(
+            items.iter().any(|i| i.path == file),
+            "宿主列表应含注入项目的会话: {:?}",
+            items.iter().map(|i| &i.path).collect::<Vec<_>>()
+        );
+        for it in &items {
+            assert!(
+                it.path.starts_with(&project_dir),
+                "列表项应落在注入项目目录 {:?}: {:?}",
+                project_dir,
+                it.path
+            );
+        }
+        // ③ 与选择器同源
+        let selector: Vec<PathBuf> =
+            crate::app::sessions::parse_sessions_json(
+                &crate::app::sessions::list_sessions_json_at(&anchor),
+            )
+            .into_iter()
+            .map(|i| i.path)
+            .collect();
+        assert_eq!(
+            items.iter().map(|i| i.path.clone()).collect::<Vec<_>>(),
+            selector,
+            "宿主 list_session 与 /resume 选择器必须同源"
+        );
+
+        crate::app::sessions::anchor_fixture::cleanup(&anchor, &project_dir, &file);
+    }
+
     /// 造一个最小假 pi 并连出宿主会话句柄（测试里字面构造 `EmbeddedApp` 用）。
     ///
     /// 功能: 起只回 success 的假 pi，把它的命令句柄与给定通道/句柄组好
@@ -422,7 +491,10 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let stub = write_stub(&dir);
         let client = crate::rpc::RpcClient::spawn(stub.to_str().unwrap(), &[]).expect("起假 pi");
-        let host = HostApi::new(client.command_sender(), handle, EventSink::Channel(tx));
+        // 会话锚点与手工构造的 `EmbeddedApp` 一致（默认根下派生临时目录项目，
+        // 该目录无会话 —— 与旧行为同为空列表）。
+        let host = HostApi::new(client.command_sender(), handle, EventSink::Channel(tx))
+            .with_session_cwd(Some(dir.clone()));
         (host, client, dir)
     }
 
@@ -1052,11 +1124,11 @@ done
         // ① session_id：探活的 get_state 已把 sessionFile 同步进共享句柄
         assert_eq!(app.session_id().as_deref(), Some("s1"), "标识由文件名派生");
 
-        // ② list_session：与选择器同一数据源
+        // ② list_session：与选择器同一数据源（作用域锚点 = EmbedConfig.cwd）
         assert_eq!(
             app.list_session().len(),
-            pi_shell_rs::app::sessions::list_current_sessions().len(),
-            "应与 /resume 选择器同源"
+            pi_shell_rs::app::sessions::list_current_sessions_at(&dir).len(),
+            "应与 /resume 选择器同源（锚定 EmbedConfig.cwd）"
         );
 
         // ③ switch_session 校验分支：不发命令、形状与 HostApi 一致

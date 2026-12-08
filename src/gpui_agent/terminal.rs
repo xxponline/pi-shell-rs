@@ -1124,6 +1124,19 @@ impl GPUIAgentTerminal {
         self.state.app.set_session_handle(handle);
     }
 
+    /// 注入会话工作目录锚点（`fix-resume-list-cwd-scope` D3 的组件级入口）。
+    ///
+    /// 功能: 把窗口 `--cwd`（`RunOptions.cwd`）写给 App——`/resume` 选择器、
+    ///       宿主 `list_session` 与删除/导入校验因此锚在 pi 实际运行目录，
+    ///       Takeover/Host 两条构造路径共用本入口（window 层注入一次）；
+    ///       App 侧负责规范化（相对路径绝对化 + 剥 verbatim 前缀）；
+    /// 输入: cwd — 会话工作目录；`None` = 回退 pi-shell 进程 cwd（TUI/未带
+    ///       `--cwd` 的启动，行为与引入本入口前一致）
+    /// 输出: 无返回值；不刷帧（调用发生在首帧之前）
+    pub fn set_session_cwd(&mut self, cwd: Option<std::path::PathBuf>) {
+        self.state.app.set_session_cwd(cwd);
+    }
+
     /// 执行一次调试动作（`add-host-session-api` 6.3/6.4）。
     ///
     /// 功能: 同步动作（标识查询/列表/接管/解除）直接回填输出框；阻塞动作
@@ -3283,6 +3296,81 @@ done
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         path.to_string_lossy().into_owned()
+    }
+
+    /// `--cwd` 注入后组件持有规范化锚点（`fix-resume-list-cwd-scope` 3.2）。
+    ///
+    /// 功能: 开窗构造组件 → 未注入时锚点为 `None`（回退进程 cwd）→ 调
+    ///       window 层同一个 `set_session_cwd`（相对路径与绝对临时目录各
+    ///       一次）→ 断言 App 侧锚点已注入且为规范化后的绝对路径；
+    /// 输入: 测试上下文（fake pi 提供会话）
+    /// 输出: 断言通过（实体 Drop 回收 fake pi）
+    ///
+    /// Windows 上暂时 ignore：本模块假 pi 为 `#!/bin/sh` 脚本，Windows
+    /// CreateProcess 无法执行（os error 193 / `/bin/sh` 不存在），构造会话
+    /// 在 spawn 阶段即失败。假件迁移为 Rust 二进制（change
+    /// `fix-windows-test-fake-pi`）后删掉下面这行即可恢复执行。
+    #[cfg_attr(
+        windows,
+        ignore = "假 pi 为 .sh 脚本，Windows 无法 spawn（os error 193）；待 fix-windows-test-fake-pi 迁移后移除"
+    )]
+    #[gpui_kit::test]
+    fn session_cwd_injection_stores_normalized_anchor(cx: &mut TestAppContext) {
+        let path = write_stub("session-cwd");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        cx.update(gpui_kit::init);
+        let (_handle, term) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(800.), px(600.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        GPUIAgentTerminal::new_with_sink(session, SinkMode::Manual, window, cx)
+                    })
+                },
+            )
+            .expect("open test window")
+        });
+
+        cx.update(|cx| {
+            term.update(cx, |term, _| {
+                // 未注入 → None（与 TUI/默认启动一致，消费方回退进程 cwd）
+                assert_eq!(term.state.app.session_cwd(), None, "未注入时应为 None");
+                // 相对 `--cwd` → 归一为绝对路径
+                term.set_session_cwd(Some(std::path::PathBuf::from(".")));
+                let rel = term
+                    .state
+                    .app
+                    .session_cwd()
+                    .expect("应已注入")
+                    .to_path_buf();
+                assert!(rel.is_absolute(), "相对 --cwd 应归一为绝对: {rel:?}");
+                // 绝对目录 → 等于规范化值（canonicalize + 剥 verbatim 前缀）
+                let raw = std::env::temp_dir().join(format!(
+                    "gpui-cwd-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ));
+                std::fs::create_dir_all(&raw).unwrap();
+                let expect = crate::app::sessions::normalize_cwd(&raw);
+                term.set_session_cwd(Some(raw.clone()));
+                assert_eq!(
+                    term.state.app.session_cwd(),
+                    Some(expect.as_path()),
+                    "锚点应等于规范化后的 --cwd"
+                );
+                let _ = std::fs::remove_dir_all(&raw);
+            })
+        });
     }
 
     /// 浮层图层：Info 打开时面板在场、关闭时消失（task 3.2；spec: 悬浮层渲染）。

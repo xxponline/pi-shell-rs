@@ -72,18 +72,41 @@ fn default_sessions_root() -> PathBuf {
 /// `--<cwd 去首分隔符、/ \ : 换 -->--` 子目录；自定义根则直接用根目录
 /// （并由调用方按 header.cwd 过滤到当前项目）。
 ///
-/// 输入: 无
-/// 输出: 本项目会话文件所在目录
+/// 输入: 无（锚点取 pi-shell 进程 cwd；需要显式锚点请用
+///       [`project_sessions_dir_at`]）
+/// 输出: 本项目会话文件所在目录 + 是否需按 header.cwd 过滤
 pub fn project_sessions_dir() -> (PathBuf, bool) {
-    let root = resolve_sessions_dir();
-    let default_root = default_sessions_root();
-    if root == default_root {
-        if let Ok(cwd) = std::env::current_dir() {
-            return (root.join(safe_dir_name(&cwd)), false);
-        }
-        return (root, false);
+    // 进程 cwd 取不到时保持旧行为：直接用根、不过滤（不派生 `----` 子目录）。
+    match std::env::current_dir() {
+        Ok(cwd) => project_sessions_dir_at(&cwd),
+        Err(_) => (resolve_sessions_dir(), false),
     }
-    (root, true) // 自定义根：需按 header.cwd 过滤
+}
+
+/// 以指定工作目录为锚点求项目会话目录（会话作用域的可测入口，design D2）。
+///
+/// 功能: 与 [`project_sessions_dir`] 同一派生公式，但锚点由调用方给定
+///       （pi 的运行 cwd）而非读进程 cwd——gpui `--cwd` / embed
+///       `EmbedConfig.cwd` 与进程 cwd 不一致时修正列表作用域；
+/// 输入: cwd — 会话工作目录（pi 实际运行目录）
+/// 输出: 注入 cwd 派生的项目目录 + 是否需按 header.cwd 过滤
+///       （自定义根时为 true）
+pub fn project_sessions_dir_at(cwd: &Path) -> (PathBuf, bool) {
+    project_sessions_dir_in(&resolve_sessions_dir(), &default_sessions_root(), cwd)
+}
+
+/// 项目会话目录派生（根与锚点全部注入的纯函数，便于分支配对单测）。
+///
+/// 功能: `root == default_root` 时派生 `--<cwd>--` 子目录且不过滤；否则
+///       直用自定义根并置过滤标志（与 pi `SessionManager.list(cwd)` 同构）；
+/// 输入: root — 会话根目录；default_root — 默认根（~/.pi/agent/sessions）；
+///       cwd — 会话工作目录
+/// 输出: (项目会话目录, 是否需按 header.cwd 过滤)
+fn project_sessions_dir_in(root: &Path, default_root: &Path, cwd: &Path) -> (PathBuf, bool) {
+    if root == default_root {
+        return (root.join(safe_dir_name(cwd)), false);
+    }
+    (root.to_path_buf(), true) // 自定义根：需按 header.cwd 过滤
 }
 
 /// 把 cwd 编码为安全目录名（复刻 pi 的 getDefaultSessionDirPath 公式）。
@@ -102,16 +125,41 @@ pub fn safe_dir_name(cwd: &Path) -> String {
 
 /// 列出**当前项目**的会话（对齐 pi 的 SessionManager.list(cwd) 语义）。
 ///
-/// 输入: 无
+/// 输入: 无（锚点取 pi-shell 进程 cwd；需要显式锚点请用
+///       [`list_current_sessions_at`]）
 /// 输出: 当前项目的会话列表（mtime 倒序）；自定义根时按 header.cwd 过滤
 pub fn list_current_sessions() -> Vec<SessionItem> {
-    let (dir, filter_cwd) = project_sessions_dir();
+    match std::env::current_dir() {
+        Ok(cwd) => list_current_sessions_at(&cwd),
+        // 进程 cwd 取不到：旧行为为「默认根目录不派生、不过滤」。
+        Err(_) => list_sessions(&resolve_sessions_dir()),
+    }
+}
+
+/// 以指定工作目录为锚点列出项目会话（会话作用域的可测入口，design D2）。
+///
+/// 功能: 与 [`list_current_sessions`] 同一语义，锚点由调用方给定——
+///       `/resume`、宿主 `list_session` 与删除/导入校验共用本入口；
+/// 输入: cwd — 会话工作目录（pi 实际运行目录）
+/// 输出: 该项目的会话列表（mtime 倒序）；自定义根时按 header.cwd 过滤
+pub fn list_current_sessions_at(cwd: &Path) -> Vec<SessionItem> {
+    list_current_sessions_in(&resolve_sessions_dir(), &default_sessions_root(), cwd)
+}
+
+/// 项目会话列表（根与锚点全部注入的纯函数，便于分支配对单测）。
+///
+/// 功能: 派生项目目录 → 读目录 → 自定义根时按注入锚点过滤 header.cwd；
+/// 输入: root — 会话根目录；default_root — 默认根；cwd — 会话工作目录
+/// 输出: 该项目的会话列表（mtime 倒序）
+fn list_current_sessions_in(
+    root: &Path,
+    default_root: &Path,
+    cwd: &Path,
+) -> Vec<SessionItem> {
+    let (dir, filter_cwd) = project_sessions_dir_in(root, default_root, cwd);
     let items = list_sessions(&dir);
     if filter_cwd {
-        let cwd = std::env::current_dir()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
-        filter_by_cwd(items, &cwd)
+        filter_by_cwd(items, cwd)
     } else {
         items
     }
@@ -119,16 +167,82 @@ pub fn list_current_sessions() -> Vec<SessionItem> {
 
 /// 按工作目录过滤会话列表（自定义会话根时收敛到当前项目）。
 ///
-/// 功能: 保留 `header.cwd` 与当前工作目录一致的条目，两侧均去除尾部 `/`；
-///       cwd 取不到（空串）时只保留 cwd 亦为空的条目。
-/// 输入: items — 待过滤的会话列表；cwd — 当前工作目录
-/// 输出: 过滤后的列表（保持原顺序）
-fn filter_by_cwd(items: Vec<SessionItem>, cwd: &str) -> Vec<SessionItem> {
-    let cwd = cwd.trim_end_matches('/');
+/// 功能: 保留 `header.cwd` 与锚点目录一致的条目，两侧经 [`cwd_key`] 归一
+///       （canonicalize / 去尾分隔符 / Windows 折大小写），避免注入值
+///       `d:\proj` 与 pi 写入的 `D:\proj` 字符串不等而漏配；
+/// 输入: items — 待过滤的会话列表；cwd — 锚点工作目录
+/// 输出: 过滤后的列表（保持原顺序）；锚点为空路径（含空串）时只保留
+///       header.cwd 亦为空的条目
+fn filter_by_cwd(items: Vec<SessionItem>, cwd: &Path) -> Vec<SessionItem> {
+    let target = cwd_key(&cwd.to_string_lossy());
     items
         .into_iter()
-        .filter(|i| i.cwd.trim_end_matches('/') == cwd)
+        .filter(|i| cwd_key(&i.cwd) == target)
         .collect()
+}
+
+/// 剥掉 Windows verbatim 前缀（`\\?\`），非 verbatim 原样返回。
+///
+/// 功能: `fs::canonicalize` 在 Windows 上返回 `\\?\D:\proj` 形式，直接
+///       拿去派生目录名会得到 `--?-D-proj--`，与 pi 写入的 `--D-proj--`
+///       不符，故比较与注入前统一剥前缀；
+/// 输入: s — 路径字符串
+/// 输出: 去掉 `\\?\` 前缀的切片（无前缀即原切片）
+fn strip_verbatim_prefix(s: &str) -> &str {
+    s.strip_prefix(r"\\?\").unwrap_or(s)
+}
+
+/// 归一化工作目录字符串为比较键（折大小写行为可注入，跨平台可测）。
+///
+/// 功能: 路径可用时取 canonicalize 结果（消解 `..`、尾分隔符、Windows
+///       短名/verbatim 前缀）；不可用（路径不存在、他平台会话的 header）
+///       回退词法归一：去首尾空白、去尾分隔符；
+/// 输入: raw — 待归一的路径字符串；fold_case — 是否折 ASCII 小写
+///       （Windows 卷大小写不敏感，POSIX 保持原样）
+/// 输出: 比较键；空串输入返回空串（保持"取不到目录"的既有语义）
+fn cwd_key_fold(raw: &str, fold_case: bool) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    let resolved = match std::fs::canonicalize(Path::new(s)) {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(_) => s.to_string(),
+    };
+    let trimmed = strip_verbatim_prefix(&resolved).trim_end_matches(['/', '\\']);
+    if fold_case {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 归一化工作目录字符串为比较键（按当前平台折大小写，见 [`cwd_key_fold`]）。
+///
+/// 功能: 平台分派包装——Windows 折大小写，POSIX 保序；
+/// 输入: raw — 待归一的路径字符串
+/// 输出: 比较键
+fn cwd_key(raw: &str) -> String {
+    cwd_key_fold(raw, cfg!(windows))
+}
+
+/// 规范化会话工作目录（注入槽专用）：绝对化并剥 verbatim 前缀。
+///
+/// 功能: 注入锚点前做一次规范化——相对 `--cwd`（如 `../proj`）以进程 cwd
+///       为基准绝对化，可 canonicalize 时取其结果（消解 `..` 与符号链接），
+///       并剥掉 Windows 的 `\\?\` 前缀，使 `safe_dir_name` 派生的目录名
+///       与 pi 写入的一致；
+/// 输入: cwd — 待规范化的注入目录
+/// 输出: 绝对路径（规范化失败且无法拼接时回退原值，不 panic）
+pub(crate) fn normalize_cwd(cwd: &Path) -> PathBuf {
+    let abs = match std::fs::canonicalize(cwd) {
+        Ok(p) => p,
+        Err(_) if cwd.is_absolute() => cwd.to_path_buf(),
+        Err(_) => std::env::current_dir()
+            .map(|d| d.join(cwd))
+            .unwrap_or_else(|_| cwd.to_path_buf()),
+    };
+    PathBuf::from(strip_verbatim_prefix(&abs.to_string_lossy()))
 }
 
 /// 目录解析优先级（纯函数，便于测试）。
@@ -411,10 +525,21 @@ fn try_trash(path: &Path) -> bool {
 
 /// 把**当前项目**列表序列化为 AsyncData 载荷 {"sessions":[...]}。
 ///
-/// 输入: 无（读当前项目会话目录）
+/// 输入: 无（锚点取 pi-shell 进程 cwd）
 /// 输出: JSON（modified 存为毫秒时间戳）
 pub fn list_sessions_json() -> Value {
     sessions_json(list_current_sessions())
+}
+
+/// 把指定锚点项目的列表序列化为 AsyncData 载荷（选择器异步闭包用）。
+///
+/// 功能: 与 [`list_sessions_json`] 同格式，锚点由调用方给定——
+///       `/resume` 在注入 cwd 形态下用它保证列表与宿主 `list_session`
+///       同源；
+/// 输入: cwd — 会话工作目录（pi 实际运行目录）
+/// 输出: JSON 载荷（modified 存为毫秒时间戳）
+pub fn list_sessions_json_at(cwd: &Path) -> Value {
+    sessions_json(list_current_sessions_at(cwd))
 }
 
 /// 把给定列表序列化为载荷（测试与复用）。
@@ -484,6 +609,60 @@ pub fn rel_time(modified: Option<SystemTime>, now: SystemTime) -> String {
         60..=3599 => format!("{} 分钟前", secs / 60),
         3600..=86_399 => format!("{} 小时前", secs / 3600),
         _ => format!("{} 天前", secs / 86_400),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod anchor_fixture {
+    //! 会话作用域锚点的测试夹具（`fix-resume-list-cwd-scope` 的锚点敏感
+    //! 用例共用：选择器、宿主 `list_session`、embed 注入三处）。
+
+    use std::path::{Path, PathBuf};
+
+    /// 在给定锚点的**项目会话目录**里放一条会话文件。
+    ///
+    /// 功能: 造唯一临时锚点目录 → 用生产派生公式取其项目会话目录 → 写
+    ///       一条合法会话头（header.cwd = 锚点：默认根分支不过滤、自定义根
+    ///       分支过滤，两分支下该文件均属"注入项目的会话"）；锚点经
+    ///       [`super::normalize_cwd`] 规范化，与 `App::set_session_cwd` /
+    ///       `HostApi::with_session_cwd` 存储的值一致；
+    /// 输入: tag — 会话标识与文件名后缀（同一测试内唯一）
+    /// 输出: (规范化锚点, 项目会话目录, 会话文件路径)；调用方用完调
+    ///       [`cleanup`]。注意：项目目录可能落在真实会话根下（默认根时为其
+    ///       子目录），故目录名必须唯一且清理只删自建的空目录
+    pub(crate) fn plant(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let raw = std::env::temp_dir().join(format!(
+            "anchor-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&raw).unwrap();
+        let anchor = super::normalize_cwd(&raw);
+        let (dir, _) = super::project_sessions_dir_at(&anchor);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("20260101-000000_{tag}.jsonl"));
+        let header = serde_json::json!({
+            "type": "session",
+            "id": tag,
+            "cwd": anchor.to_string_lossy(),
+        });
+        std::fs::write(&file, format!("{header}\n")).unwrap();
+        (anchor, dir, file)
+    }
+
+    /// 清理 [`plant`] 造的文件与目录（尽力而为，不掩盖断言失败）。
+    ///
+    /// 功能: 删会话文件 → 删自建的空项目目录（非空则跳过，**不碰**用户
+    ///       真实会话）→ 删临时锚点目录；
+    /// 输入: anchor/project_dir/file — [`plant`] 的返回三元组
+    /// 输出: 无返回值；全部错误忽睥
+    pub(crate) fn cleanup(anchor: &Path, project_dir: &Path, file: &Path) {
+        let _ = std::fs::remove_file(file);
+        let _ = std::fs::remove_dir(project_dir);
+        let _ = std::fs::remove_dir_all(anchor);
     }
 }
 
@@ -594,7 +773,7 @@ mod tests {
             mk("/a/2.jsonl", "/w/other"),
             mk("/a/3.jsonl", "/w/proj/"),
         ];
-        let got = filter_by_cwd(items, "/w/proj");
+        let got = filter_by_cwd(items, Path::new("/w/proj"));
         assert_eq!(got.len(), 2, "应只留当前项目: {got:?}");
         assert_eq!(got[0].path, PathBuf::from("/a/1.jsonl"));
         assert_eq!(got[1].path, PathBuf::from("/a/3.jsonl"));
@@ -602,10 +781,110 @@ mod tests {
         // cwd 取不到（空串）→ 只保留 header.cwd 亦为空的条目
         let got = filter_by_cwd(
             vec![mk("/a/4.jsonl", ""), mk("/a/5.jsonl", "/w")],
-            "",
+            Path::new(""),
         );
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].path, PathBuf::from("/a/4.jsonl"));
+    }
+
+    #[test]
+    fn cwd_key_folds_case_and_trailing_separators() {
+        // Windows 语义（注入 fold_case=true）：盘符大小写、尾分隔符均不影响判等
+        assert_eq!(
+            cwd_key_fold(r"d:\proj", true),
+            cwd_key_fold(r"D:\proj\", true),
+            "注入 d:\\proj 与 header D:\\proj\\ 应判等"
+        );
+        // 不同目录不得误判等
+        assert_ne!(
+            cwd_key_fold(r"d:\proj", true),
+            cwd_key_fold(r"d:\other", true)
+        );
+        // POSIX 语义（fold_case=false）：大小写敏感
+        assert_ne!(cwd_key_fold("/W/proj", false), cwd_key_fold("/w/proj", false));
+        assert_eq!(
+            cwd_key_fold("/w/proj/", false),
+            cwd_key_fold("/w/proj", false),
+            "尾分隔符归一"
+        );
+        // 空串保持空串（"取不到目录"语义不变）
+        assert_eq!(cwd_key_fold("  ", false), "");
+        // verbatim 前缀被剥除
+        assert_eq!(cwd_key_fold(r"\\?\d:\proj", true), cwd_key_fold(r"D:\proj", true));
+    }
+
+    #[test]
+    fn verbatim_prefix_only_stripped_when_present() {
+        assert_eq!(strip_verbatim_prefix(r"\\?\D:\proj"), r"D:\proj");
+        assert_eq!(strip_verbatim_prefix("D:\\proj"), "D:\\proj");
+        assert_eq!(strip_verbatim_prefix("/w/proj"), "/w/proj");
+    }
+
+    #[test]
+    fn project_dir_and_filter_follow_injected_cwd_not_process_cwd() {
+        // 注入 cwd 与进程 cwd 不同：目录派生必须指向注入值
+        let injected = PathBuf::from("/tmp/injected-project");
+        let process_cwd = std::env::current_dir().unwrap_or_default();
+        assert_ne!(
+            injected.as_path(),
+            process_cwd.as_path(),
+            "前提：注入 cwd 必须不同于进程 cwd"
+        );
+        let root = PathBuf::from("/tmp/root-sessions");
+        let default_root = root.clone();
+
+        // 分支一：默认根 → `--<注入 cwd>--` 子目录，不过滤
+        let (dir, filter) = project_sessions_dir_in(&root, &default_root, &injected);
+        assert!(!filter, "默认根不按 header.cwd 过滤");
+        assert_eq!(dir, root.join(safe_dir_name(&injected)));
+        assert!(
+            dir.to_string_lossy().ends_with("--tmp-injected-project--"),
+            "子目录应由注入 cwd 派生: {dir:?}"
+        );
+
+        // 分支二：自定义根 → 直用根，需按 header.cwd 过滤
+        let custom = PathBuf::from("/tmp/custom-sessions");
+        let (dir, filter) = project_sessions_dir_in(&custom, &default_root, &injected);
+        assert!(filter, "自定义根需按 header.cwd 过滤");
+        assert_eq!(dir, custom);
+    }
+
+    #[test]
+    fn list_current_sessions_in_filters_by_injected_cwd_with_custom_root() {
+        // 自定义根：两项目会话同处一层，过滤锚点必须是注入 cwd
+        let root = temp_dir("anchor-custom");
+        let injected = Path::new("/tmp/injected-project");
+        write_file(
+            &root,
+            "20260101-000000_keep.jsonl",
+            concat!(
+                r#"{"type":"session","id":"keep","cwd":"/tmp/injected-project"}"#,
+                "\n"
+            ),
+        );
+        write_file(
+            &root,
+            "20260101-000001_drop.jsonl",
+            concat!(
+                r#"{"type":"session","id":"drop","cwd":"/somewhere/else"}"#,
+                "\n"
+            ),
+        );
+        let items = list_current_sessions_in(&root, Path::new("/default-root"), injected);
+        assert_eq!(items.len(), 1, "只留注入 cwd 的会话: {items:?}");
+        assert_eq!(items[0].id, "keep");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalize_cwd_makes_relative_absolute() {
+        // 相对路径以进程 cwd 为基准绝对化；不存在也必须是绝对路径
+        let got = normalize_cwd(Path::new("no-such-dir-xyz"));
+        assert!(got.is_absolute(), "必须绝对化: {got:?}");
+        assert!(got.ends_with("no-such-dir-xyz"), "保留尾段: {got:?}");
+        // 绝对路径且不可 canonicalize → 原值（已绝对）
+        let abs = std::env::current_dir().unwrap_or_default();
+        assert!(normalize_cwd(&abs).is_absolute());
     }
 
     #[test]

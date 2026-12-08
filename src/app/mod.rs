@@ -273,6 +273,11 @@ pub struct App {
     last_stats_fetch: Option<std::time::Instant>,
     /// 当前会话文件路径（get_state 刷新；选择器标记/删除校验用）。
     pub(crate) session_file: Option<String>,
+    /// 会话工作目录锚点（`fix-resume-list-cwd-scope` D1/D4）：pi 实际运行的
+    /// 目录（gpui `--cwd` / embed `EmbedConfig.cwd`，注入时已规范化）。
+    /// `None` = 与 pi-shell 进程 cwd 相同（TUI 与默认启动）——列表作用域、
+    /// 目录派生与删除/导入校验回退进程 cwd，行为与引入本槽前一致。
+    session_cwd: Option<std::path::PathBuf>,
     /// 工具桥的会话文件共享句柄（仅有桥形态注册；`session_file` 变化时同步，
     /// 供桥写伴生等待文件定位——`add-session-wait` design D2）。
     session_handle: Option<std::sync::Arc<std::sync::RwLock<Option<std::path::PathBuf>>>>,
@@ -420,6 +425,7 @@ impl App {
             models_requested: false,
             levels_requested: false,
             settings_path: None,
+            session_cwd: None,
             last_escape: None,
             dynamic_commands: Vec::new(),
             skill_commands_enabled: true,
@@ -457,6 +463,30 @@ impl App {
         &self,
     ) -> Option<std::sync::Arc<std::sync::RwLock<Option<std::path::PathBuf>>>> {
         self.session_handle.clone()
+    }
+
+    /// 注入会话工作目录锚点（`fix-resume-list-cwd-scope` D1/D3）。
+    ///
+    /// 功能: 记录 pi 实际运行的工作目录（gpui `--cwd` / embed
+    ///       `EmbedConfig.cwd`），供会话列表作用域、删除/导入目录校验与
+    ///       宿主 `list_session` 同源取值；注入前统一规范化（相对路径
+    ///       绝对化 + 剥 Windows verbatim 前缀），使派生的 `--<cwd>--`
+    ///       子目录与 pi 写入的一致；**不改进程 cwd**（embed 运行在宿主
+    ///       进程里，改进程 cwd 越权）；
+    /// 输入: cwd — 会话工作目录；`None` = 回退进程 cwd
+    /// 输出: 无返回值；副作用为改写本槽
+    pub fn set_session_cwd(&mut self, cwd: Option<std::path::PathBuf>) {
+        self.session_cwd = cwd.map(|p| crate::app::sessions::normalize_cwd(&p));
+    }
+
+    /// 取会话工作目录锚点（D4 回退链的读取点）。
+    ///
+    /// 功能: 暴露注入的锚点——消费方据此选择 `_at(cwd)` 变体；
+    /// 输入: 无
+    /// 输出: `Some(目录)` = 已注入（已规范化）；`None` = 未注入，
+    ///       调用方回退 pi-shell 进程 cwd（TUI 与默认启动）
+    pub fn session_cwd(&self) -> Option<&std::path::Path> {
+        self.session_cwd.as_deref()
     }
 
     /// 取稳定会话路径槽（宿主会话操作句柄的原料之一）。
@@ -2005,8 +2035,13 @@ impl App {
         });
         self.log_event("overlay", "open session selector");
         let report = report_tx.clone();
+        // 作用域锚点 = pi 会话工作目录（D1/D4）：未注入回退进程 cwd。
+        let anchor = self.session_cwd().map(|p| p.to_path_buf());
         crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
-            let data = crate::app::sessions::list_sessions_json();
+            let data = match &anchor {
+                Some(cwd) => crate::app::sessions::list_sessions_json_at(cwd),
+                None => crate::app::sessions::list_sessions_json(),
+            };
             let _ = report.send(UiEvent::AsyncData {
                 kind: AsyncKind::SessionList,
                 seq,
@@ -2125,12 +2160,20 @@ impl App {
         let seq = *seq;
         let current = self.session_file.clone();
         let report = report_tx.clone();
+        // 作用域锚点 = pi 会话工作目录（D1/D4）：删除校验与刷新列表同源。
+        let anchor = self.session_cwd().map(|p| p.to_path_buf());
         crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
-            // 删除校验以**项目子目录**为父（文件实际所在层）
-            let (dir, _) = crate::app::sessions::project_sessions_dir();
+            // 删除校验以**项目子目录**为父（文件实际所在层），锚点同选择器
+            let (dir, _) = match &anchor {
+                Some(cwd) => crate::app::sessions::project_sessions_dir_at(cwd),
+                None => crate::app::sessions::project_sessions_dir(),
+            };
             match crate::app::sessions::delete_session_file(&path, &dir, current.as_deref()) {
                 Ok(()) => {
-                    let data = crate::app::sessions::list_sessions_json();
+                    let data = match &anchor {
+                        Some(cwd) => crate::app::sessions::list_sessions_json_at(cwd),
+                        None => crate::app::sessions::list_sessions_json(),
+                    };
                     let _ = report.send(UiEvent::AsyncData {
                         kind: AsyncKind::SessionList,
                         seq,
@@ -2672,7 +2715,10 @@ impl App {
             self.notice = Some((format!("导入失败：文件非法（首行非 JSON）: {source}"), Color::Red));
             return;
         }
-        let (dir, _) = crate::app::sessions::project_sessions_dir();
+        let (dir, _) = match self.session_cwd() {
+            Some(cwd) => crate::app::sessions::project_sessions_dir_at(cwd),
+            None => crate::app::sessions::project_sessions_dir(),
+        };
         let file_name = src.file_name().expect("文件名已校验");
         let dest = dir.join(file_name);
         // 源已在项目会话目录：跳过自拷贝（fs::copy 同文件会截断），直接切换
@@ -7195,6 +7241,93 @@ done
             pi_shell_rs::session::Entry::User { text } if text == "before"
         )));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_selector_and_delete_scope_follow_injected_session_cwd() {
+        let (anchor, project_dir, file) = crate::app::sessions::anchor_fixture::plant("resume-anchor");
+        let mut app = App::new();
+        app.set_session_cwd(Some(anchor.clone()));
+        let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
+        app.open_session_selector(&tx);
+
+        // 选择器异步数据必须来自注入项目目录
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let data = loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(UiEvent::AsyncData {
+                    kind: AsyncKind::SessionList,
+                    data,
+                    ..
+                }) => break data,
+                Ok(_) => continue,
+                Err(e) => panic!("未收到会话列表: {e}"),
+            }
+        };
+        let items = crate::app::sessions::parse_sessions_json(&data);
+        assert!(
+            items.iter().any(|i| i.path == file),
+            "注入项目目录的会话应在 /resume 列表: {:?}",
+            items.iter().map(|i| &i.path).collect::<Vec<_>>()
+        );
+        for it in &items {
+            assert!(
+                it.path.starts_with(&project_dir),
+                "列表项应落在注入项目目录 {:?}: {:?}",
+                project_dir,
+                it.path
+            );
+        }
+
+        // 删除校验以**注入项目目录**为父：目录外的会话必须被拒（越界）
+        let outside = std::env::temp_dir().join(format!(
+            "anchor-outside-{}-{}.jsonl",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&outside, "{\"type\":\"session\",\"id\":\"out\"}\n").unwrap();
+        // 无进程命令句柄：删除臂只走本地校验（不触碰 commander）。
+        let commander = crate::rpc::CommandSender::disconnected();
+        app.overlay = Some(Overlay::SessionSelect {
+            items: vec![crate::app::sessions::SessionItem {
+                path: outside.clone(),
+                id: "out".to_string(),
+                name: None,
+                first_message: String::new(),
+                modified: None,
+                cwd: String::new(),
+            }],
+            cursor: 0,
+            loading: false,
+            seq: app.overlay_seq,
+            confirming: true,
+        });
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &commander,
+            &tx,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut rejected = false;
+        while std::time::Instant::now() < deadline && !rejected {
+            match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(UiEvent::SendFailed(msg)) => {
+                    assert!(msg.contains("会话目录"), "应为目录越界拒绝: {msg}");
+                    rejected = true;
+                }
+                Ok(_) => continue,
+                Err(_) => continue,
+            }
+        }
+        assert!(rejected, "目录外会话的删除应被拒（锚点=注入项目目录）");
+        assert!(outside.exists(), "被拒后文件仍在");
+
+        let _ = std::fs::remove_file(&outside);
+        crate::app::sessions::anchor_fixture::cleanup(&anchor, &project_dir, &file);
     }
 
     #[test]

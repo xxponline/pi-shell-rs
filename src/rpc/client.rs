@@ -197,6 +197,20 @@ impl RpcClient {
 }
 
 impl CommandSender {
+    /// 构造一个「无边泵」的命令句柄（**仅测试**）。
+    ///
+    /// 功能: 接收端立即丢弃，因此所有 `send_*` 恒返回 `Err`；用于只走
+    ///       本地数据面的控制面路径测试（如 `HostApi::list_session` 的
+    ///       目录作用域），避开「先起一个假 pi 进程」的平台依赖；
+    /// 输入: 无
+    /// 输出: 句柄（不可发送）；产线代码不可见（`#[cfg(test)]`）
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        let (to_pump, rx) = mpsc::channel();
+        drop(rx);
+        Self { to_pump }
+    }
+
     /// 发送一条不经 id 路由的原始 JSON 行（如 extension_ui_response）。
     ///
     /// 输入: value — 单个 JSON 对象（须自带 id 字段）
