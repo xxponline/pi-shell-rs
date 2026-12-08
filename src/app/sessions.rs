@@ -160,11 +160,73 @@ fn settings_session_dir(home: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(dir))
 }
 
-/// 家目录（$HOME；缺失时退回根路径，仅作默认拼接底座）。
-fn home_dir() -> PathBuf {
-    std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/"))
+/// 判定字符串是否为 Windows 绝对家目录形式（纯函数，跨平台可测）。
+///
+/// 功能: 家目录候选的可用性闸门——盘符绝对（`X:\\` / `X:/`）或 UNC
+///       （`\\\\server`）才可采信；MSYS 形式（`/c/Users/...`）、盘根相对
+///       （`/.pi/...`）、盘符相对（`C:`、`C:foo`）与空串/相对路径一律拒绝
+///       （在 Windows 上它们会被解析到当前盘根，指错家目录）。
+/// 输入: v — 候选家目录字符串
+/// 输出: true = 可采信；false = 应回退下一候选
+fn is_windows_home_candidate(v: &str) -> bool {
+    let b = v.as_bytes();
+    // 盘符绝对: [字母] ':' ('\\' | '/')
+    if b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/')
+    {
+        return true;
+    }
+    // UNC: \\\\server\share
+    b.len() >= 3 && b[0] == b'\\' && b[1] == b'\\'
+}
+
+/// Windows 家目录候选链求值（纯函数；env 注入使回退链在任意平台可测）。
+///
+/// 功能: 按 `$HOME` → `$USERPROFILE` → `$HOMEDRIVE`+`$HOMEPATH` 顺序取
+///       首个通过 [`is_windows_home_candidate`] 的候选（与 pi
+///       `os.homedir()` 对齐：不采信非 Windows 形式的 `$HOME`）；
+/// 输入: env — 环境变量读取器（键 → Some(值) / None）
+/// 输出: 首个可用候选的路径；全部不可用 → `"/"`（仅作默认拼接底座，
+///       落到当前盘根，调用方经 /reload 可观测）
+fn resolve_home_windows(env: &impl Fn(&str) -> Option<String>) -> PathBuf {
+    if let Some(v) = env("HOME").filter(|v| is_windows_home_candidate(v)) {
+        return PathBuf::from(v);
+    }
+    if let Some(v) = env("USERPROFILE").filter(|v| is_windows_home_candidate(v)) {
+        return PathBuf::from(v);
+    }
+    if let (Some(drive), Some(path)) = (env("HOMEDRIVE"), env("HOMEPATH"))
+        && is_windows_home_candidate(&format!("{drive}{path}"))
+    {
+        return PathBuf::from(format!("{drive}{path}"));
+    }
+    PathBuf::from("/")
+}
+
+/// 家目录求值（环境读取注入的纯分派，POSIX 行为与旧实现逐字一致）。
+///
+/// 功能: Windows 走候选链 [`resolve_home_windows`]，POSIX 直取 `$HOME`、
+///       缺失回退 `"/"`；`cfg!` 分派使两条分支在所有平台都参与编译与测试；
+/// 输入: env — 环境变量读取器（键 → Some(值) / None）
+/// 输出: 家目录路径（全候选缺失时为 `"/"`，非真实家目录）
+fn resolve_home(env: impl Fn(&str) -> Option<String>) -> PathBuf {
+    if cfg!(windows) {
+        resolve_home_windows(&env)
+    } else {
+        env("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    }
+}
+
+/// 家目录（与 pi `os.homedir()` 对齐的候选语义，见 [`resolve_home`]）。
+///
+/// 功能: 读进程环境求家目录——POSIX 取 `$HOME`；Windows 依次
+///       `$HOME`（绝对形式）→ `$USERPROFILE` → `$HOMEDRIVE`+`$HOMEPATH`；
+/// 输入: 无（读环境变量）
+/// 输出: 家目录路径；全候选缺失时为 `"/"`（仅作默认拼接底座）
+pub(crate) fn home_dir() -> PathBuf {
+    resolve_home(|k| std::env::var(k).ok())
 }
 
 /// 列出目录下全部会话（.jsonl），按修改时间倒序。
@@ -647,6 +709,62 @@ mod tests {
         );
         // 注：空字符串 env 的过滤发生在 resolve_sessions_dir 调用前，
         // resolve_from 只消费已过滤的值。
+    }
+
+    #[test]
+    fn resolve_home_windows_four_branches() {
+        use std::collections::HashMap;
+        /// 构造键值环境读取器（测试用）。
+        ///
+        /// 输入: pairs — (键, 值) 对；输出: 闭包（命中 → Some，否则 None）
+        fn env_of<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+            let map: HashMap<&str, &str> = pairs.iter().copied().collect();
+            move |k| map.get(k).map(|v| (*v).to_string())
+        }
+
+        // ① 无 HOME → 落 USERPROFILE
+        assert_eq!(
+            resolve_home_windows(&env_of(&[("USERPROFILE", "C:\\Users\\u")])),
+            PathBuf::from("C:\\Users\\u")
+        );
+        // ② MSYS 形式 HOME（/c/Users/u，盘根相对）被拒 → 回退 USERPROFILE
+        assert_eq!(
+            resolve_home_windows(&env_of(&[
+                ("HOME", "/c/Users/u"),
+                ("USERPROFILE", "C:\\Users\\u"),
+            ])),
+            PathBuf::from("C:\\Users\\u")
+        );
+        // ③ Windows 形式 HOME（C:\Users\u）被采信，优先于 USERPROFILE
+        assert_eq!(
+            resolve_home_windows(&env_of(&[
+                ("HOME", "C:\\Users\\u"),
+                ("USERPROFILE", "C:\\Users\\other"),
+            ])),
+            PathBuf::from("C:\\Users\\u")
+        );
+        // ④ 全候选缺失 → 回退盘根底座 "/"
+        assert_eq!(
+            resolve_home_windows(&env_of(&[])),
+            PathBuf::from("/"),
+            "全候选缺失应回退盘根"
+        );
+        // 补充: HOMEDRIVE+HOMEPATH 拼接采信、盘符相对（C:foo）拒绝
+        assert_eq!(
+            resolve_home_windows(&env_of(&[
+                ("HOMEDRIVE", "C:"),
+                ("HOMEPATH", "\\Users\\u"),
+            ])),
+            PathBuf::from("C:\\Users\\u")
+        );
+        assert_eq!(
+            resolve_home_windows(&env_of(&[
+                ("HOME", "C:foo"),
+                ("USERPROFILE", "C:\\Users\\u"),
+            ])),
+            PathBuf::from("C:\\Users\\u"),
+            "盘符相对路径不可作家目录"
+        );
     }
 
     #[test]

@@ -48,9 +48,16 @@ pub fn replay_jsonl<R: Read>(reader: R) -> std::io::Result<SessionState> { ... }
 
 ### 其它 Rust 约定
 
-- 提交前：`cargo test --features gpui-support` 全绿 + `cargo clippy --all-targets
-  --features gpui-support` 零告警。**必须带该特性**：`gpui-support` 不在 default，
-  裸 `cargo test` 根本不编译 `gpui_agent`（宿主形态所在的那棵树），等于漏检。
+- 提交前**双列都要跑**（与 `Docs/tui-usage.md` 双矩阵一致）：
+  - 列 A（默认构建）：`cargo check` + `cargo test` + `cargo clippy --all-targets`
+    （不带特性）——只跑列 B 会漏掉门/调用点失配类回归（曾因
+    `apply_core_event` 只在 `gpui-support` 下存在导致列 A 编译失败）。
+  - 列 B（GPUI 路径）：`cargo test --features gpui-support` 全绿 +
+    `cargo clippy --all-targets --features gpui-support` 零告警。**必须带该特性**：
+    `gpui-support` 不在 default，裸 `cargo test` 根本不编译 `gpui_agent`
+    （宿主形态所在的那棵树），等于漏检。
+  - 失败集合验收：与基线 diff 零新增（Windows 上假 pi `.sh` 脚本的既有
+    平台失败另见 change `fix-windows-test-fake-pi`）。
 - 弱类型边界（`serde_json::Value` 进）集中判别，输出用强类型；协议演进不改归约语义。
 - session 层不依赖终端；app 层不做状态归约——`app → session → rpc → pi` 单向依赖。
 - 纯逻辑（状态映射、编辑缓冲、文本截断）抽成无 TTY 可测的函数并配单测；
@@ -68,6 +75,7 @@ pub fn replay_jsonl<R: Read>(reader: R) -> std::io::Result<SessionState> { ... }
 ```bash
 cargo run                        # 启动 TUI（default-run）
 cargo run --bin probe -- --list  # 协议探针
+cargo check && cargo test && cargo clippy --all-targets   # 列 A（默认构建，不带特性）
 cargo test --features gpui-support        # 全部测试（含 fixture 离线回放 + 宿主形态树）
 cargo clippy --all-targets --features gpui-support   # 静态检查（同上，必须带特性）
 cargo run --bin pi-shell-gpui --features gpui-support  # GPUI 独立窗口（夹具）

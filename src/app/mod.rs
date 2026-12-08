@@ -3016,7 +3016,8 @@ impl App {
     ///       排队提交（与 ratatui `UiEvent::Rpc` 分支同源）；
     /// 输入: raw — pi 推送的事件 JSON；commander/report_tx — 排队补发通道；
     /// 输出: 无返回值；副作用为状态推进、浮层入队、可能的异步补发。
-    #[cfg(feature = "gpui-support")] // 仅 GPUI 前端入口；默认构建不引入死代码
+    // ratatui `UiEvent::Rpc` 臂与 GPUI 事件泵的双前端共用入口；
+    // 默认构建同样引用，不得加 feature 门（曾因门与调用点失配致列 A 编译失败）。
     pub(crate) fn apply_core_event(
         &mut self,
         raw: &serde_json::Value,

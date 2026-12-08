@@ -290,6 +290,13 @@ label（条目名；`/` 菜单中 value==label 视觉不变）。
   （降级为暗色原文/代码样式）；图片不显示（显示 `(image: url)` 提示）。
 - Windows 键位差异（pi 在 Windows 用 ctrl+q 等）未做平台分支——当前只按
   macOS 键位实现。
+- **Windows 家目录解析与 pi `os.homedir()` 对齐**（`fix-windows-home-and-default-build`）：
+  会话根 `~/.pi/agent/sessions` 与全局 `settings.json` 的 `~` 在 Windows 上
+  依次取 `$HOME`（仅限绝对路径形式，MSYS 形式 `/c/Users/...` 不采信）→
+  `$USERPROFILE` → `$HOMEDRIVE`+`$HOMEPATH`，因此 PowerShell/cmd 等
+  **无 `$HOME` 环境**下 `/resume`、`/settings` 仍指向真实家目录（实测
+  `/reload` 通知条应显示 `C:\Users\<user>\.pi\agent\sessions`，不再
+  是 `/.pi\...`）；POSIX 行为不变。
 - 鼠标选区已由应用自建落地（`add-select-to-copy`，pi select-to-copy
   同款）：背景**拖拽选中文本**（双击选词、三击选行、贴视口边自动滚动），
   **释放即自动复制**并提示绿色 `Copied!`；原先的 Shift 透传 workaround

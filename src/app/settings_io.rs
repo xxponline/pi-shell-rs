@@ -60,14 +60,17 @@ impl DoubleEscapeAction {
 
 /// 全局 settings.json 路径（测试可用 `PI_RUST_TUI_SETTINGS_FILE` 覆盖）。
 ///
-/// 输入: 无（读 HOME/环境变量）
-/// 输出: 文件路径
+/// 输入: 无（读覆盖环境变量；家目录经 `sessions::home_dir` 同源求值，
+///       与会话目录同一套 POSIX/Windows 回退语义）
+/// 输出: 文件路径（家目录不可用时落到盘根底座，读按缺失回落默认）
 pub fn settings_file_path() -> PathBuf {
     if let Ok(p) = std::env::var("PI_RUST_TUI_SETTINGS_FILE") {
         return PathBuf::from(p);
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    Path::new(&home).join(".pi/agent/settings.json")
+    crate::app::sessions::home_dir()
+        .join(".pi")
+        .join("agent")
+        .join("settings.json")
 }
 
 /// 读取 `doubleEscapeAction`：文件缺失/不可解析/键缺失/非字符串/未知值
@@ -235,6 +238,28 @@ mod tests {
         std::fs::write(&path, r#"{"enableSkillCommands":false}"#).unwrap();
         assert!(!read_enable_skill_commands(&path), "显式 false");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn settings_path_shares_home_with_sessions() {
+        // 同源契约：settings 与会话根必须基于同一个 home_dir()（design D2）。
+        // 覆盖变量存在时（gpui 测试可能注入）不适用本断言。
+        if std::env::var("PI_RUST_TUI_SETTINGS_FILE").is_ok() {
+            return;
+        }
+        let home = crate::app::sessions::home_dir();
+        assert_eq!(
+            settings_file_path(),
+            home.join(".pi").join("agent").join("settings.json"),
+            "settings 路径必须基于与会话根相同的家目录"
+        );
+        // 会话默认根同源（resolve_from 默认分支 = home + .pi/agent/sessions）
+        let sessions_root = home.join(".pi").join("agent").join("sessions");
+        assert!(
+            settings_file_path().starts_with(&home)
+                && sessions_root.starts_with(&home),
+            "两者必须同家目录，不得分裂"
+        );
     }
 
     #[test]
