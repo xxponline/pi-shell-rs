@@ -370,41 +370,46 @@ fn next_id() -> String {
 mod tests {
     use super::*;
 
-    fn fake(script: &str, name: &str) -> String {
+    /// 建一个由旁挂 `behavior.json` 驱动的 fake-pi（design D2 旁挂轨）。
+    ///
+    /// 输入: name — 临时目录名标记；behavior — 行为 JSON（mode/rules/default…）
+    /// 输出: (可执行路径, 启动参数 `--behavior-file <json>`, 行为目录——调用方清理)
+    fn fake_pi(
+        name: &str,
+        behavior: serde_json::Value,
+    ) -> (String, Vec<String>, std::path::PathBuf) {
         let dir =
             std::env::temp_dir().join(format!("rpc-client-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("fake-pi.sh");
-        std::fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                .unwrap();
-        }
-        path.to_string_lossy().into_owned()
+        let args = crate::test_util::behavior_args(&dir, behavior);
+        (crate::test_util::fake_pi().to_string_lossy().into_owned(), args, dir)
     }
 
     #[test]
     fn routes_responses_by_id_and_ignores_events() {
-        // Reply to each command with its own id; emit an id-less event first.
-        let script = r#"#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  cmd=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  if [ "$cmd" = "first" ]; then
-    printf '{"type":"agent_start"}\n'
-    printf '{"type":"response","id":"someone-else","success":true}\n'
-    printf '{"type":"response","id":"%s","success":true,"data":{"a":1}}\n' "$id"
-  fi
-  if [ "$cmd" = "second" ]; then
-    printf '{"type":"response","id":"%s","success":true,"data":{"b":2}}\n' "$id"
-  fi
-done
-"#;
-        let path = fake(script, "route");
+        // 每个命令回自己的 id；`first` 先打一条无 id 事件与一条无关应答
+        let (path, args, dir) = fake_pi(
+            "route",
+            serde_json::json!({
+                "mode": "echo",
+                "rules": [
+                    {
+                        "when_types": ["first"],
+                        "emit": [
+                            "{\"type\":\"agent_start\"}",
+                            "{\"type\":\"response\",\"id\":\"someone-else\",\"success\":true}"
+                        ],
+                        "reply": {"type":"response","id":"{{id}}","success":true,"data":{"a":1}}
+                    },
+                    {
+                        "when_types": ["second"],
+                        "reply": {"type":"response","id":"{{id}}","success":true,"data":{"b":2}}
+                    }
+                ]
+            }),
+        );
         let client =
-            RpcClient::spawn(&path, &[]).expect("spawn");
+            RpcClient::spawn(&path, &args).expect("spawn");
         let r1 = client
             .send_command(
                 serde_json::json!({"type": "first"}),
@@ -435,15 +440,14 @@ done
         }
         assert!(saw_agent, "agent_start should be an event, not a response");
         assert!(saw_unmatched, "unmatched id response should be an event");
-        let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn command_timeout_does_not_hang() {
-        // Responds to nothing.
-        let script = "#!/bin/sh\nwhile IFS= read -r line; do sleep 1; done\n";
-        let path = fake(script, "timeout");
-        let client = RpcClient::spawn(&path, &[]).unwrap();
+        // 读到也不应答（drain：只吸输入）
+        let (path, args, dir) = fake_pi("timeout", serde_json::json!({"mode": "drain"}));
+        let client = RpcClient::spawn(&path, &args).unwrap();
         let err = client
             .send_command(
                 serde_json::json!({"type": "prompt"}),
@@ -452,19 +456,20 @@ done
             )
             .unwrap_err();
         assert!(matches!(err, ClientError::Timeout), "got {err}");
-        let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn require_surfaces_error_response() {
-        let script = r#"#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  printf '{"type":"response","id":"%s","success":false,"error":"boom"}\n' "$id"
-done
-"#;
-        let path = fake(script, "errresp");
-        let client = RpcClient::spawn(&path, &[]).unwrap();
+        // 一律回失败应答
+        let (path, args, dir) = fake_pi(
+            "errresp",
+            serde_json::json!({
+                "mode": "echo",
+                "default": {"type":"response","id":"{{id}}","success":false,"error":"boom"}
+            }),
+        );
+        let client = RpcClient::spawn(&path, &args).unwrap();
         let err = client
             .send_command(
                 serde_json::json!({"type": "compact"}),
@@ -482,6 +487,6 @@ done
             )
             .unwrap();
         assert_eq!(body.get("success").and_then(|s| s.as_bool()), Some(false));
-        let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1341,14 +1341,19 @@ mod tests {
         client.send(json!({"method": "manifest", "id": 1}));
         let _ = client.recv();
         client.send(json!({"method": "call", "id": 2, "name": "slow", "callId": "c"}));
+        // 等待预算 2s→10s：全量并行时本机同时在跑大量 fake-pi 子进程，
+        // 2s 偶发被调度饿死（隔离跑 10/10 稳定通过）；断言语义不变。
         entered_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
+            .recv_timeout(std::time::Duration::from_secs(10))
             .expect("调用必须在途（阻塞于 executor）");
 
         // 客户端（pi 侧）断开：在途调用随之失效。
+        // 显式 shutdown 再 drop：全量并行高负载下，仅靠 Drop 关闭偶发不被
+        // 对端读循环及时看见（实测 10s 未退出），shutdown 强制立即发 FIN。
+        let _ = client.writer.shutdown(std::net::Shutdown::Both);
         drop(client);
         let msg = warn
-            .recv_timeout(std::time::Duration::from_secs(2))
+            .recv_timeout(std::time::Duration::from_secs(10))
             .expect("断链时必须写告警");
         assert!(msg.contains("在途"), "告警需说明在途调用: {msg}");
 

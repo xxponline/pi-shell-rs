@@ -260,25 +260,32 @@ mod tests {
         out
     }
 
-    fn write_fake(script: &str, name: &str) -> std::path::PathBuf {
+    /// 建一个由旁挂 `behavior.json` 驱动的 fake-pi（design D2 旁挂轨）。
+    ///
+    /// 输入: name — 临时目录名标记；behavior — 行为 JSON（mode/rules/default…）
+    /// 输出: (fake-pi 可执行路径, 启动参数 `--behavior-file <json>`)
+    fn fake_pi(name: &str, behavior: serde_json::Value) -> (std::path::PathBuf, Vec<String>) {
         let dir =
             std::env::temp_dir().join(format!("probe-lib-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("fake-pi.sh");
-        std::fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        path
+        let args = crate::test_util::behavior_args(&dir, behavior);
+        (crate::test_util::fake_pi(), args)
     }
 
     #[test]
     fn fake_pi_replays_lines_over_transport() {
-        let script = "#!/bin/sh\nprintf '%s\n' '{\"type\":\"response\",\"id\":\"1\"}' 'not json at all'\n";
-        let path = write_fake(script, "replay");
-        let transport = Transport::spawn_rpc(path.to_str().unwrap(), &[]).unwrap();
+        // 静态序列：启动即吐固定两行（一行 JSON、一行非 JSON）后退出
+        let dir =
+            std::env::temp_dir().join(format!("probe-lib-replay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixed = dir.join("fixed.jsonl");
+        std::fs::write(
+            &fixed,
+            "{\"type\":\"response\",\"id\":\"1\",\"success\":true}\nnot json at all\n",
+        )
+        .unwrap();
+        let (bin, args) = fake_pi("replay", serde_json::json!({"mode": "replay", "file": fixed}));
+        let transport = Transport::spawn_rpc(bin.to_str().unwrap(), &args).unwrap();
         let msgs = drain(&transport);
         assert_eq!(msgs.len(), 2, "expected two lines, got {msgs:?}");
         match &msgs[0] {
@@ -292,7 +299,7 @@ mod tests {
             WireMessage::ParseError { raw } => assert_eq!(raw, "not json at all"),
             other => panic!("expected parse_error, got {other:?}"),
         }
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `PI_BIN` 显式覆盖优先，且空串视为未设置（不 spawn `""`）。
@@ -423,11 +430,8 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let dump = dir.join("env.txt");
-        let script = format!(
-            "#!/bin/sh\nprintf '%s|%s\\n' \"$PI_SHELL_TOOL_BRIDGE_ADDR\" \"$PI_SHELL_TOOL_BRIDGE_TOKEN\" > '{}'\n",
-            dump.display()
-        );
-        let path = write_fake(&script, "env");
+        // 落桥环境后即退出（原脚本无读循环）
+        let (bin, args) = fake_pi("env", serde_json::json!({"mode": "emit", "dump_env": dump}));
         let env = vec![
             (
                 crate::rpc::bridge::ENV_BRIDGE_ADDR.to_string(),
@@ -438,7 +442,7 @@ mod tests {
                 "tok-abc".to_string(),
             ),
         ];
-        let transport = Transport::spawn_rpc_with(path.to_str().unwrap(), &[], None, &env).unwrap();
+        let transport = Transport::spawn_rpc_with(bin.to_str().unwrap(), &args, None, &env).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut content = String::new();
         while std::time::Instant::now() < deadline {
@@ -470,9 +474,16 @@ mod tests {
 
     #[test]
     fn stderr_is_separate_from_stdout() {
-        let script = "#!/bin/sh\nprintf '%s\n' 'stdout-json-line-placeholder'\necho 'a stderr warning' >&2\nprintf '%s\n' '{\"type\":\"x\"}'\n";
-        let path = write_fake(script, "stderr");
-        let transport = Transport::spawn_rpc(path.to_str().unwrap(), &[]).unwrap();
+        // stdout 两行（一行非 JSON）+ stderr 一行，两条流互不串扰
+        let (bin, args) = fake_pi(
+            "stderr",
+            serde_json::json!({
+                "mode": "emit",
+                "text": "stdout-json-line-placeholder\n{\"type\":\"x\"}\n",
+                "stderr": "a stderr warning\n",
+            }),
+        );
+        let transport = Transport::spawn_rpc(bin.to_str().unwrap(), &args).unwrap();
 
         let mut stderr_text = String::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -499,6 +510,6 @@ mod tests {
         assert!(stdout_dump.contains("stdout-json-line-placeholder"));
         assert!(!stdout_dump.contains("a stderr warning"));
 
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&args[1]).parent().unwrap());
     }
 }

@@ -217,12 +217,6 @@ mod tests {
 
     /// 造一个只应答不动作的假 pi 与回报通道（dispatch 需要）。
     fn ctx() -> (App, CommandSender, Sender<UiEvent>, std::path::PathBuf) {
-        let script = r#"#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  printf '{"type":"response","id":"%s","success":true}\n' "$id"
-done
-"#;
         let dir = std::env::temp_dir().join(format!(
             "slash-test-{}-{}",
             std::process::id(),
@@ -232,14 +226,9 @@ done
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("pi.sh");
-        std::fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let client = pi_shell_rs::rpc::RpcClient::spawn(path.to_str().unwrap(), &[]).unwrap();
+        let args = crate::test_util::behavior_args(&dir, serde_json::json!({"mode": "echo"}));
+        let bin = crate::test_util::fake_pi();
+        let client = pi_shell_rs::rpc::RpcClient::spawn(bin.to_str().unwrap(), &args).unwrap();
         let commander = client.command_sender();
         let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
         (App::new(), commander, tx, dir)

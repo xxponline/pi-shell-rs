@@ -365,45 +365,35 @@ impl EmbeddedApp {
 mod tests {
     use super::*;
     use std::fs;
-    use std::io::Write as _;
     use std::time::Instant;
 
-    /// 写一个假 pi：记录自身 cwd 到 `<dir>/pwd.txt`，并对每个请求回 success。
+    /// 造一个假 pi：记录自身 cwd 到 `<dir>/pwd.txt`，并对每个请求回 success。
+    ///
+    /// 功能: 复制 fake-pi 进 dir 并旁挂 behavior.json（拷贝式 spawn，D2——
+    ///       `EmbedConfig.pi_bin` 只有程序路径、没有参数通道）；
+    /// 输入: dir — 行为目录（pwd.txt 同落此处）；
+    /// 输出: 可执行路径（直接当 `pi_bin` 用）
     fn write_stub(dir: &std::path::Path) -> PathBuf {
         let pwd_file = dir.join("pwd.txt");
-        let script = format!(
-            "#!/bin/sh\npwd > '{}'\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n  printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{{}}}}\\n' \"$id\"\ndone\n",
-            pwd_file.display()
-        );
-        let path = dir.join("fake-pi.sh");
-        let mut f = fs::File::create(&path).unwrap();
-        f.write_all(script.as_bytes()).unwrap();
-        drop(f);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        path
+        crate::test_util::copy_fake(
+            dir,
+            &format!("fake-pi{}", std::env::consts::EXE_SUFFIX),
+            serde_json::json!({"mode": "echo", "pwd": pwd_file}),
+        )
     }
 
-    /// 写一个假 pi：把 argv 与桥环境变量记到文件，并对每个请求回 success。
+    /// 造一个假 pi：把 argv 与桥环境变量记到文件，并对每个请求回 success。
+    ///
+    /// 功能: 复制 fake-pi 进 dir 并旁挂 dump 行为；
+    /// 输入: dir — 行为目录（argv.txt 同落此处）；
+    /// 输出: 可执行路径
     fn write_arg_dump_stub(dir: &std::path::Path) -> PathBuf {
         let dump = dir.join("argv.txt");
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{dump}'\nprintf '%s|%s\\n' \"$PI_SHELL_TOOL_BRIDGE_ADDR\" \"$PI_SHELL_TOOL_BRIDGE_TOKEN\" >> '{dump}'\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n  printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{{}}}}\\n' \"$id\"\ndone\n",
-            dump = dump.display()
-        );
-        let path = dir.join("fake-pi-argv.sh");
-        let mut f = fs::File::create(&path).unwrap();
-        f.write_all(script.as_bytes()).unwrap();
-        drop(f);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        path
+        crate::test_util::copy_fake(
+            dir,
+            &format!("fake-pi{}", std::env::consts::EXE_SUFFIX),
+            serde_json::json!({"mode": "echo", "dump": dump}),
+        )
     }
 
     /// `EmbedConfig.cwd` 注入后：App 锚点与宿主 `list_session` 同指该项目。
@@ -642,21 +632,17 @@ process.stdin.on("data", (chunk) => {
 "#;
         let ts = dir.join("fake-pi.ts");
         fs::write(&ts, script).unwrap();
-        // 包一层 sh：pi 会传 `--mode rpc`，bun 脚本自己解析不到那两个参数。
-        let wrapper = dir.join("fake-pi.sh");
-        let body = format!(
-            "#!/bin/sh\nexec '{}' '{}' '{}'\n",
-            bun.display(),
-            ts.display(),
-            manifest.display()
-        );
-        fs::write(&wrapper, body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        wrapper
+        // fake-pi 的 `exec` 模式替掉原来的 sh 包装层：pi 会传 `--mode rpc`，
+        // bun 脚本自己解析不到那两个参数，故固定交给子进程、不透传。
+        crate::test_util::copy_fake(
+            dir,
+            &format!("fake-pi{}", std::env::consts::EXE_SUFFIX),
+            serde_json::json!({
+                "mode": "exec",
+                "program": bun,
+                "exec_args": [ts, manifest],
+            }),
+        )
     }
 
     /// 上游注入的清单原样到达桥（standalone 内置工具不参与 embed 模式）。
@@ -961,29 +947,11 @@ process.stdin.on("data", (chunk) => {
         let log = dir.join("recv.log");
 
         // 假 pi：get_state 回 sessionFile，其余回 success；请求全部落日志。
-        let script = r#"#!/bin/sh
-log="__LOG__"
-session="__SESSION__"
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$log"
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  case "$line" in
-    *get_state*)
-      printf '{"type":"response","id":"%s","success":true,"data":{"sessionFile":"%s"}}\n' "$id" "$session" ;;
-    *)
-      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id" ;;
-  esac
-done
-"#
-            .replace("__LOG__", &log.display().to_string())
-            .replace("__SESSION__", &session.display().to_string());
-        let stub = dir.join("fake-pi.sh");
-        fs::write(&stub, script).expect("写假 pi");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let stub = crate::test_util::copy_fake(
+            &dir,
+            &format!("fake-pi{}", std::env::consts::EXE_SUFFIX),
+            serde_json::json!({"mode": "stateful", "session": session, "log": log}),
+        );
 
         let app = EmbeddedApp::spawn(EmbedConfig {
             pi_bin: Some(stub.to_string_lossy().into_owned()),
@@ -1079,38 +1047,19 @@ done
         let dir = std::env::temp_dir().join(format!("hostapi-{}-{unique}", std::process::id()));
         fs::create_dir_all(&dir).expect("建临时目录");
         let log = dir.join("recv.log");
-        let nfile = dir.join("n.txt");
 
         // 假 pi：get_state 递增返回 sessionFile（供 new_session 观察本地同步），
-        // 其余一律 success；请求全部落日志。
-        let script = r#"#!/bin/sh
-log="__LOG__"
-nfile="__NFILE__"
-dir="__DIR__"
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$log"
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  case "$line" in
-    *get_state*)
-      n=$(cat "$nfile" 2>/dev/null || echo 0)
-      n=$((n+1))
-      printf '%s' "$n" > "$nfile"
-      printf '{"type":"response","id":"%s","success":true,"data":{"sessionFile":"%s/2026-01-01T00-00-00-000Z_s%s.jsonl"}}\n' "$id" "$dir" "$n" ;;
-    *)
-      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id" ;;
-  esac
-done
-"#
-            .replace("__LOG__", &log.display().to_string())
-            .replace("__NFILE__", &nfile.display().to_string())
-            .replace("__DIR__", &dir.display().to_string());
-        let stub = dir.join("fake-pi.sh");
-        fs::write(&stub, script).expect("写假 pi");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        // 其余一律 success；请求全部落日志。计数器在假 pi 进程内自增（原脚本
+        // 落 n.txt，语义等价——单测里只有一份假 pi 进程）。
+        let stub = crate::test_util::copy_fake(
+            &dir,
+            &format!("fake-pi{}", std::env::consts::EXE_SUFFIX),
+            serde_json::json!({
+                "mode": "stateful",
+                "session": dir.join("2026-01-01T00-00-00-000Z_s{{n}}.jsonl"),
+                "log": log,
+            }),
+        );
 
         let app = EmbeddedApp::spawn(EmbedConfig {
             pi_bin: Some(stub.to_string_lossy().into_owned()),

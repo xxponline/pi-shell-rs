@@ -350,9 +350,10 @@ mod tests {
         Arc::new(RwLock::new(path.map(PathBuf::from)))
     }
 
-    /// 造一个只记录、不执行的假命令句柄。
+    /// 造一个只记录、不执行的假命令句柄（drain：只吸输入不应答）。
     fn fake_commander() -> CommandSender {
-        crate::rpc::RpcClient::spawn("/bin/sh", &[])
+        let (bin, args) = crate::test_util::drain();
+        crate::rpc::RpcClient::spawn(bin.to_str().unwrap(), &args)
             .expect("spawn 假 pi")
             .command_sender()
     }
@@ -487,9 +488,9 @@ mod tests {
         let _ = Path::new("/d/x_y.jsonl");
     }
 
-    /// 造一个按脚本应答的假 pi：命令行含 `fail_on` 子串时回 `success:false`。
+    /// 造一个按规则应答的假 pi：入站行含 `fail_on` 子串时回 `success:false`。
     ///
-    /// 功能: 起一个记录全部入站命令并按规则应答的子进程；
+    /// 功能: 起一个记录全部入站命令并按规则应答的子进程（旁挂 behavior.json）；
     /// 输入: tag — 临时目录名标记；fail_on — 触发失败的子串（传不匹配值 = 全成功）
     /// 输出: (client, 临时目录, 命令日志路径)
     fn scripted_pi(tag: &str, fail_on: &str) -> (crate::rpc::RpcClient, PathBuf, PathBuf) {
@@ -503,30 +504,19 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("recv.log");
-        let script = r#"#!/bin/sh
-log="__LOG__"
-fail="__FAIL__"
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$log"
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  case "$line" in
-    *"$fail"*)
-      printf '{"type":"response","id":"%s","success":false,"error":"boom"}\n' "$id" ;;
-    *)
-      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id" ;;
-  esac
-done
-"#
-            .replace("__LOG__", &log.display().to_string())
-            .replace("__FAIL__", fail_on);
-        let path = dir.join("pi.sh");
-        std::fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let client = crate::rpc::RpcClient::spawn(path.to_str().unwrap(), &[]).expect("起假 pi");
+        let behavior = serde_json::json!({
+            "mode": "echo",
+            "log": log,
+            "rules": [
+                {
+                    "when": fail_on,
+                    "reply": {"type":"response","id":"{{id}}","success":false,"error":"boom"}
+                }
+            ]
+        });
+        let args = crate::test_util::behavior_args(&dir, behavior);
+        let bin = crate::test_util::fake_pi();
+        let client = crate::rpc::RpcClient::spawn(bin.to_str().unwrap(), &args).expect("起假 pi");
         (client, dir, log)
     }
 

@@ -469,7 +469,37 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    fn fake_pi(script: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    /// 定位 `fake-pi` 可执行文件：bin target 编译 lib 时 `cfg(test)` 关闭，
+    /// 拿不到 `pi_shell_rs::test_util`，故本地一份同构实现（design D3：bin
+    /// target 各带一份）。
+    ///
+    /// 输入: 无
+    /// 输出: 可执行路径；找不到即 panic 并打印修复指引
+    fn fake_pi_bin() -> std::path::PathBuf {
+        let name = format!("fake-pi{}", std::env::consts::EXE_SUFFIX);
+        let exe = std::env::current_exe().expect("取当前测试可执行路径");
+        let mut cursor = exe.parent().map(std::path::Path::to_path_buf);
+        for _ in 0..10 {
+            let Some(dir) = cursor else { break };
+            let cand = dir.join(&name);
+            if cand.is_file() {
+                return cand;
+            }
+            cursor = dir.parent().map(std::path::Path::to_path_buf);
+        }
+        panic!(
+            "找不到 fake-pi（按名 {name} 自 {exe:?} 逐级向上未命中）。修复：先跑完整 \
+             `cargo test`（会构建全部 bin），或先 `cargo build --bin fake-pi`。"
+        );
+    }
+
+    /// 造一个由旁挂 `behavior.json` 驱动的 fake-pi（design D2 旁挂轨）。
+    ///
+    /// 输入: behavior — 行为 JSON（mode/rules/default…）
+    /// 输出: (可执行路径, 启动参数 `--behavior-file <json>`, 行为目录——调用方清理)
+    fn fake_pi(
+        behavior: serde_json::Value,
+    ) -> (std::path::PathBuf, Vec<String>, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "probe-scenario-{}-{}",
             std::process::id(),
@@ -479,14 +509,16 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("fake-pi.sh");
-        std::fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        (path, dir)
+        let json = dir.join("behavior.json");
+        std::fs::write(&json, behavior.to_string()).unwrap();
+        (
+            fake_pi_bin(),
+            vec![
+                "--behavior-file".to_string(),
+                json.to_string_lossy().into_owned(),
+            ],
+            dir,
+        )
     }
 
     // 3.1: responses routed by id; id-less events never satisfy a Send wait.
@@ -496,22 +528,26 @@ mod tests {
         // Each command replies with its OWN id. `first` emits an id-less event
         // and an unrelated response-shaped noise first, proving the Send wait
         // is only satisfied by its matching id.
-        let script = r#"#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  cmd=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  if [ "$cmd" = "first" ]; then
-    printf '{"type":"agent_start"}\n'
-    printf '{"type":"response","id":"someone-else","success":true}\n'
-    printf '{"type":"response","id":"%s","success":true}\n' "$id"
-  fi
-  if [ "$cmd" = "second" ]; then
-    printf '{"type":"response","id":"%s","success":true}\n' "$id"
-  fi
-done
-"#;
-        let (path, dir) = fake_pi(script);
-        let mut t = Transport::spawn_rpc(path.to_str().unwrap(), &[]).unwrap();
+        // 每个命令回自己的 id；`first` 先打一条无 id 事件与一条无关应答，
+        // 证明 Send 等待只被同 id 的应答满足。
+        let (path, args, dir) = fake_pi(serde_json::json!({
+            "mode": "echo",
+            "rules": [
+                {
+                    "when_types": ["first"],
+                    "emit": [
+                        "{\"type\":\"agent_start\"}",
+                        "{\"type\":\"response\",\"id\":\"someone-else\",\"success\":true}"
+                    ],
+                    "reply": {"type":"response","id":"{{id}}","success":true}
+                },
+                {
+                    "when_types": ["second"],
+                    "reply": {"type":"response","id":"{{id}}","success":true}
+                }
+            ]
+        }));
+        let mut t = Transport::spawn_rpc(path.to_str().unwrap(), &args).unwrap();
         let s = Scenario {
             name: "reorder",
             description: "",
@@ -539,21 +575,27 @@ done
     #[test]
     fn waits_for_settled_before_next_step() {
         // Emits an event immediately for the prompt command, then settles later.
-        let script = r#"#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  cmd=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  if [ "$cmd" = "prompt" ]; then
-    printf '{"type":"response","id":"%s","success":true,"data":{"disposition":"started"}}\n' "$id"
-    printf '{"type":"agent_start"}\n{"type":"agent_settled","aborted":false}\n'
-  fi
-  if [ "$cmd" = "get_state" ]; then
-    printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
-  fi
-done
-"#;
-        let (path, dir) = fake_pi(script);
-        let mut t = Transport::spawn_rpc(path.to_str().unwrap(), &[]).unwrap();
+        // prompt 立刻回应答并连发两条事件（顺序：应答 → agent_start →
+        // agent_settled），get_state 另回空 data
+        let (path, args, dir) = fake_pi(serde_json::json!({
+            "mode": "echo",
+            "rules": [
+                {
+                    "when_types": ["prompt"],
+                    "silent": true,
+                    "emit": [
+                        "{\"type\":\"response\",\"id\":\"{{id}}\",\"success\":true,\"data\":{\"disposition\":\"started\"}}",
+                        "{\"type\":\"agent_start\"}",
+                        "{\"type\":\"agent_settled\",\"aborted\":false}"
+                    ]
+                },
+                {
+                    "when_types": ["get_state"],
+                    "reply": {"type":"response","id":"{{id}}","success":true,"data":{}}
+                }
+            ]
+        }));
+        let mut t = Transport::spawn_rpc(path.to_str().unwrap(), &args).unwrap();
         // Track ordering via transcript: get_state (out) must come AFTER settled (in).
         let s = Scenario {
             name: "order",
@@ -582,22 +624,27 @@ done
     // 3.3: extension_ui_request triggers an AnswerNextUi response with same id.
     #[test]
     fn answers_extension_ui_request() {
-        let script = r#"#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  cmd=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  if [ "$cmd" = "trigger" ]; then
-    printf '{"type":"extension_ui_request","id":"req-42","method":"select","title":"t","options":["a"]}\n'
-    printf '{"type":"response","id":"%s","success":true}\n' "$id"
-  fi
-  if [ "$cmd" = "extension_ui_response" ]; then
-    # Emit a sentinel event carrying the reply for in-transcript assertion.
-    printf '{"type":"ui_replied","echo":%s}\n' "$line"
-  fi
-done
-"#;
-        let (path, dir) = fake_pi(script);
-        let mut t = Transport::spawn_rpc(path.to_str().unwrap(), &[]).unwrap();
+        // trigger：先发 extension_ui_request 事件再回应答；应答回执时只回
+        // 一条哨兵事件（`echo` 内嵌原入站行，供 transcript 断言）
+        let (path, args, dir) = fake_pi(serde_json::json!({
+            "mode": "echo",
+            "rules": [
+                {
+                    "when_types": ["trigger"],
+                    "silent": true,
+                    "emit": [
+                        "{\"type\":\"extension_ui_request\",\"id\":\"req-42\",\"method\":\"select\",\"title\":\"t\",\"options\":[\"a\"]}",
+                        "{\"type\":\"response\",\"id\":\"{{id}}\",\"success\":true}"
+                    ]
+                },
+                {
+                    "when_types": ["extension_ui_response"],
+                    "silent": true,
+                    "emit": ["{\"type\":\"ui_replied\",\"echo\":{{line}}}"]
+                }
+            ]
+        }));
+        let mut t = Transport::spawn_rpc(path.to_str().unwrap(), &args).unwrap();
         let s = Scenario {
             name: "ui",
             description: "",
@@ -633,19 +680,22 @@ done
     #[test]
     fn timeout_fails_and_preserves_records() {
         // Respond to prompt but NEVER emit agent_settled.
-        let script = r#"#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  cmd=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  if [ "$cmd" = "prompt" ]; then
-    printf '{"type":"response","id":"%s","success":true,"data":{"disposition":"started"}}\n' "$id"
-    printf '{"type":"agent_start"}\n'
-    sleep 5
-  fi
-done
-"#;
-        let (path, dir) = fake_pi(script);
-        let mut t = Transport::spawn_rpc(path.to_str().unwrap(), &[]).unwrap();
+        // prompt 回应答 + agent_start 后**不再**发 agent_settled（原脚本末尾
+        // 的 `sleep 5` 只是占住读循环，本场景无后续命令，语义等价）
+        let (path, args, dir) = fake_pi(serde_json::json!({
+            "mode": "echo",
+            "rules": [
+                {
+                    "when_types": ["prompt"],
+                    "silent": true,
+                    "emit": [
+                        "{\"type\":\"response\",\"id\":\"{{id}}\",\"success\":true,\"data\":{\"disposition\":\"started\"}}",
+                        "{\"type\":\"agent_start\"}"
+                    ]
+                }
+            ]
+        }));
+        let mut t = Transport::spawn_rpc(path.to_str().unwrap(), &args).unwrap();
         let s = Scenario {
             name: "hang",
             description: "",

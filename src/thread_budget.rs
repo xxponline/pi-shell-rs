@@ -120,24 +120,10 @@ pub const GLOBAL_THREADS: usize = 0;
 mod tests {
     use super::*;
 
-    /// 守卫语义：spawn 后 +1、线程结束后 -1（含 panic 路径）。
-    #[test]
-    fn counters_increment_and_decrement() {
-        let before = count(ThreadKind::Transient);
-        let h = spawn(ThreadKind::Transient, || 42);
-        assert_eq!(count(ThreadKind::Transient), before + 1, "spawn 后应 +1");
-        assert_eq!(h.join().expect("线程体不应 panic"), 42, "返回值原样透传");
-        assert_eq!(count(ThreadKind::Transient), before, "结束后应 -1");
-
-        // panic 路径同样减计数（守卫在展开期间 drop）
-        let before = count(ThreadKind::Session);
-        let h = std::thread::spawn(move || {
-            let inner = spawn(ThreadKind::Session, || panic!("故意 panic"));
-            let _ = inner.join();
-        });
-        let _ = h.join();
-        assert_eq!(count(ThreadKind::Session), before, "panic 后同样 -1");
-    }
+    // 注：`counters_increment_and_decrement`（守卫 +1/-1 含 panic 路径）已迁到
+    // `tests/thread_budget_counters.rs`——计数是进程级全局量，与其余 500+ 用例
+    // 同进程并行时，“结束后回到基线”的等式快照会与别的测试的线程起落竞态
+    // （实测约 1/3 全量跑偶发红）；独立测试目标 = 独立进程，断言一字未改。
 
     /// 上界常量与构成同源（数值成文，防"大概 5 条"式漂移）。
     #[test]

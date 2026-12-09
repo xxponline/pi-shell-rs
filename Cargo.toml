@@ -30,6 +30,13 @@ gpui-support = ["dep:gpui-kit", "dep:tokio", "dep:kameo"]
 name = "probe"
 path = "src/bin/probe/main.rs"
 
+# 测试专用假 pi（change fix-windows-test-fake-pi，design D1）：
+# `test = false` 不给它跑 harness（它的 stdout 是 RPC 数据面）
+[[bin]]
+name = "fake-pi"
+path = "src/bin/fake_pi.rs"
+test = false
+
 [[bin]]
 name = "pi-shell-gpui"
 path = "src/bin/gpui_window.rs"

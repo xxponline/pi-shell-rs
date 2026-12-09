@@ -453,50 +453,26 @@ pub fn recover_pending(
 
 /// 造一个把入站行落盘的假 pi（应答 success，`disposition` 可指定）。
 ///
-/// 功能: 落盘可执行脚本并 chmod 755，每行记入 `recv.log`；
+/// 功能: 写旁挂 `behavior.json`（`--fake-log` 逐行落盘 + echo 应答）；
 /// 输入: dir — 目录；disposition — `data.disposition` 取值（空串则不带该字段）；
-/// 输出: (假 pi 脚本路径, 命令日志路径)
+/// 输出: (假 pi 可执行路径, 启动参数, 命令日志路径)
 #[cfg(test)]
-fn fake_pi(dir: &std::path::Path, disposition: &str) -> (String, std::path::PathBuf) {
-    use std::io::Write as _;
-
+fn fake_pi(
+    dir: &std::path::Path,
+    disposition: &str,
+) -> (String, Vec<String>, std::path::PathBuf) {
     let log = dir.join("recv.log");
-    let body = if disposition.is_empty() {
-        format!(
-            r#"#!/bin/sh
-LOG='{log}'
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$LOG"
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  printf '{{"type":"response","id":"%s","success":true,"data":{{}}}}\n' "$id"
-done
-"#,
-            log = log.display()
-        )
-    } else {
-        format!(
-            r#"#!/bin/sh
-LOG='{log}'
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$LOG"
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  printf '{{"type":"response","id":"%s","success":true,"data":{{"disposition":"{disp}"}}}}\n' "$id"
-done
-"#,
-            log = log.display(),
-            disp = disposition
-        )
-    };
-    let path = dir.join("fake-pi.sh");
-    let mut f = std::fs::File::create(&path).expect("建假 pi");
-    f.write_all(body.as_bytes()).expect("写假 pi");
-    drop(f);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mut behavior = serde_json::json!({"mode": "echo", "log": log});
+    if !disposition.is_empty() {
+        behavior["default"] = serde_json::json!({
+            "type": "response",
+            "id": "{{id}}",
+            "success": true,
+            "data": {"disposition": disposition}
+        });
     }
-    (path.to_string_lossy().into_owned(), log)
+    let args = crate::test_util::behavior_args(dir, behavior);
+    (crate::test_util::fake_pi().to_string_lossy().into_owned(), args, log)
 }
 
 #[cfg(test)]
@@ -514,8 +490,8 @@ mod deliver_tests {
 
     /// 起假 pi 并取命令句柄。
     fn commander_in(d: &std::path::Path, disposition: &str) -> (crate::rpc::RpcClient, PathBuf) {
-        let (script, log) = fake_pi(d, disposition);
-        let client = crate::rpc::RpcClient::spawn(&script, &[]).expect("起假 pi");
+        let (script, args, log) = fake_pi(d, disposition);
+        let client = crate::rpc::RpcClient::spawn(&script, &args).expect("起假 pi");
         (client, log)
     }
 

@@ -6,6 +6,9 @@
 //! 全程不调用任何"放弃确定性调度"类开关（不用 `allow_parking`）。
 #![cfg(feature = "gpui-support")]
 
+/// 集成测试轨的 fake-pi 供给（design D3）。
+mod common;
+
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
     AppContext, Bounds, Point, TestAppContext, WindowBounds, WindowOptions, px, size,
@@ -18,32 +21,19 @@ use std::time::{Duration, Instant};
 
 /// 写一个把入站行落盘的假 pi：每行回 `success`，`get_state` 回空 data。
 ///
-/// 功能: 落盘可执行 shell 脚本并 chmod 755；
+/// 功能: 拷贝式假件——入站行落 commands.log，每行回 success；
 /// 输入: name — 目录区分名；
-/// 输出: (脚本绝对路径, 命令日志路径)。
+/// 输出: (可执行绝对路径, 命令日志路径)。
 fn write_recording_stub(name: &str) -> (String, PathBuf) {
     let dir = std::env::temp_dir().join(format!("pi-shell-embed-{name}-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let log = dir.join("commands.log");
-    let body = format!(
-        r#"#!/bin/sh
-LOG='{log}'
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$LOG"
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  printf '{{"type":"response","id":"%s","success":true,"data":{{}}}}\n' "$id"
-done
-"#,
-        log = log.display()
+    let exe = common::copy_fake(
+        &dir,
+        &format!("fake-pi{}", std::env::consts::EXE_SUFFIX),
+        serde_json::json!({"mode": "echo", "log": log}),
     );
-    let path = dir.join("fake-pi.sh");
-    fs::write(&path, body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    (path.to_string_lossy().into_owned(), log)
+    (exe.to_string_lossy().into_owned(), log)
 }
 
 /// 轮询命令日志直到出现子串（假 pi 异步落盘；每次先推进前台任务）。

@@ -1361,14 +1361,16 @@ mod tests {
         assert_eq!(strs.last().unwrap(), "/tmp");
         let empty_args = fd_args("", base);
         assert!(!empty_args.iter().any(|a| a == "-F"), "空查询不带查询词");
-        // 成功路径
-        let out = run_cmd_with_timeout("echo", &["hi".into()], std::time::Duration::from_millis(800));
+        // 成功路径（预算 3s→10s：全量并行时本机同时在跑大量 fake-pi
+        // 子进程，3s 偶发不够；断言语义不变）
+        let out = run_cmd_with_timeout("echo", &["hi".into()], std::time::Duration::from_secs(10));
         assert_eq!(out.as_deref(), Some("hi\n"));
-        // 超时 → None（降级路径），且不悬挂
+        // 超时 → None（降级路径），且不悬挂：假件改用 `sleep 30`（上界 10s
+        // 仍能拦住“真等满子进程”，同时容忍全量并行时的进程拉起/杀除抖动）
         let t0 = std::time::Instant::now();
-        let out = run_cmd_with_timeout("sleep", &["5".into()], std::time::Duration::from_millis(100));
+        let out = run_cmd_with_timeout("sleep", &["30".into()], std::time::Duration::from_millis(100));
         assert!(out.is_none(), "超时返回 None");
-        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "应快速返回");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(10), "应快速返回");
         // 启动失败（无此命令）→ None
         assert!(run_cmd_with_timeout("fd-no-such-cmd-xyz", &[], std::time::Duration::from_millis(100)).is_none());
     }

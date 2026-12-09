@@ -6250,23 +6250,31 @@ mod input_tests {
     }
 
     /// 造一个只应答不动作的假 pi，供需要 CommandSender 的测试使用。
+    ///
+    /// 功能: 写旁挂 behavior.json（echo 模式，无 data 字段）并起 fake-pi；
+    /// 输入: 无（自建临时目录）；
+    /// 输出: (RpcClient, 临时目录)——调用方负责清理目录。
     fn test_commander() -> (pi_shell_rs::rpc::RpcClient, std::path::PathBuf) {
-        let script = "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n  printf '{\"type\":\"response\",\"id\":\"%s\",\"success\":true}\n' \"$id\"\ndone\n";
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("app-test-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("fake.sh");
-        std::fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let client = pi_shell_rs::rpc::RpcClient::spawn(path.to_str().unwrap(), &[]).unwrap();
-        (client, dir)}
+        let args = crate::test_util::behavior_args(
+            &dir,
+            serde_json::json!({
+                "mode": "echo",
+                "default": {"type":"response","id":"{{id}}","success":true}
+            }),
+        );
+        let client = pi_shell_rs::rpc::RpcClient::spawn(
+            crate::test_util::fake_pi().to_str().unwrap(),
+            &args,
+        )
+        .unwrap();
+        (client, dir)
+    }
 
     #[test]
     fn overlay_focus_routing_blocks_main_keys() {
@@ -6329,19 +6337,25 @@ mod input_tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join(format!("recv-{tag}.log"));
-        let script = format!(
-            "#!/bin/sh\nlog=\"{}\"\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$log\"\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\\\"id\\\":\\\"\\([^\\\"\\]*\\)\\\".*/\\1/p')\n  case \"$line\" in\n    *clear_queue*) printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{}}}\\n' \"$id\" ;;\n    *) printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true}}\\n' \"$id\" ;;\n  esac\ndone\n",
-            log.display(),
-            clear_queue_data
+        // clear_queue 的 data 载荷由调用方以 JSON 文本给入（与原脚本同口径）
+        let data: serde_json::Value =
+            serde_json::from_str(clear_queue_data).expect("clear_queue data 应为合法 JSON");
+        let args = crate::test_util::behavior_args(
+            &dir,
+            serde_json::json!({
+                "mode": "echo",
+                "log": log,
+                "default": {"type":"response","id":"{{id}}","success":true},
+                "rules": [
+                    {"when": "clear_queue", "reply": {"type":"response","id":"{{id}}","success":true,"data": data}}
+                ]
+            }),
         );
-        let path = dir.join("pi.sh");
-        std::fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let client = pi_shell_rs::rpc::RpcClient::spawn(path.to_str().unwrap(), &[]).unwrap();
+        let client = pi_shell_rs::rpc::RpcClient::spawn(
+            crate::test_util::fake_pi().to_str().unwrap(),
+            &args,
+        )
+        .unwrap();
         (client, dir, log)
     }
 
@@ -7077,38 +7091,38 @@ mod input_tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let script = format!(
-            r#"#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  cmd=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  case "$cmd" in
-    switch_session|new_session|fork|clone)
-      printf '{{"type":"response","id":"%s","success":true,"data":{{"cancelled":{cancelled}}}}}
-' "$id" ;;
-    get_state)
-      printf '{{"type":"response","id":"%s","success":true,"data":{{"sessionFile":"/s/target.jsonl","model":{{"id":"m","name":"TargetModel"}},"thinkingLevel":"low","sessionId":"t"}}}}
-' "$id" ;;
-    get_messages)
-      printf '{{"type":"response","id":"%s","success":true,"data":{{"messages":[{{"role":"system","content":""}},{{"role":"user","content":[{{"type":"text","text":"switched question"}}]}},{{"role":"assistant","content":[{{"type":"text","text":"switched answer"}}]}}]}}}}
-' "$id" ;;
-    *) printf '{{"type":"response","id":"%s","success":true}}
-' "$id" ;;
-  esac
-done
-"#,
-            cancelled = cancelled
+        // 切换链四类命令各回固定 data，其余回无 data 的 success（与原脚本同口径）
+        let args = crate::test_util::behavior_args(
+            &dir,
+            serde_json::json!({
+                "mode": "echo",
+                "default": {"type":"response","id":"{{id}}","success":true},
+                "rules": [
+                    {
+                        "when_types": ["switch_session", "new_session", "fork", "clone"],
+                        "reply": {"type":"response","id":"{{id}}","success":true,"data":{"cancelled": cancelled}}
+                    },
+                    {
+                        "when_types": ["get_state"],
+                        "reply": {"type":"response","id":"{{id}}","success":true,"data":{"sessionFile":"/s/target.jsonl","model":{"id":"m","name":"TargetModel"},"thinkingLevel":"low","sessionId":"t"}}
+                    },
+                    {
+                        "when_types": ["get_messages"],
+                        "reply": {"type":"response","id":"{{id}}","success":true,"data":{"messages":[{"role":"system","content":""},{"role":"user","content":[{"type":"text","text":"switched question"}]},{"role":"assistant","content":[{"type":"text","text":"switched answer"}]}]}}
+                    }
+                ]
+            }),
         );
-        let path = dir.join("pi.sh");
-        std::fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         // 保留一份供外部检查（测试结束后目录被删，这里另存）
-        let _ = std::fs::write("/tmp/last-chain-pi.sh", std::fs::read(&path).unwrap_or_default());
-        let client = pi_shell_rs::rpc::RpcClient::spawn(path.to_str().unwrap(), &[]).unwrap();
+        let _ = std::fs::write(
+            "/tmp/last-chain-pi.sh",
+            std::fs::read_to_string(std::path::Path::new(&args[1])).unwrap_or_default(),
+        );
+        let client = pi_shell_rs::rpc::RpcClient::spawn(
+            crate::test_util::fake_pi().to_str().unwrap(),
+            &args,
+        )
+        .unwrap();
         (client, dir)
     }
 
@@ -7525,41 +7539,27 @@ done
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("recv.log");
         // percent=null 变体：压缩后尚无新响应（pi 同款降级来源）。
-        let stats_case = if stats_ok && null_percent {
-            r#"    *get_session_stats*)
-      printf '{"type":"response","id":"%s","success":true,"data":{"sessionId":"s1","tokens":{"input":1200,"output":340,"cacheRead":8000,"cacheWrite":0,"total":9540},"cost":0.012,"contextUsage":{"tokens":null,"contextWindow":1024000,"percent":null}}}\n' "$id" ;;
-"#
+        let stats_reply = if stats_ok && null_percent {
+            serde_json::json!({"type":"response","id":"{{id}}","success":true,"data":{"sessionId":"s1","tokens":{"input":1200,"output":340,"cacheRead":8000,"cacheWrite":0,"total":9540},"cost":0.012,"contextUsage":{"tokens":null,"contextWindow":1024000,"percent":null}}})
         } else if stats_ok {
-            r#"    *get_session_stats*)
-      printf '{"type":"response","id":"%s","success":true,"data":{"sessionId":"s1","tokens":{"input":1200,"output":340,"cacheRead":8000,"cacheWrite":0,"total":9540},"cost":0.012,"contextUsage":{"tokens":462848,"contextWindow":1024000,"percent":45.2}}}\n' "$id" ;;
-"#
+            serde_json::json!({"type":"response","id":"{{id}}","success":true,"data":{"sessionId":"s1","tokens":{"input":1200,"output":340,"cacheRead":8000,"cacheWrite":0,"total":9540},"cost":0.012,"contextUsage":{"tokens":462848,"contextWindow":1024000,"percent":45.2}}})
         } else {
-            r#"    *get_session_stats*)
-      printf '{"type":"response","id":"%s","success":false,"error":"stats unavailable"}\n' "$id" ;;
-"#
+            serde_json::json!({"type":"response","id":"{{id}}","success":false,"error":"stats unavailable"})
         };
-        let script = format!(
-            r#"#!/bin/sh
-log="{log}"
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$log"
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  case "$line" in
-{stats_case}    *) printf '{{"type":"response","id":"%s","success":true}}\n' "$id" ;;
-  esac
-done
-"#,
-            log = log.display(),
-            stats_case = stats_case
+        let args = crate::test_util::behavior_args(
+            &dir,
+            serde_json::json!({
+                "mode": "echo",
+                "log": log,
+                "default": {"type":"response","id":"{{id}}","success":true},
+                "rules": [{"when": "get_session_stats", "reply": stats_reply}]
+            }),
         );
-        let path = dir.join("pi.sh");
-        std::fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let client = pi_shell_rs::rpc::RpcClient::spawn(path.to_str().unwrap(), &[]).unwrap();
+        let client = pi_shell_rs::rpc::RpcClient::spawn(
+            crate::test_util::fake_pi().to_str().unwrap(),
+            &args,
+        )
+        .unwrap();
         (client, dir, log)
     }
 
@@ -8323,29 +8323,23 @@ done
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("recv.log");
-        let script = r#"#!/bin/sh
-log="__LOG__"
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$log"
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  case "$line" in
-    *get_available_models*)
-      printf '{"type":"response","id":"%s","success":true,"data":{"models":[{"provider":"openai","id":"gpt-5.4","name":"GPT-5.4"},{"provider":"anthropic","id":"claude-opus","name":"Opus"}]}}\n' "$id" ;;
-    *get_available_thinking_levels*)
-      printf '{"type":"response","id":"%s","success":true,"data":{"levels":["off","low","high"]}}\n' "$id" ;;
-    *) printf '{"type":"response","id":"%s","success":true}\n' "$id" ;;
-  esac
-done
-"#
-        .replace("__LOG__", &log.display().to_string());
-        let path = dir.join("pi.sh");
-        std::fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let client = pi_shell_rs::rpc::RpcClient::spawn(path.to_str().unwrap(), &[]).unwrap();
+        let args = crate::test_util::behavior_args(
+            &dir,
+            serde_json::json!({
+                "mode": "echo",
+                "log": log,
+                "default": {"type":"response","id":"{{id}}","success":true},
+                "rules": [
+                    {"when": "get_available_models", "reply": {"type":"response","id":"{{id}}","success":true,"data":{"models":[{"provider":"openai","id":"gpt-5.4","name":"GPT-5.4"},{"provider":"anthropic","id":"claude-opus","name":"Opus"}]}}},
+                    {"when": "get_available_thinking_levels", "reply": {"type":"response","id":"{{id}}","success":true,"data":{"levels":["off","low","high"]}}}
+                ]
+            }),
+        );
+        let client = pi_shell_rs::rpc::RpcClient::spawn(
+            crate::test_util::fake_pi().to_str().unwrap(),
+            &args,
+        )
+        .unwrap();
         let commander = client.command_sender();
         let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
 
@@ -8670,29 +8664,23 @@ done
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("recv.log");
-        let script = r#"#!/bin/sh
-log="__LOG__"
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$log"
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  case "$line" in
-    *get_available_models*)
-      printf '{"type":"response","id":"%s","success":true,"data":{"models":[{"provider":"openai","id":"gpt-5.4","name":"GPT"},{"provider":"anthropic","id":"claude-opus","name":"Opus"}]}}\n' "$id" ;;
-    *get_available_thinking_levels*)
-      printf '{"type":"response","id":"%s","success":true,"data":{"levels":["off","low","high"]}}\n' "$id" ;;
-    *) printf '{"type":"response","id":"%s","success":true}\n' "$id" ;;
-  esac
-done
-"#
-        .replace("__LOG__", &log.display().to_string());
-        let path = dir.join("pi.sh");
-        std::fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let client = pi_shell_rs::rpc::RpcClient::spawn(path.to_str().unwrap(), &[]).unwrap();
+        let args = crate::test_util::behavior_args(
+            &dir,
+            serde_json::json!({
+                "mode": "echo",
+                "log": log,
+                "default": {"type":"response","id":"{{id}}","success":true},
+                "rules": [
+                    {"when": "get_available_models", "reply": {"type":"response","id":"{{id}}","success":true,"data":{"models":[{"provider":"openai","id":"gpt-5.4","name":"GPT"},{"provider":"anthropic","id":"claude-opus","name":"Opus"}]}}},
+                    {"when": "get_available_thinking_levels", "reply": {"type":"response","id":"{{id}}","success":true,"data":{"levels":["off","low","high"]}}}
+                ]
+            }),
+        );
+        let client = pi_shell_rs::rpc::RpcClient::spawn(
+            crate::test_util::fake_pi().to_str().unwrap(),
+            &args,
+        )
+        .unwrap();
         (client, dir, log)
     }
 
@@ -10028,14 +10016,13 @@ done
         // 静默拉取：死 pi（立即 EOF）→ 无 SendFailed、无红条
         let dead = std::env::temp_dir().join(format!("dead-cmds-{}", std::process::id()));
         std::fs::create_dir_all(&dead).unwrap();
-        let script = dead.join("pi.sh");
-        std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let dead_client = pi_shell_rs::rpc::RpcClient::spawn(script.to_str().unwrap(), &[]).unwrap();
+        let dead_args =
+            crate::test_util::behavior_args(&dead, serde_json::json!({"mode": "emit", "exit": 1}));
+        let dead_client = pi_shell_rs::rpc::RpcClient::spawn(
+            crate::test_util::fake_pi().to_str().unwrap(),
+            &dead_args,
+        )
+        .unwrap();
         let (dtx, drx) = std::sync::mpsc::channel::<UiEvent>();
         App::fetch_commands_quiet(&dead_client.command_sender(), &dtx, std::path::PathBuf::from("/nonexistent/settings.json"));
         std::thread::sleep(std::time::Duration::from_millis(600));
@@ -10210,8 +10197,12 @@ done
             Some("should-not-use".into()),
         );
         let text = app.editor.text();
-        assert!(text.starts_with("BEFORE /"), "路径插入光标处: {text}");
         let path_str = text.trim_start_matches("BEFORE ").to_string();
+        assert!(path_str != text, "路径应插在光标处: {text}");
+        assert!(
+            std::path::Path::new(&path_str).is_absolute(),
+            "路径插入光标处且为绝对路径（平台无关口径，Windows 是盘符开头）: {text}"
+        );
         assert!(path_str.contains("pi-clip-") && path_str.ends_with(".png"), "{path_str}");
         let pasted = std::path::Path::new(&path_str);
         assert!(pasted.is_file(), "临时图片文件应存在");
@@ -11036,7 +11027,12 @@ done
         // 控制面在桥注册**之前**就取走槽（= build 期 HostApi 的取法）
         let slot = app.path_slot();
         let host = crate::app::host_api::HostApi::headless(
-            crate::rpc::RpcClient::spawn("/bin/sh", &[]).expect("spawn 假 pi").command_sender(),
+            {
+                let (bin, args) = crate::test_util::drain();
+                crate::rpc::RpcClient::spawn(bin.to_str().unwrap(), &args)
+                    .expect("spawn 假 pi")
+                    .command_sender()
+            },
             slot.clone(),
         );
         assert_eq!(host.session_id().as_deref(), Some("aaaa"), "探活即可见");
@@ -11137,21 +11133,12 @@ mod draw_batch_probe {
     }
 
     /// 只应答不动作的假 pi（同 commands.rs 范式；此处事件不碰 commander）。
-    fn stub_pi(dir: &std::path::Path) -> std::path::PathBuf {
-        let script = r#"#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  printf '{"type":"response","id":"%s","success":true}\n' "$id"
-done
-"#;
-        let path = dir.join("pi.sh");
-        std::fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        path
+    ///
+    /// 输入: dir — 行为目录
+    /// 输出: (可执行路径, 启动参数 `--behavior-file <json>`)
+    fn stub_pi(dir: &std::path::Path) -> (std::path::PathBuf, Vec<String>) {
+        let args = crate::test_util::behavior_args(dir, serde_json::json!({"mode": "echo"}));
+        (crate::test_util::fake_pi(), args)
     }
 
     /// H5 修复验证：一批 `[Rpc×N, Key]` 中输入类事件应**独立 draw**、流式 Rpc
@@ -11165,8 +11152,8 @@ done
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("draw-batch-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let stub = stub_pi(&dir);
-        let client = RpcClient::spawn(stub.to_str().unwrap(), &[]).unwrap();
+        let (stub, stub_args) = stub_pi(&dir);
+        let client = RpcClient::spawn(stub.to_str().unwrap(), &stub_args).unwrap();
         let commander = client.command_sender();
 
         let mut app = App::new();

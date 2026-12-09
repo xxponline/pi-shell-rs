@@ -513,43 +513,41 @@ impl Drop for RpcSession {
 mod tests {
     use super::*;
     use std::fs;
-    use std::io::Write as _;
     use std::time::Instant;
 
-    /// 写一个可执行 fake pi 脚本到独立临时目录（模式同 `rpc/client.rs` 测试）。
+    /// 造一个拷贝式 fake pi（复制 exe + 旁挂 behavior.json，design D2）。
     ///
-    /// 功能: 落盘 shell 脚本并赋可执行位；
-    /// 输入: name — 目录区分名；body — 脚本正文（含 shebang）；
-    /// 输出: 脚本绝对路径字符串（unix 上 chmod 755）。
-    fn write_script(name: &str, body: &str) -> String {
+    /// 功能: 把 fake-pi 复制进独立目录并写旁挂行为；
+    /// 输入: name — 目录区分名；behavior — 行为 JSON；
+    /// 输出: 可执行路径字符串（调用方以 `&[]` 参数 spawn）。
+    fn write_script(name: &str, behavior: serde_json::Value) -> String {
         let dir = std::env::temp_dir().join(format!("gpui-actor-{name}-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("fake-pi.sh");
-        let mut f = fs::File::create(&path).unwrap();
-        f.write_all(body.as_bytes()).unwrap();
-        drop(f);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        path.to_string_lossy().into_owned()
+        crate::test_util::copy_fake(
+            &dir,
+            &format!("fake-pi{}", std::env::consts::EXE_SUFFIX),
+            behavior,
+        )
+        .to_string_lossy()
+        .into_owned()
     }
 
-    /// 正常应答脚本：get_state 回 data；`first` 先发无 id 事件再回 data。
-    const OK_SCRIPT: &str = r#"#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  cmd=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  if [ "$cmd" = "get_state" ]; then
-    printf '{"type":"response","id":"%s","success":true,"data":{"model":"m1"}}\n' "$id"
-  fi
-  if [ "$cmd" = "first" ]; then
-    printf '{"type":"agent_start"}\n'
-    printf '{"type":"response","id":"%s","success":true,"data":{"a":1}}\n' "$id"
-  fi
-done
-"#;
+    /// 正常应答行为：get_state 回 data；`first` 先发无 id 事件再回 data。
+    fn ok_behavior() -> serde_json::Value {
+        serde_json::json!({
+            "mode": "echo",
+            "rules": [
+                {
+                    "when_types": ["get_state"],
+                    "reply": {"type":"response","id":"{{id}}","success":true,"data":{"model":"m1"}}
+                },
+                {
+                    "when_types": ["first"],
+                    "emit": ["{\"type\":\"agent_start\"}"],
+                    "reply": {"type":"response","id":"{{id}}","success":true,"data":{"a":1}}
+                }
+            ]
+        })
+    }
 
     /// ask 路由 + 事件扇出：ask 收到 data，主订阅与额外订阅都收到无 id 事件。
     ///
@@ -558,7 +556,7 @@ done
     /// 输出: 断言通过（probe 原样返回、ask==data、两订阅均见 agent_start）。
     #[tokio::test]
     async fn ask_routes_and_fanout_reaches_all_subscribers() {
-        let path = write_script("route", OK_SCRIPT);
+        let path = write_script("route", ok_behavior());
         let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
         assert_eq!(
             session.probe,
@@ -612,11 +610,15 @@ done
         ));
         fs::create_dir_all(&dir).unwrap();
         let pidfile = dir.join("pid.txt");
-        let body = format!(
-            "#!/bin/sh\necho $$ > '{}'\nwhile IFS= read -r line; do sleep 1; done\n",
-            pidfile.display()
+        // 记下自身 pid 后永不应答（silent 规则吞掉一切请求）
+        let path = write_script(
+            "probefail",
+            serde_json::json!({
+                "mode": "echo",
+                "pid": pidfile,
+                "rules": [{"silent": true}]
+            }),
         );
-        let path = write_script("probefail", &body);
 
         let result = RpcSession::spawn_with_probe_timeout(
             &path,
@@ -672,7 +674,7 @@ done
     /// 输出: 断言通过。
     #[tokio::test]
     async fn shutdown_is_idempotent_and_fails_subsequent_asks() {
-        let path = write_script("shutdown", OK_SCRIPT);
+        let path = write_script("shutdown", ok_behavior());
         let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
 
         session.shutdown();
@@ -714,11 +716,11 @@ done
     ///
     /// 功能: 验证 启动→首事件→关闭 三阶段 process_alive/saw_event/closed
     ///       各位翻转正确（design D3：closed 先于 process_alive 清位）；
-    /// 输入: 无（OK_SCRIPT fake pi）；
+    /// 输入: 无（ok_behavior 假件）；
     /// 输出: 断言通过（三阶段位序与预期一致）。
     #[tokio::test]
     async fn liveness_bits_flip_across_lifecycle() {
-        let path = write_script("liveness", OK_SCRIPT);
+        let path = write_script("liveness", ok_behavior());
         let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
         let lv = session.liveness();
 
@@ -763,7 +765,7 @@ done
     ///
     /// 功能: 验证 存活未见事件=starting→已见事件=running→已关闭/进程终止
     ///       =exited 的推导口径与状态序列；
-    /// 输入: 无（OK_SCRIPT fake pi）；
+    /// 输入: 无（ok_behavior 假件）；
     /// 输出: 断言通过（三态序列恰为 starting→running→exited）。
     #[tokio::test]
     async fn liveness_derives_three_state_sequence() {
@@ -778,7 +780,7 @@ done
             }
         }
 
-        let path = write_script("threestate", OK_SCRIPT);
+        let path = write_script("threestate", ok_behavior());
         let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
         let lv = session.liveness();
         assert_eq!(derive(&lv), "starting", "存活未见事件应推导为 starting");
@@ -813,11 +815,11 @@ done
     ///
     /// 功能: 验证 liveness() 调用不改变扇出订阅方数量，且观察句柄
     ///       （Clone+Send+Sync）可多线程并发读无数据竞争；
-    /// 输入: 无（OK_SCRIPT fake pi）；
+    /// 输入: 无（ok_behavior 假件）；
     /// 输出: 断言通过（订阅数前后一致、并发读不 panic）。
     #[tokio::test]
     async fn liveness_read_keeps_subscriber_count_and_is_thread_safe() {
-        let path = write_script("livobs", OK_SCRIPT);
+        let path = write_script("livobs", ok_behavior());
         let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
         let before = subscriber_count(&session).await;
         assert_eq!(before, 1, "spawn 后应仅主订阅一个订阅方");
@@ -873,11 +875,11 @@ done
     ///
     /// 功能: 验证两次 actor_ref() 得到同一 actor、且原会话句柄仍可
     ///       shutdown（只读访问不转移所有权）；
-    /// 输入: 无（OK_SCRIPT fake pi）；
+    /// 输入: 无（ok_behavior 假件）；
     /// 输出: 断言通过（id 相同、shutdown 生效）。
     #[tokio::test]
     async fn actor_ref_is_stable_and_session_stays_usable() {
-        let path = write_script("actorref", OK_SCRIPT);
+        let path = write_script("actorref", ok_behavior());
         let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
 
         let a1 = session.actor_ref();
@@ -899,11 +901,11 @@ done
     /// 功能: 验证 discard_events() 后扇出 N 条事件，观测口计数不含主订阅
     ///       （死订阅方在下次扇出时被剔除——接收端已丢弃，缓冲随之释放，
     ///       不可能积压）；
-    /// 输入: 无（OK_SCRIPT fake pi）；
+    /// 输入: 无（ok_behavior 假件）；
     /// 输出: 断言通过（废弃前 1、扇出后 0）。
     #[tokio::test]
     async fn discard_events_prunes_primary_subscriber_on_next_fanout() {
-        let path = write_script("discard", OK_SCRIPT);
+        let path = write_script("discard", ok_behavior());
         let mut session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
         assert_eq!(subscriber_count(&session).await, 1, "spawn 后应仅主订阅");
 
@@ -927,12 +929,12 @@ done
     /// discard_events 二次调用 panic——与 take_events 同口径（task 2.5）。
     ///
     /// 功能: 验证 discard/take 互斥、二次废弃 panic 文案与 take_events 一致；
-    /// 输入: 无（OK_SCRIPT fake pi）；
+    /// 输入: 无（ok_behavior 假件）；
     /// 输出: should_panic（"events already taken"）。
     #[tokio::test]
     #[should_panic(expected = "events already taken")]
     async fn discard_events_twice_panics_like_take_events() {
-        let path = write_script("discard2", OK_SCRIPT);
+        let path = write_script("discard2", ok_behavior());
         let mut session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
         session.discard_events();
         session.discard_events();

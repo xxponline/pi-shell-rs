@@ -772,15 +772,16 @@ impl GPUIAgentTerminal {
         let intercept_focus = focus.clone();
         let intercept_entity = cx.weak_entity();
         let interceptor = cx.intercept_keystrokes(move |ev, window, cx| {
-            if !intercept_focus.is_focused(window) {
-                return;
-            }
             let keystroke = ev.keystroke.clone();
             // Cmd+C 窗口选区复制（spec: Cmd+C 与消息文本同一套键位语义；
             // task 2.1 实测定夺）：Input 上下文的 cmd-c Copy 会以空输入
             // 选区覆写剪贴板、Root 的 Copy 又因 Input 焦点先行而不达——
             // 此处在拦截层直接取窗口选区复制并吞键（与 Root Copy 同 trim
             // 口径）；选区为空则放行（维持既有键位行为不变）。
+            // 本分支**先于焦点闸门**：拖选起点落在消息文本时，点击本身会把
+            // 焦点从输入行挪走（gpui 点击即聚焦），若卡在焦点上则选区在手却
+            // 复制不了——spec「输出区可选中可复制 · 跨条目选区」对起点位于
+            // 消息文本、终点位于工具卡的复制无焦点前置条件（Windows 实测）。
             if keystroke.key == "c"
                 && keystroke.modifiers == (Modifiers {
                     platform: true,
@@ -796,6 +797,9 @@ impl GPUIAgentTerminal {
                     cx.stop_propagation();
                     return;
                 }
+            }
+            if !intercept_focus.is_focused(window) {
+                return;
             }
             if let Some(entity) = intercept_entity.upgrade() {
                 entity.update(cx, |term, cx| {
@@ -3238,64 +3242,49 @@ mod tests {
         Size, Styled, TestAppContext, Window, WindowBounds, WindowOptions, div, px, size,
     };
     use std::fs;
-    use std::io::{BufRead, BufReader, Write as _};
+    use std::io::{BufRead, BufReader};
     use std::time::{Duration, Instant};
 
-    /// 写一个应答 get_state 的 fake pi 脚本（模式同 `actor.rs` 测试）。
+    /// 造一个只应答 success 的 fake pi（拷贝式：复制 exe + 旁挂 behavior.json）。
     ///
-    /// 功能: 落盘可执行 shell 脚本；
+    /// 功能: 把 fake-pi 复制进独立目录并写旁挂行为；
     /// 输入: name — 目录区分名；
-    /// 输出: 脚本绝对路径（unix 上 chmod 755）。
+    /// 输出: 可执行文件绝对路径（调用方以 `&[]` 参数 spawn）。
     fn write_stub(name: &str) -> String {
         let dir = std::env::temp_dir().join(format!("gpui-term-{name}-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("fake-pi.sh");
-        let body = r#"#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
-done
-"#;
-        let mut f = fs::File::create(&path).unwrap();
-        f.write_all(body.as_bytes()).unwrap();
-        drop(f);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        path.to_string_lossy().into_owned()
+        crate::test_util::copy_fake(
+            &dir,
+            &format!("fake-pi{}", std::env::consts::EXE_SUFFIX),
+            serde_json::json!({"mode": "echo"}),
+        )
+        .to_string_lossy()
+        .into_owned()
     }
 
-    /// 写一个应答 get_state、并在收到任意其它命令时先打一条无 id 事件的
+    /// 造一个应答 get_state、并在收到任意其它命令时先打一条无 id 事件的
     /// fake pi（task 2.2 订阅层：构造后经会话触发事件到 from_parts 自订阅）。
     ///
-    /// 功能: 落盘可执行 shell 脚本（模式同 `write_stub`，多打一行事件）；
+    /// 功能: 拷贝式假件，规则序：get_state 先回（不打事件），其余回前先打事件；
     /// 输入: name — 目录区分名；
-    /// 输出: 脚本绝对路径（unix 上 chmod 755）。
+    /// 输出: 可执行文件绝对路径。
     fn write_event_stub(name: &str) -> String {
         let dir = std::env::temp_dir().join(format!("gpui-term-{name}-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("fake-pi.sh");
-        let body = r#"#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  cmd=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  if [ "$cmd" != "get_state" ]; then
-    printf '{"type":"agent_start"}\n'
-  fi
-  printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
-done
-"#;
-        let mut f = fs::File::create(&path).unwrap();
-        f.write_all(body.as_bytes()).unwrap();
-        drop(f);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        path.to_string_lossy().into_owned()
+        crate::test_util::copy_fake(
+            &dir,
+            &format!("fake-pi{}", std::env::consts::EXE_SUFFIX),
+            serde_json::json!({
+                "mode": "echo",
+                "rules": [
+                    {
+                        "when_types": ["get_state"],
+                        "reply": {"type":"response","id":"{{id}}","success":true,"data":{}}
+                    },
+                    {"emit": ["{\"type\":\"agent_start\"}"]}
+                ]
+            }),
+        )
+        .to_string_lossy()
+        .into_owned()
     }
 
     /// `--cwd` 注入后组件持有规范化锚点（`fix-resume-list-cwd-scope` 3.2）。
@@ -3305,15 +3294,6 @@ done
     ///       一次）→ 断言 App 侧锚点已注入且为规范化后的绝对路径；
     /// 输入: 测试上下文（fake pi 提供会话）
     /// 输出: 断言通过（实体 Drop 回收 fake pi）
-    ///
-    /// Windows 上暂时 ignore：本模块假 pi 为 `#!/bin/sh` 脚本，Windows
-    /// CreateProcess 无法执行（os error 193 / `/bin/sh` 不存在），构造会话
-    /// 在 spawn 阶段即失败。假件迁移为 Rust 二进制（change
-    /// `fix-windows-test-fake-pi`）后删掉下面这行即可恢复执行。
-    #[cfg_attr(
-        windows,
-        ignore = "假 pi 为 .sh 脚本，Windows 无法 spawn（os error 193）；待 fix-windows-test-fake-pi 迁移后移除"
-    )]
     #[gpui_kit::test]
     fn session_cwd_injection_stores_normalized_anchor(cx: &mut TestAppContext) {
         let path = write_stub("session-cwd");
@@ -3821,37 +3801,31 @@ done
         assert!(open && n > 0, "tab 打开路径补全: open={open} items={n}");
     }
 
-    /// 写应答 `get_last_assistant_text` 带文本的假 pi（task 2.3 ctrl+x 正例）。
+    /// 造一个应答 `get_last_assistant_text` 带文本的假 pi（task 2.3 ctrl+x 正例）。
     ///
-    /// 功能: 落盘可执行脚本（取回复命令回填 data.text，其余通用 success）；
+    /// 功能: 拷贝式假件——取回复命令回填 `data.text`，入站行落 commands.log，
+    ///       其余回无 data 的 success；
     /// 输入: name — 目录区分名；
-    /// 输出: (脚本路径, 命令日志路径)（unix chmod 755）。
+    /// 输出: (可执行路径, 命令日志路径)。
     fn write_text_stub(name: &str) -> (String, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("gpui-copy-{name}-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
         let log = dir.join("commands.log");
-        let body = r#"#!/bin/sh
-LOG='@@LOG@@'
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$LOG"
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  case "$line" in
-    *'"type":"get_last_assistant_text"'*)
-      printf '{"type":"response","id":"%s","success":true,"data":{"text":"hello from assistant"}}\n' "$id" ;;
-    *)
-      printf '{"type":"response","id":"%s","success":true}\n' "$id" ;;
-  esac
-done
-"#
-        .replace("@@LOG@@", &log.display().to_string());
-        let path = dir.join("fake-pi.sh");
-        fs::write(&path, body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        (path.to_string_lossy().into_owned(), log)
+        let exe = crate::test_util::copy_fake(
+            &dir,
+            &format!("fake-pi{}", std::env::consts::EXE_SUFFIX),
+            serde_json::json!({
+                "mode": "echo",
+                "log": log,
+                "default": {"type":"response","id":"{{id}}","success":true},
+                "rules": [
+                    {
+                        "when_types": ["get_last_assistant_text"],
+                        "reply": {"type":"response","id":"{{id}}","success":true,"data":{"text":"hello from assistant"}}
+                    }
+                ]
+            }),
+        );
+        (exe.to_string_lossy().into_owned(), log)
     }
 
     /// ctrl+x 复制最后回复（task 2.3；spec: 窗口形态剪贴板复制正例）：
@@ -4688,31 +4662,25 @@ done
         assert_eq!(before, after, "开关前后会话状态不变");
     }
 
-    /// 慢假 pi：`new_session` 先睡 1.2s 再应答，`get_state` 递增返回
+    /// 造一个慢假 pi：`new_session` 先睡 1.2s 再应答，`get_state` 递增返回
     /// sessionFile（保证「进行中」可观察且本地同步能成功）。
     ///
-    /// 功能: 写一个可执行脚本并返回其路径；
+    /// 功能: 拷贝式假件（规则延迟 + stateful 会话模板）；
     /// 输入: name — 临时目录名标记；
-    /// 输出: 脚本路径（调用方负责清理目录）。
+    /// 输出: 可执行路径（调用方负责清理目录）。
     fn write_slow_stub(name: &str) -> String {
         let dir = std::env::temp_dir().join(format!("gpui-slow-{name}-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("slow-pi.sh");
-        let nfile = dir.join("n.txt");
-        let body = format!(
-            "#!/bin/sh\nlog=\"{log}\"\nnfile=\"{nfile}\"\ndir=\"{dir}\"\n\
-             while IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n  case \"$line\" in\n    *new_session*) sleep 1.2 ;;\n  esac\n  case \"$line\" in\n    *get_state*)\n      n=$(cat \"$nfile\" 2>/dev/null || echo 0)\n      n=$((n+1))\n      printf '%s' \"$n\" > \"$nfile\"\n      printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{{\"sessionFile\":\"%s/2026-01-01T00-00-00-000Z_s%s.jsonl\"}}}}\\n' \"$id\" \"$dir\" \"$n\" ;;\n    *)\n      printf '{{\"type\":\"response\",\"id\":\"%s\",\"success\":true,\"data\":{{}}}}\\n' \"$id\" ;;\n  esac\ndone\n",
-            log = dir.join("recv.log").display(),
-            nfile = nfile.display(),
-            dir = dir.display(),
-        );
-        fs::write(&path, body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        path.to_string_lossy().into_owned()
+        crate::test_util::copy_fake(
+            &dir,
+            &format!("fake-pi{}", std::env::consts::EXE_SUFFIX),
+            serde_json::json!({
+                "mode": "stateful",
+                "session": dir.join("2026-01-01T00-00-00-000Z_s{{n}}.jsonl"),
+                "rules": [{"when": "new_session", "delay_ms": 1200}]
+            }),
+        )
+        .to_string_lossy()
+        .into_owned()
     }
 
     /// 阻塞类调试动作不阻塞渲染且完成后回填（`add-host-session-api` 6.4）：
@@ -7047,76 +7015,56 @@ done
     /// `clear_queue` 专答回填数据；`get_commands` 专答回带动态命令载荷——
     /// 启动拉取/`/reload` 补全测试用）。
     ///
-    /// 功能: 落盘可执行脚本，每条入站行追加到 commands.log；
+    /// 功能: 拷贝式假件——入站行落 commands.log，`clear_queue`/`get_commands`
+    ///       回填对应 data，其余回无 data 的 success；
     /// 输入: name — 目录区分名；
-    /// 输出: (脚本路径, 日志路径)（unix 上 chmod 755）。
+    /// 输出: (可执行路径, 命令日志路径)。
     fn write_recording_stub(name: &str) -> (String, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("gpui-rec-{name}-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
         let log = dir.join("commands.log");
-        let body = r#"#!/bin/sh
-LOG='@@LOG@@'
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$LOG"
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  case "$line" in
-    *'"type":"clear_queue"'*)
-      printf '{"type":"response","id":"%s","success":true,"data":{"steering":["s1"],"followUp":["queued msg"]}}\n' "$id" ;;
-    *'"type":"get_commands"'*)
-      printf '{"type":"response","id":"%s","success":true,"data":{"commands":[{"name":"skill:demo","description":"Demo skill","source":"skill"}]}}\n' "$id" ;;
-    *)
-      printf '{"type":"response","id":"%s","success":true}\n' "$id" ;;
-  esac
-done
-"#
-        .replace("@@LOG@@", &log.display().to_string());
-        let path = dir.join("fake-pi.sh");
-        fs::write(&path, body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        (path.to_string_lossy().into_owned(), log)
+        let exe = crate::test_util::copy_fake(
+            &dir,
+            &format!("fake-pi{}", std::env::consts::EXE_SUFFIX),
+            serde_json::json!({
+                "mode": "echo",
+                "log": log,
+                "default": {"type":"response","id":"{{id}}","success":true},
+                "rules": [
+                    {
+                        "when_types": ["clear_queue"],
+                        "reply": {"type":"response","id":"{{id}}","success":true,"data":{"steering":["s1"],"followUp":["queued msg"]}}
+                    },
+                    {
+                        "when_types": ["get_commands"],
+                        "reply": {"type":"response","id":"{{id}}","success":true,"data":{"commands":[{"name":"skill:demo","description":"Demo skill","source":"skill"}]}}
+                    }
+                ]
+            }),
+        );
+        (exe.to_string_lossy().into_owned(), log)
     }
 
     /// 写一个带 sessionFile 的 recording 假 pi（`add-session-wait` 交付链路）。
     ///
-    /// 功能: 落盘可执行脚本——`get_state` 回 `sessionFile`，其余回 success
+    /// 功能: 拷贝式假件——`get_state` 回 `sessionFile`，其余回 success
     ///       并把收到的行落日志（交付断言用）；
     /// 输入: name — 目录区分名；
-    /// 输出: (脚本路径, 命令日志, 会话文件路径)
+    /// 输出: (可执行路径, 命令日志, 会话文件路径)
     fn write_wait_stub(name: &str) -> (String, std::path::PathBuf, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("gpui-wait-{name}-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
         let log = dir.join("commands.log");
         let session = dir.join("session.jsonl");
-        let body = format!(
-            r#"#!/bin/sh
-LOG='{log}'
-SESSION='{session}'
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$LOG"
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  case "$line" in
-    *'"type":"get_state"'*)
-      printf '{{"type":"response","id":"%s","success":true,"data":{{"sessionFile":"%s"}}}}\n' "$id" "$SESSION" ;;
-    *)
-      printf '{{"type":"response","id":"%s","success":true}}\n' "$id" ;;
-  esac
-done
-"#,
-            log = log.display(),
-            session = session.display()
+        let exe = crate::test_util::copy_fake(
+            &dir,
+            &format!("fake-pi{}", std::env::consts::EXE_SUFFIX),
+            serde_json::json!({
+                "mode": "stateful",
+                "session": session,
+                "log": log,
+                "default": {"type":"response","id":"{{id}}","success":true}
+            }),
         );
-        let path = dir.join("fake-pi.sh");
-        fs::write(&path, body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        (path.to_string_lossy().into_owned(), log, session)
+        (exe.to_string_lossy().into_owned(), log, session)
     }
 
     /// 轮询命令日志直到出现子串（假 pi 异步落盘；每次推进前台任务泵）。

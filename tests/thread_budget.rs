@@ -7,6 +7,9 @@
 //! 会让「计数 == 上界」的断言互相污染。
 #![cfg(feature = "gpui-support")]
 
+/// 集成测试轨的 fake-pi 供给（design D3）。
+mod common;
+
 use pi_shell_rs::gpui_agent::actor::RpcSession;
 use pi_shell_rs::thread_budget::{
     self, GLOBAL_THREADS, SESSION_DATA_BOUND, SESSION_UPPER_BOUND, ThreadKind,
@@ -17,33 +20,31 @@ use std::time::{Duration, Instant};
 /// 串行闸：本文件内所有起会话的测试互斥，避免计数互相污染。
 static SERIAL: Mutex<()> = Mutex::new(());
 
-/// 写一个应答 `get_state` 的假 pi（每行回 success，非 get_state 额外打事件）。
+/// 造一个应答 `get_state` 的假 pi（每行回 success，非 get_state 额外打事件）。
 ///
-/// 功能: 落盘可执行脚本并 chmod 755；
+/// 功能: 拷贝式假件（复制 exe + 旁挂 behavior.json）；
 /// 输入: tag — 临时目录名标记；
-/// 输出: 假 pi 脚本绝对路径
+/// 输出: 假 pi 可执行绝对路径
 fn write_stub(tag: &str) -> String {
     let dir = std::env::temp_dir().join(format!("pi-shell-budget-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("建临时目录");
-    let path = dir.join("fake-pi.sh");
-    let body = r#"#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-  cmd=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  if [ "$cmd" != "get_state" ]; then
-    printf '{"type":"agent_start"}\n'
-  fi
-  printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
-done
-"#;
-    std::fs::write(&path, body).expect("写假 pi");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
-    path.to_string_lossy().into_owned()
+    common::copy_fake(
+        &dir,
+        &format!("fake-pi{}", std::env::consts::EXE_SUFFIX),
+        serde_json::json!({
+            "mode": "echo",
+            "rules": [
+                {
+                    "when_types": ["get_state"],
+                    "reply": {"type":"response","id":"{{id}}","success":true,"data":{}}
+                },
+                {"emit": ["{\"type\":\"agent_start\"}"]}
+            ]
+        }),
+    )
+    .to_string_lossy()
+    .into_owned()
 }
 
 /// 轮询直到 `Session` 计数回到 `target`（线程回收是异步的，给有限上界）。

@@ -89,18 +89,20 @@ mod tests {
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 写一个可执行假编辑器脚本。
-    fn fake_editor(tag: &str, body: &str) -> String {
+    /// 造一个拷贝式假编辑器（复制 fake-pi 为 `ed(.exe)` + 旁挂 behavior.json）。
+    ///
+    /// 功能: 编辑器只拿单路径、无参数通道，故走拷贝式 spawn（design D2）；
+    /// 输入: tag — 目录名标记；behavior — 行为 JSON（edit 模式 + 退出码）；
+    /// 输出: 可执行路径（直接当编辑器命令用）
+    fn fake_editor(tag: &str, behavior: serde_json::Value) -> String {
         let dir = std::env::temp_dir().join(format!("fake-editor-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("ed.sh");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        path.to_string_lossy().to_string()
+        crate::test_util::copy_fake(
+            &dir,
+            &format!("ed{}", std::env::consts::EXE_SUFFIX),
+            behavior,
+        )
+        .to_string_lossy()
+        .to_string()
     }
 
     #[test]
@@ -138,17 +140,26 @@ mod tests {
     fn edit_success_replaces_content_and_cleans_tmp() {
         let _guard = test_lock();
         // 假编辑器：换行分隔追加一行后退出 0
-        let ed = fake_editor("ok", r#"printf '\nedited\n' >> "$1""#);
+        let ed = fake_editor(
+            "ok",
+            serde_json::json!({"mode": "edit", "edit_op": "append", "text": "\nedited"}),
+        );
         let out = edit_in_external(&ed, "original").expect("应成功");
         assert_eq!(out, "original\nedited", "读回并去末尾换行语义: {out:?}");
 
         // 末尾换行剥离（vim 保存的单个尾换行）
-        let ed2 = fake_editor("nl", r#"printf 'line1\nline2\n' > "$1""#);
+        let ed2 = fake_editor(
+            "nl",
+            serde_json::json!({"mode": "edit", "edit_op": "overwrite", "text": "line1\nline2\n"}),
+        );
         let out = edit_in_external(&ed2, "x").expect("应成功");
         assert_eq!(out, "line1\nline2", "仅去一个末尾换行");
 
         // BOM 剥离
-        let ed3 = fake_editor("bom", r#"printf '\357\273\277bommed' > "$1""#);
+        let ed3 = fake_editor(
+            "bom",
+            serde_json::json!({"mode": "edit", "edit_op": "bom", "text": "bommed"}),
+        );
         let out = edit_in_external(&ed3, "").expect("应成功");
         assert_eq!(out, "bommed", "去 BOM");
 
@@ -166,7 +177,7 @@ mod tests {
     fn edit_failure_keeps_prompt_and_reports_reason() {
         let _guard = test_lock();
         // 非零退出
-        let ed = fake_editor("fail", r#"exit 3"#);
+        let ed = fake_editor("fail", serde_json::json!({"mode": "edit", "exit": 3}));
         let err = edit_in_external(&ed, "keep me").expect_err("应失败");
         assert!(err.contains("exited with code 3"), "{err}");
         assert!(err.contains("prompt unchanged"), "{err}");
