@@ -180,6 +180,40 @@ fn drain_reads_stdin_without_replying() {
     assert_eq!(code, 0);
 }
 
+/// `--fake-linger-ms`：读到 stdin EOF 后拖住不退（优雅退出负控假件）。
+#[test]
+fn linger_ms_holds_process_after_stdin_eof() {
+    use std::time::{Duration, Instant};
+    let mut child = Command::new(bin())
+        .args(["--behavior", "echo", "--fake-linger-ms", "600"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("起 fake-pi");
+    child
+        .stdin
+        .take()
+        .expect("取 stdin")
+        .write_all(b"{\"id\":\"1\"}\n")
+        .expect("灌 stdin");
+    // 上面 take 出的 stdin 随 write_all 结束即 drop → EOF 已送达
+    let t0 = Instant::now();
+    // EOF 后 300ms 时必须还活着（linger 600ms 未到）
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "EOF 后 linger_ms 未到，进程不应退出"
+    );
+    let status = child.wait().expect("等退出");
+    assert!(status.success(), "linger 结束后应正常退出");
+    assert!(
+        t0.elapsed() >= Duration::from_millis(550),
+        "必须真的拖到 linger_ms 才退，实测 {:?}",
+        t0.elapsed()
+    );
+}
+
 /// emit：原文不补换行，`--fake-exit` 透传退出码。
 #[test]
 fn emit_prints_verbatim_text_and_honors_exit_code() {

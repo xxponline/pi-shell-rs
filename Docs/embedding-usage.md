@@ -116,6 +116,26 @@ host.deliver(&wait_id, body) -> Result     // 校验 → write-ahead → 注入 
 
 `Auto` 形态下组件不持有会话所有权、不注册退出钩子；会话生死归调用方。
 
+### 6.1 关闭会话：`RpcSession::quit`（优雅退出）
+
+会话生死归调用方，关闭走会话句柄的 `quit(force, timeout) -> QuitOutcome`：
+
+| 要点 | 契约 |
+|---|---|
+| `force = false` | 优雅链：abort（等 idle 确认）→ 关 stdin（pi 走 dispose + `session_shutdown` + 凭据 settle + 孤儿清理，rc=0）→ 等退出；超时兜底强杀 |
+| `force = true` | 等价既有 `shutdown()`，立即强杀（`timeout` 被忽略） |
+| 四态回执 | `ExitedGracefully`（自行退出）/ `KilledAfterTimeout`（超时已强杀）/ `Signaled`（零超时只发信号，退出未确认、宿主自行观察）/ `AlreadyExited`（调用时已无进程）——除 `Signaled` 外回执即"确定关闭"凭证，宿主无需再轮询 |
+| **阻塞责任** | `quit` 阻塞至退出或超时；**宿主必须在后台执行器/工作线程上调用**，本层不内部起线程（与控制面会话操作同款约定） |
+| 默认超时 | 5s（纯链路实测 <50ms；对齐上游 Windows ~5s 上限，覆盖秒级 `session_shutdown` 钩子） |
+| `timeout == ZERO` | 退化为"只发信号不等待"：abort + 关 stdin 入队后立即返回 `Signaled`（不阻塞、不强杀），供宿主自管等待节奏 |
+| 句柄销毁 | `Drop` 在优雅在途期间先等退出（短窗）再兑底 kill，不掐断在途 dispose；无优雅在途时与既有行为一致（立即强杀） |
+
+既有 `shutdown()` 保留，语义 = `quit(true, _)`，强杀路径行为不变。
+
+验证：`src/rpc` / `src/gpui_agent/actor.rs` 单测（正控 echo 读 EOF 即退、
+负控 `linger_ms` 超时强杀、`AlreadyExited` 幂等、Drop 分支）；行为契约见
+`openspec/specs/rpc-client` 与 `openspec/specs/gpui-agent-terminal`。
+
 ## 7. 线程预算
 
 本项目自行创建的线程**一律经 `pi_shell_rs::thread_budget::spawn` 起并计数**

@@ -11,10 +11,10 @@
 
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kameo::actor::{ActorRef, Spawn};
 use kameo::error::SendError;
@@ -22,7 +22,13 @@ use kameo::message::{Context, Message};
 use kameo::reply::DelegatedReply;
 use serde_json::Value;
 
-use crate::rpc::{ClientError, ClientEvent, CommandSender, ResponsePolicy, RpcClient};
+use crate::rpc::{ClientError, ClientEvent, CommandSender, QuitOutcome, ResponsePolicy, RpcClient};
+
+/// `Drop` 在优雅在途时的等待短窗上界（design D6）。
+///
+/// 与 `quit` 的剩余 timeout 取小后作为销毁时的退出等待上界；零超时
+/// （`Signaled`）形态的优雅截止期至少也给一个短窗，保证 dispose 有机会跑完。
+const DROP_GRACE_WINDOW: Duration = Duration::from_millis(500);
 
 /// 交互命令请求（spec: 核心薄层 RPC 路由——ask 形态）。
 #[derive(Debug, Clone)]
@@ -282,6 +288,10 @@ pub struct RpcSession {
     pub probe: Value,
     /// 存活观察口（design D3：三原子位，事件泵线程维护、任意线程同步读）。
     liveness: Liveness,
+    /// 优雅退出在途截止期（design D6）：`Some(deadline)` = 已发退出信号、
+    /// pi 正在优雅收尾（含 `Signaled` 返回后）；确认退出/强杀后清为 `None`。
+    /// `Drop` 据此决定先等退出还是直接强杀（写 Release / 读 Acquire 同三原子约定）。
+    graceful: Mutex<Option<Instant>>,
 }
 
 impl RpcSession {
@@ -387,6 +397,7 @@ impl RpcSession {
             events: Some(primary_rx),
             probe,
             liveness,
+            graceful: Mutex::new(None),
         })
     }
 
@@ -500,11 +511,55 @@ impl RpcSession {
     pub fn shutdown(&self) {
         self.client.shutdown();
     }
+
+    /// 请求退出（优雅链或强杀），阻塞至四态回执（spec: 会话句柄的优雅退出）。
+    ///
+    /// 功能: 转调 [`RpcClient::quit`] 并原样透传回执；`force=false` 时维护
+    ///   优雅在途截止期（design D6，供 `Drop` 决定先等还是强杀）——
+    ///   阻塞形态返回即已确认退出/已强杀则清位，`Signaled`（零超时只发信号）
+    ///   返回后保持在途；`force=true` 强杀完成即清位。
+    /// 输入: force — 是否强杀（true 忽略 timeout）；timeout — 优雅等待上界
+    ///   （ZERO = 只发信号不等待）。
+    /// 输出: [`QuitOutcome`] 四态回执；**阻塞**（`Signaled` 立即返回），
+    ///   宿主 MUST 在后台执行器/工作线程调用，本层不另起线程。
+    pub fn quit(&self, force: bool, timeout: Duration) -> QuitOutcome {
+        if force {
+            let outcome = self.client.quit(true, timeout);
+            // 强杀完成（或本就已退出），优雅在途状态随之结束。
+            *self.graceful.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return outcome;
+        }
+        // 优雅截止期：自信号发出起至少一个短窗（零超时形态 Drop 仍有完整短窗）。
+        let budget = timeout.max(DROP_GRACE_WINDOW);
+        *self.graceful.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Instant::now() + budget);
+        let outcome = self.client.quit(false, timeout);
+        if outcome != QuitOutcome::Signaled {
+            // 阻塞形态返回即已确认退出（或已兑底强杀）——在途状态结束。
+            *self.graceful.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        outcome
+    }
 }
 
 impl Drop for RpcSession {
     /// 会话句柄销毁即回收 pi 子进程（与显式 [`RpcSession::shutdown`] 幂等叠加）。
+    ///
+    /// 优雅在途（design D6）：先等退出通知（上界 = 短窗与优雅截止期剩余量
+    /// 取小），观察到退出则跳过强杀（不报断 pi 的 dispose）；等待内未退出
+    /// 才兑底强杀。优雅不在途时行为与既有逐字节一致（立即强杀）。
     fn drop(&mut self) {
+        let deadline = self
+            .graceful
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if self.client.wait_exit(remaining.min(DROP_GRACE_WINDOW)) {
+                return; // 优雅退出已完成：跳过 kill
+            }
+        }
         self.client.shutdown();
     }
 }
@@ -951,5 +1006,251 @@ mod tests {
             .output()
             .map(|o| o.status.success() && !o.stdout.is_empty())
             .unwrap_or(false)
+    }
+
+    /// 轮询等待 `Liveness::closed` 置位（shutdown 后子进程退出的观察口）。
+    ///
+    /// 功能: 每 20ms 读一次 closed 位直至置位或超时；
+    /// 输入: session — 被观察会话；bound — 等待上界；
+    /// 输出: true = 界内已 closed；false = 超时未置位。
+    fn wait_closed(session: &RpcSession, bound: Duration) -> bool {
+        let lv = session.liveness();
+        let deadline = Instant::now() + bound;
+        while Instant::now() < deadline {
+            if lv.closed() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        lv.closed()
+    }
+
+    /// 造一个带 pid 记录的 fake-pi 行为（拿 pid 文件供存活断言）。
+    ///
+    /// 功能: 在 behavior JSON 上叠加 `pid` 字段（启动时写自身 pid）；
+    /// 输入: name — 目录名；base — 基础行为；pid_file — pid 落盘路径；
+    /// 输出: 可执行路径字符串（拷贝式 spawn）。
+    fn write_script_with_pid(
+        name: &str,
+        base: serde_json::Value,
+        pid_file: &std::path::Path,
+    ) -> String {
+        let mut beh = base;
+        beh["pid"] = serde_json::Value::String(pid_file.to_string_lossy().into_owned());
+        write_script(name, beh)
+    }
+
+    /// 轮询等待 pid 消失（子进程被回收）。
+    ///
+    /// 功能: 每 50ms 探测进程存活直至消失或超时；
+    /// 输入: pid_file — fake-pi 启动时写的 pid 文件；bound — 等待上界；
+    /// 输出: true = 界内进程已消失；false = 超时仍存活。
+    fn wait_pid_gone(pid_file: &std::path::Path, bound: Duration) -> bool {
+        let pid = fs::read_to_string(pid_file)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if pid.is_empty() {
+            return false;
+        }
+        let deadline = Instant::now() + bound;
+        while Instant::now() < deadline {
+            if !process_alive(&pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        !process_alive(&pid)
+    }
+
+    /// task 3.1 四态回执之一：空闲会话 quit(false) → ExitedGracefully。
+    ///
+    /// 功能: 验证 spec「会话句柄的优雅退出」正控回执；
+    /// 输入: 无（echo 假件读 EOF 即退）；
+    /// 输出: 断言通过（回执 + 退出通知置位 + 二次 quit 幂等）。
+    #[test]
+    fn session_quit_graceful_returns_exited() {
+        let path = write_script("q-graceful", serde_json::json!({"mode": "echo"}));
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        assert_eq!(
+            session.quit(false, Duration::from_secs(5)),
+            QuitOutcome::ExitedGracefully,
+            "echo 读 EOF 即退应回 ExitedGracefully"
+        );
+        // 二次 quit 幂等：已退出 → AlreadyExited，不 panic 不重复发信号
+        assert_eq!(
+            session.quit(false, Duration::from_secs(1)),
+            QuitOutcome::AlreadyExited,
+            "二次 quit 应回 AlreadyExited"
+        );
+        let _ = fs::remove_dir_all(std::env::temp_dir().join(format!(
+            "gpui-actor-q-graceful-{}",
+            std::process::id()
+        )));
+    }
+
+    /// task 3.1 四态回执之一：零超时只发信号 → Signaled（立即返回、不强杀）。
+    ///
+    /// 功能: 验证 spec「零超时只发信号立即返回」；
+    /// 输入: 无（echo + linger 300ms 假件）；
+    /// 输出: 断言通过（回执、返回耗时短、进程未立即被杀、最终自行退出）。
+    #[test]
+    fn session_quit_zero_timeout_returns_signaled() {
+        let path = write_script(
+            "q-signaled",
+            serde_json::json!({"mode": "echo", "linger_ms": 300}),
+        );
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let t0 = Instant::now();
+        let outcome = session.quit(false, Duration::ZERO);
+        assert_eq!(outcome, QuitOutcome::Signaled, "零超时应回 Signaled");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "Signaled 必须立即返回，实测 {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            session.liveness().process_alive(),
+            "Signaled 不强杀，此刻进程应仍存活"
+        );
+        // 信号已送达：进程自行退出（linger 300ms 后）
+        assert!(
+            wait_closed(&session, Duration::from_secs(5)),
+            "CloseStdin 信号应送达，子进程自行退出"
+        );
+        let _ = fs::remove_dir_all(std::env::temp_dir().join(format!(
+            "gpui-actor-q-signaled-{}",
+            std::process::id()
+        )));
+    }
+
+    /// task 3.1 四态回执之一：超时未退 → 兑底强杀回 KilledAfterTimeout。
+    ///
+    /// 功能: 验证 spec「优雅超时以强杀收尾」；
+    /// 输入: 无（echo + linger 60s 假件，quit 超时 400ms）；
+    /// 输出: 断言通过（回执、子进程确实被回收、不无限期悬挂）。
+    #[test]
+    fn session_quit_timeout_force_kills_lingering_child() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-actor-q-timeout-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("建 pid 目录");
+        let pid_file = dir.join("pid.txt");
+        let path = write_script_with_pid(
+            "q-timeout",
+            serde_json::json!({"mode": "echo", "linger_ms": 60_000}),
+            &pid_file,
+        );
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let t0 = Instant::now();
+        let outcome = session.quit(false, Duration::from_millis(400));
+        assert_eq!(outcome, QuitOutcome::KilledAfterTimeout, "应超时强杀");
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "不得无限期悬挂，实测 {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            wait_pid_gone(&pid_file, Duration::from_secs(3)),
+            "强杀后子进程必须被回收（无僵尸）"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// task 3.1 四态回执之一：已退出会话 → AlreadyExited（幂等不 panic）。
+    ///
+    /// 功能: 验证 spec「已退出会话直接回执」；
+    /// 输入: 无（先 shutdown 等退出再 quit）；
+    /// 输出: 断言通过（回执）。
+    #[test]
+    fn session_quit_after_exit_returns_already_exited() {
+        let path = write_script("q-already", serde_json::json!({"mode": "echo"}));
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        session.shutdown();
+        assert!(wait_closed(&session, Duration::from_secs(5)), "shutdown 后应 closed");
+        assert_eq!(
+            session.quit(false, Duration::from_secs(5)),
+            QuitOutcome::AlreadyExited,
+            "已退出时应回 AlreadyExited"
+        );
+        let _ = fs::remove_dir_all(std::env::temp_dir().join(format!(
+            "gpui-actor-q-already-{}",
+            std::process::id()
+        )));
+    }
+
+    /// task 3.2 Drop 分支：优雅在途时销毁句柄先等短窗再兑底强杀（design D6）。
+    ///
+    /// 功能: 验证 spec「优雅在途期间销毁句柄不掐断退出」的兑底路径；
+    /// 输入: 无（quit(false, ZERO) → Signaled 后立即 drop，假件 linger 60s 不退）；
+    /// 输出: 断言通过——drop 耗时 ≥ 300ms（先等短窗而非立即杀）、
+    ///       ≤ 5s（不悬挂）、子进程最终被回收。
+    #[test]
+    fn drop_during_graceful_waits_window_then_force_kills() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-actor-drop-graceful-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("建 pid 目录");
+        let pid_file = dir.join("pid.txt");
+        let path = write_script_with_pid(
+            "drop-graceful",
+            serde_json::json!({"mode": "echo", "linger_ms": 60_000}),
+            &pid_file,
+        );
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        // 零超时只发信号：优雅在途（已关 stdin、pi 假件拖住不退）
+        assert_eq!(
+            session.quit(false, Duration::ZERO),
+            QuitOutcome::Signaled,
+            "应为 Signaled（优雅在途）"
+        );
+        let t0 = Instant::now();
+        drop(session);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "优雅在途时 Drop 必须先等短窗（design D6），不得立即杀，实测 {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "短窗等待后应兑底强杀，不得悬挂，实测 {elapsed:?}"
+        );
+        assert!(
+            wait_pid_gone(&pid_file, Duration::from_secs(3)),
+            "兑底强杀后子进程必须被回收"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// task 3.2 Drop 分支：无优雅在途时销毁即杀（既有行为不变）。
+    ///
+    /// 功能: 验证 spec「quit 未在途时的销毁保持既有强杀语义」；
+    /// 输入: 无（spawn 后不 quit 直接 drop，假件无 linger 但未收 EOF 不会自退）；
+    /// 输出: 断言通过——drop 立即返回（< 300ms，无短窗等待）且子进程被回收。
+    #[test]
+    fn drop_without_graceful_kills_immediately() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-actor-drop-plain-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("建 pid 目录");
+        let pid_file = dir.join("pid.txt");
+        let path =
+            write_script_with_pid("drop-plain", serde_json::json!({"mode": "echo"}), &pid_file);
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let t0 = Instant::now();
+        drop(session);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "无优雅在途时 Drop 应立即强杀（既有行为），不得等短窗，实测 {elapsed:?}"
+        );
+        assert!(
+            wait_pid_gone(&pid_file, Duration::from_secs(3)),
+            "强杀后子进程必须被回收"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

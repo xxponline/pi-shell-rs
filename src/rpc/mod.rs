@@ -9,6 +9,6 @@ pub use bridge::{
     ToolExecResult, ToolExecutor, ToolInjection, ToolSpec, error_response, manifest_response,
     result_response,
 };
-pub use client::{ClientError, ClientEvent, CommandSender, ResponsePolicy, RpcClient};
+pub use client::{ClientError, ClientEvent, CommandSender, QuitOutcome, ResponsePolicy, RpcClient};
 pub use jsonl::{Direction, OutgoingCommand, WireMessage};
 pub use process::{resolve_binary, StderrLine, Transport, TransportEvent};

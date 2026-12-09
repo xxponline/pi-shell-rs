@@ -125,6 +125,8 @@ struct Behavior {
     exec_args: Vec<String>,
     /// emit 模式打印前的全局延迟毫秒（`--fake-delay-ms`）。
     delay_ms: Option<u64>,
+    /// 读到 stdin EOF 后拖住不退的毫秒数（优雅退出负控：`--fake-linger-ms`）。
+    linger_ms: Option<u64>,
     /// `reverse` 模式攒批大小（`--fake-batch`，缺省 1）。
     batch: Option<usize>,
     /// 退出码（`--fake-exit`，emit/edit 用，缺省 0）。
@@ -246,6 +248,10 @@ fn parse_cli(args: &[String]) -> (Behavior, Vec<String>) {
                 i += 1;
                 beh.delay_ms = args.get(i).and_then(|v| v.parse().ok());
             }
+            "--fake-linger-ms" => {
+                i += 1;
+                beh.linger_ms = args.get(i).and_then(|v| v.parse().ok());
+            }
             "--fake-batch" => {
                 i += 1;
                 beh.batch = args.get(i).and_then(|v| v.parse().ok());
@@ -353,6 +359,9 @@ fn load_behavior(args: &[String]) -> Behavior {
     }
     if cli.delay_ms.is_some() {
         beh.delay_ms = cli.delay_ms;
+    }
+    if cli.linger_ms.is_some() {
+        beh.linger_ms = cli.linger_ms;
     }
     if cli.batch.is_some() {
         beh.batch = cli.batch;
@@ -533,16 +542,30 @@ fn run_replay(beh: &Behavior) -> i32 {
 
 /// `drain` 模式：只读 stdin 到 EOF，不应答（哑进程语义）。
 ///
-/// 输入: 无（读标准输入）
-/// 输出: 进程退出码（0）
-fn run_drain() -> i32 {
+/// 输入: beh — 行为（取 `linger_ms`）
+/// 输出: 进程退出码（0；配置了 `linger_ms` 则先拖住再退）
+fn run_drain(beh: &Behavior) -> i32 {
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let mut line = String::new();
     while reader.read_line(&mut line).unwrap_or(0) > 0 {
         line.clear();
     }
+    linger_on_eof(beh);
     0
+}
+
+/// 读到 stdin EOF 后按 `linger_ms` 拖住不退。
+///
+/// 功能: 优雅退出负控——EOF 已到但进程不退出，逼出调用方的超时强杀路径。
+/// 输入: beh — 行为；`linger_ms` 为 `None` 或 0 时立即返回。
+/// 输出: 无返回值；副作用为睡眠至多 `linger_ms` 毫秒。
+fn linger_on_eof(beh: &Behavior) {
+    if let Some(ms) = beh.linger_ms
+        && ms > 0
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
 }
 
 /// `emit` 模式：按规则/默认打印 stdout 原文后按 `exit` 退出。
@@ -644,6 +667,7 @@ fn run_rpc_loop(beh: &Behavior, argv: &str) -> i32 {
     if mode == Mode::Reverse && !pending.is_empty() {
         emit_batch(beh, &mut pending, &mut counter);
     }
+    linger_on_eof(beh);
     beh.exit.unwrap_or(0)
 }
 
@@ -729,7 +753,7 @@ fn run(args: &[String]) -> i32 {
     }
     match mode_of(&beh) {
         Mode::Replay => run_replay(&beh),
-        Mode::Drain => run_drain(),
+        Mode::Drain => run_drain(&beh),
         Mode::Emit => run_emit(&beh, &argv),
         Mode::Edit => run_edit(&beh, &positional),
         Mode::Exec => run_exec(&beh),

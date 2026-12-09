@@ -40,7 +40,8 @@ pub struct StderrLine {
 pub struct Transport {
     pub events: Receiver<TransportEvent>,
     pub stderr: Receiver<StderrLine>,
-    write_tx: Sender<String>,
+    /// 写端句柄；`None` = 已经 [`Transport::close_stdin`]（写端已关，`send_raw` 报错属预期）。
+    write_tx: Option<Sender<String>>,
     child: Child,
 }
 
@@ -221,7 +222,7 @@ impl Transport {
         Ok(Transport {
             events: event_rx,
             stderr: err_rx,
-            write_tx,
+            write_tx: Some(write_tx),
             child,
         })
     }
@@ -234,8 +235,48 @@ impl Transport {
     /// Send one pre-serialized JSON object line (no id injection).
     pub fn send_raw(&self, line: &str) -> std::io::Result<()> {
         self.write_tx
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("stdin closed"))?
             .send(line.to_string())
             .map_err(|_| std::io::Error::other("writer thread gone"))
+    }
+
+    /// 关闭子进程 stdin 写端（优雅退出第一步：管道 EOF）。
+    ///
+    /// 功能: 丢弃写端 `Sender` → writer 线程 `recv` 断开退出 → 其持有的
+    ///       `ChildStdin` 被 drop → 子进程 stdin 收到 EOF（pi 侧
+    ///       `onInputEnd → shutdown()` 优雅链的触发点）。幂等：重复调用无害。
+    /// 输入: `&mut self`；无其它参数。
+    /// 输出: 无返回值；副作用为 stdin 关闭与 writer 线程退出；此后
+    ///       [`Transport::send_raw`] 返回 Err 属预期（写端已不存在）。
+    pub fn close_stdin(&mut self) {
+        self.write_tx = None;
+    }
+
+    /// 有界等待子进程自行退出并回收（reap），超时未退则兜底强杀。
+    ///
+    /// 功能: 以 `try_wait` 每 5ms 轮询至多 `bound`；界内观察到退出即完成
+    ///       回收（无僵尸）；界内未退则 `kill + wait` 兜底。
+    /// 输入: `&mut self`；bound — 等待上界。
+    /// 输出: `Some(status)` = 子进程在界内自行退出（已回收）；
+    ///       `None` = 兜底强杀或 `wait` 失败（回收动作仍已尽力执行）。
+    pub fn reap(&mut self, bound: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + bound;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return None;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => {
+                    let _ = self.child.wait();
+                    return None;
+                }
+            }
+        }
     }
 
     /// Kill the child and best-effort reap it.
@@ -461,6 +502,71 @@ mod tests {
         );
         drop(transport);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `close_stdin` 关写端 → fake-pi echo 读到 stdin EOF 即退出（stdout 关闭）。
+    #[test]
+    fn close_stdin_delivers_eof_and_child_exits() {
+        let (bin, args) = fake_pi("close-stdin", serde_json::json!({"mode": "echo"}));
+        let mut transport = Transport::spawn_rpc(bin.to_str().unwrap(), &args).unwrap();
+        // 先确认进程活着（能收到对命令的应答）
+        transport
+            .send_raw(r#"{"id":"1","type":"get_state"}"#)
+            .expect("写端应可用");
+        let first = transport
+            .events
+            .recv_timeout(Duration::from_secs(5))
+            .expect("应收到应答");
+        assert!(matches!(first, TransportEvent::Message(_)));
+        // 关写端：此后 send_raw 报错属预期
+        transport.close_stdin();
+        assert!(
+            transport.send_raw("{}").is_err(),
+            "关写端后 send_raw 应报错"
+        );
+        // 子进程读到 EOF 即退出 → stdout 关闭
+        let mut saw_closed = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match transport.events.recv_timeout(Duration::from_millis(200)) {
+                Ok(TransportEvent::StdoutClosed) => {
+                    saw_closed = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        assert!(saw_closed, "close_stdin 后子进程应读 EOF 退出（stdout 关闭）");
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&args[1]).parent().unwrap());
+    }
+
+    /// 优雅退出后 `reap` 观察到退出码并完成回收（无僵尸）。
+    #[test]
+    fn reap_collects_gracefully_exited_child() {
+        let (bin, args) = fake_pi("reap", serde_json::json!({"mode": "echo"}));
+        let mut transport = Transport::spawn_rpc(bin.to_str().unwrap(), &args).unwrap();
+        transport.close_stdin();
+        // 等 stdout 关闭（子进程已自行退出）
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match transport.events.recv_timeout(Duration::from_millis(200)) {
+                Ok(TransportEvent::StdoutClosed) => break,
+                Ok(_) => {}
+                Err(_) if Instant::now() < deadline => {}
+                Err(_) => panic!("子进程应退出"),
+            }
+        }
+        let status = transport
+            .reap(Duration::from_secs(5))
+            .expect("界内自行退出应返回退出码");
+        assert!(status.success(), "echo 读 EOF 应以 0 退出，得到 {status:?}");
+        // 已回收：再次 try_wait 不挂起且仍为已退出
+        assert!(
+            transport.child.try_wait().unwrap().is_some(),
+            "子进程必须已被回收"
+        );
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&args[1]).parent().unwrap());
     }
 
     #[test]
