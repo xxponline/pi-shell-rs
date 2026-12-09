@@ -264,9 +264,10 @@ impl RpcClient {
     ///
     /// 功能: `force=true` ≡ [`RpcClient::shutdown`]（立即强杀回收，忽略 `timeout`）；
     ///   `force=false` 依次：发 abort 等 idle 确认（失败不中断，design 风险项）→
+    ///   发 `clear_queue` 清空 pi 内存队列（回执丢弃，失败不中断；design D2/D3）→
     ///   `CloseStdin`（管道 EOF → pi 优雅链）→ 等退出通知至 `timeout` →
     ///   超时兑底 `Shutdown`；`timeout == ZERO` 退化为"只发信号不等待"返回
-    ///   `Signaled`。入口已退出 → `AlreadyExited`（幂等）。
+    ///   `Signaled`。入口已退出 → `AlreadyExited`（幂等，不发清队）。
     /// 输入: force — 是否强杀；timeout — 优雅等待上界（force 下被忽略；
     ///   ZERO = 只发信号）。
     /// 输出: [`QuitOutcome`] 四态回执；**阻塞**，宿主必须在后台执行器/工作线程
@@ -290,18 +291,27 @@ impl RpcClient {
             remaining,
             ResponsePolicy::AcceptError,
         );
-        // ② 关 stdin 写端（与 abort 同管道 FIFO，abort 行先入队先写出）
+        // ② 清空 pi 内存队列（abort 后队列已休眠，此刻是"从未运行"的确定快照）。
+        //    回执直接丢弃——quit 不设接收者（design D2：想救内容的宿主须预清）。
+        //    best-effort：超时/transport 错不中断退出（与 abort 同待遇，design D3）。
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let _ = self.send_command(
+            serde_json::json!({"type": "clear_queue"}),
+            remaining,
+            ResponsePolicy::AcceptError,
+        );
+        // ③ 关 stdin 写端（与 abort/clear_queue 同管道 FIFO，前两行先入队先写出）
         let _ = self.to_pump.send(PumpMessage::CloseStdin);
         if timeout.is_zero() {
             // 退化形态：只发信号不等待、不强杀（spec: 零超时只发信号）
             return QuitOutcome::Signaled;
         }
-        // ③ 等退出通知
+        // ④ 等退出通知
         let remaining = deadline.saturating_duration_since(Instant::now());
         if self.exit.wait(remaining) {
             return QuitOutcome::ExitedGracefully;
         }
-        // ④ 超时兜底强杀
+        // ⑤ 超时兜底强杀
         let _ = self.to_pump.send(PumpMessage::Shutdown);
         let _ = self.exit.wait(FORCE_KILL_WAIT);
         QuitOutcome::KilledAfterTimeout
@@ -805,6 +815,227 @@ mod tests {
             QuitOutcome::AlreadyExited,
             "已退出时 quit 应直接回 AlreadyExited"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 建一个本次测试专用的入站日志路径（避免多测试共用文件）。
+    ///
+    /// 输入: tag — 文件名标记；输出: 临时目录下的唯一 `.log` 路径
+    fn temp_log(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "rpc-quit-{tag}-{}-{}.log",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ))
+    }
+
+    /// 从日志里取某命令 `type` 首次出现的字节偏移。
+    ///
+    /// 输入: logged — 日志全文；ty — 命令 `type` 值
+    /// 输出: `Some(偏移)`；未出现返回 `None`
+    fn logged_offset(logged: &str, ty: &str) -> Option<usize> {
+        logged.find(&format!("\"type\":\"{ty}\""))
+    }
+
+    /// 退出前队列被清空（task 1.1）：`quit(false)` 在 abort 与关 stdin 之间发
+    /// `clear_queue`，回执内容被丢弃、pi 广播 `queue_update(空)` 终局事件。
+    #[test]
+    fn quit_clears_queue_before_eof() {
+        let log = temp_log("clear");
+        let (path, args, dir) = fake_pi(
+            "quit-clear-queue",
+            serde_json::json!({
+                "mode": "echo",
+                "log": log.to_str().unwrap(),
+                "rules": [{
+                    "when_types": ["clear_queue"],
+                    // 先宣告队列已空，再回带旧内容的应答（库应把内容丢掉）
+                    "emit": ["{\"type\":\"queue_update\",\"steering\":[],\"followUp\":[]}"],
+                    "reply": {
+                        "type": "response",
+                        "id": "{{id}}",
+                        "success": true,
+                        "data": {"steering": ["queued-a"], "followUp": ["queued-b"]}
+                    }
+                }]
+            }),
+        );
+        let client = RpcClient::spawn(&path, &args).unwrap();
+        let outcome = client.quit(false, Duration::from_secs(5));
+        assert_eq!(
+            outcome,
+            QuitOutcome::ExitedGracefully,
+            "清队后仍应优雅退出"
+        );
+        // 终局事件：queue_update(空) 先于 Closed（退出前队列状态确定为已清空）
+        let mut saw_clear_update = false;
+        let mut saw_closed = false;
+        while let Ok(ev) = client.events().recv_timeout(Duration::from_millis(300)) {
+            match ev {
+                ClientEvent::Event(v) => {
+                    let is_update =
+                        v.get("type").and_then(|t| t.as_str()) == Some("queue_update");
+                    let empty = |key: &str| {
+                        v.get(key)
+                            .and_then(|a| a.as_array())
+                            .is_some_and(|a| a.is_empty())
+                    };
+                    if is_update && empty("steering") && empty("followUp") {
+                        saw_clear_update = true;
+                    }
+                }
+                ClientEvent::Closed => {
+                    saw_closed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_clear_update, "应收到 queue_update(空) 终局事件");
+        assert!(saw_closed, "事件流应以 Closed 收尾");
+        // 顺序约束：abort 行先于 clear_queue 行，且两行都在 EOF 之前
+        // （fake-pi 读到 EOF 即停读，能进日志就证明早于关写端）
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        let abort_at = logged_offset(&logged, "abort")
+            .unwrap_or_else(|| panic!("日志应含 abort，实际: {logged:?}"));
+        let clear_at = logged_offset(&logged, "clear_queue")
+            .unwrap_or_else(|| panic!("日志应含 clear_queue，实际: {logged:?}"));
+        assert!(
+            abort_at < clear_at,
+            "abort 必须先于 clear_queue，日志: {logged:?}"
+        );
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 零超时三令入队（task 1.2）：`quit(false, ZERO)` 仍按 abort → clear_queue
+    /// 顺序写出后立即返 `Signaled`，不等回执、不强杀，子进程自行退出。
+    #[test]
+    fn quit_zero_enqueues_abort_clear_and_close() {
+        let log = temp_log("zero-clear");
+        let (path, args, dir) = fake_pi(
+            "quit-zero-clear",
+            serde_json::json!({
+                "mode": "echo",
+                "linger_ms": 200,
+                "log": log.to_str().unwrap()
+            }),
+        );
+        let client = RpcClient::spawn(&path, &args).unwrap();
+        let t0 = Instant::now();
+        let outcome = client.quit(false, Duration::ZERO);
+        assert_eq!(outcome, QuitOutcome::Signaled, "零超时应回 Signaled");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "Signaled 必须立即返回，实测 {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            client.wait_exit(Duration::from_secs(5)),
+            "三令入队后子进程应自行退出"
+        );
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        let abort_at = logged_offset(&logged, "abort")
+            .unwrap_or_else(|| panic!("零超时也要入队 abort，实际: {logged:?}"));
+        let clear_at = logged_offset(&logged, "clear_queue")
+            .unwrap_or_else(|| panic!("零超时也要入队 clear_queue，实际: {logged:?}"));
+        assert!(
+            abort_at < clear_at,
+            "abort 必须先于 clear_queue，日志: {logged:?}"
+        );
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 路径门控之一（task 1.3）：`force=true` 强杀路径不发清队。
+    #[test]
+    fn quit_force_does_not_clear_queue() {
+        let log = temp_log("force-clear");
+        let (path, args, dir) = fake_pi(
+            "quit-force-clear",
+            serde_json::json!({
+                "mode": "echo",
+                "linger_ms": 60_000,
+                "log": log.to_str().unwrap()
+            }),
+        );
+        let client = RpcClient::spawn(&path, &args).unwrap();
+        assert_eq!(
+            client.quit(true, Duration::from_secs(60)),
+            QuitOutcome::KilledAfterTimeout
+        );
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            logged_offset(&logged, "clear_queue").is_none(),
+            "force 路径不得发清队，日志: {logged:?}"
+        );
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 路径门控之二（task 1.3）：`AlreadyExited` 幂等回执不发清队。
+    #[test]
+    fn quit_already_exited_does_not_clear_queue() {
+        let log = temp_log("already-clear");
+        let (path, args, dir) = fake_pi(
+            "quit-already-clear",
+            serde_json::json!({"mode": "echo", "log": log.to_str().unwrap()}),
+        );
+        let client = RpcClient::spawn(&path, &args).unwrap();
+        client.shutdown();
+        assert!(client.wait_exit(Duration::from_secs(5)));
+        assert_eq!(
+            client.quit(false, Duration::from_secs(5)),
+            QuitOutcome::AlreadyExited
+        );
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            logged_offset(&logged, "clear_queue").is_none(),
+            "已退出路径不得发清队，日志: {logged:?}"
+        );
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 清队失败不中断退出（task 1.4）：`clear_queue` 无应答（silent）时 quit 仍在
+    /// 预算量级内收尾并回收子进程，不中止、不悬挂。
+    #[test]
+    fn quit_clear_failure_does_not_interrupt() {
+        let log = temp_log("clear-fail");
+        let (path, args, dir) = fake_pi(
+            "quit-clear-fail",
+            serde_json::json!({
+                "mode": "echo",
+                "log": log.to_str().unwrap(),
+                "rules": [{"when_types": ["clear_queue"], "silent": true}]
+            }),
+        );
+        let client = RpcClient::spawn(&path, &args).unwrap();
+        let t0 = Instant::now();
+        let outcome = client.quit(false, Duration::from_millis(400));
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "不得无限期悬挂（清队已超时），实测 {:?}",
+            t0.elapsed()
+        );
+        // 进入时有活进程，因此只可能是"自行退出"或"超时强杀"两态之一
+        assert!(
+            matches!(
+                outcome,
+                QuitOutcome::ExitedGracefully | QuitOutcome::KilledAfterTimeout
+            ),
+            "清队失败不得改判回执，实际 {outcome:?}"
+        );
+        assert!(
+            client.wait_exit(Duration::from_secs(5)),
+            "失败后仍需关 stdin 并回收子进程"
+        );
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            logged_offset(&logged, "clear_queue").is_some(),
+            "清队命令确实已发出，日志: {logged:?}"
+        );
+        let _ = std::fs::remove_file(&log);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

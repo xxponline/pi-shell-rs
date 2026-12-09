@@ -142,9 +142,13 @@ get isIdle()      { return !this._isAgentRunActive && !this.isCompacting }
    （`model thinkingLevel isStreaming isCompacting steeringMode followUpMode
    sessionFile sessionId sessionName autoCompactionEnabled messageCount
    pendingMessageCount`）——**没有 `isIdle`，但可以精确推导**。
-3. **`abort()` 不调 `clearQueue()`**。队列里的后续 prompt 不会被 abort 清掉，
-   abort 到 idle 后下一条可能立刻开跑（宿主侧需另发 `clear_queue`，或把
-   `pendingMessageCount` 纳入判据，见 §6）。
+3. **`abort()` 不调 `clearQueue()`**。队列里的后续 prompt 不会被 abort 清掉。
+   但 abort 置位 `_agentRunAbortRequested` 后 run loop 直接退出（`agent-session.ts`
+   `while (!flag)` 及各 return 点），队列**进入休眠：没有消费者、也无常规自动
+   重启路径**（只剩 settle 窗口并发 prompt / 扩展 handler 两个需宿主配合的
+   边角）——即 abort 本身不会把队列跑起来。真正让队列静默蒸发的是**进程死亡**：
+   队列只在内存、入队零持久化。`quit(false)` 因此**内含 `clear_queue`**
+   （内容丢弃，见 §3 D5），宿主侧预清队由"安全必需"降为"回收必需"。
 
 ### 2.5 本仓：唯一缺口就是 stdin / child 是私有的
 
@@ -205,13 +209,18 @@ enum PumpMessage { Command(Waiter), Raw(String), Shutdown }   // 只有三臂
 不走 `checkShutdownRequested` 的 idle 门）。所以"优雅退必从 idle 起"是这条
 路径的**安全不变量**，不应外包给每个调用方守纪律。
 
-**决定**: `quit(false)` = `abort`（等 idle）→ 关 stdin → 等退出 → 超时兜底
-`force`。idle 会话上 `abort` 是立即返回的 no-op，无代价。
+**决定**: `quit(false)` = `abort`（等 idle）→ `clear_queue`（清空队列，回执
+丢弃，失败不中断）→ 关 stdin → 等退出 → 超时兜底 `force`。idle 会话上
+`abort` 是立即返回的 no-op，无代价。
 
 > 取舍记录：宿主的交互流程（先弹框征求"是否强行中断"）**不受影响** —— 宿主
 > 用 `get_state` 判 idle 决定弹不弹框，用户确认后**一个** `quit(false)` 调用
 > 完成全部机制。abort 因此**不需要**单独暴露 API（宿主也可走现成的
 > `command_sender().send_command({"type":"abort"}, …)` 自行中断）。
+>
+> 队列清理的位置（abort 之后）取自"停止后清点"语义：abort 确认 idle 后队列
+> 已休眠（§2.4 第 3 条），此刻抓到的是"从未运行的全部"的确定快照；与本仓
+> TUI 的 esc 先例同序（先 abort 再 `clear_queue`）。
 
 ### D2 · 阻塞 + 超时 + 结果回执
 
@@ -259,14 +268,32 @@ impl Drop for RpcSession { fn drop(&mut self) { self.client.shutdown(); } }  // 
 force 路径行为**一个字不变**——依赖方 spec 里 "Closing SHALL immediately shut
 down" 在强杀分支继续成立，不需要为强杀路径开 delta。
 
+### D5 · `quit(false)` 内含 `clear_queue` —— 内容丢弃，回收归宿主
+
+pi 队列只在内存（入队零持久化），进程死亡即静默蒸发，UI 的排队条计数会停在
+旧值直到 `Closed`。退出语义应当"不留残余"，所以清队是 `quit(false)` 的一部分：
+
+- **顺序**：abort → `clear_queue` → 关 stdin（清队命令与 abort 同管道 FIFO，
+  泵单线程顺序消费保证清队行先于 EOF 写出）。
+- **无接收者**：回执直接丢弃，`QuitOutcome` 保持四态、不携带 cleared 内容。
+  **代价明记**：内容仍会丢——想救内容的宿主必须**预先**自行 `clear_queue`
+  （该职责从"安全必需"降级为"回收必需"，不消失）。
+- **best-effort**：清队超时或 transport 错不中断 quit（与 abort 同待遇）；
+  内容本就要丢，清队是收尾而非闸门。
+- **路径门控**：`force=true`（SIGKILL，队列随进程死且收不到 `queue_update`）
+  与 `AlreadyExited` 不发清队；`timeout == ZERO` 形态三令按序入队后立即返回
+  `Signaled`。
+- **附带效果**：pi 广播 `queue_update`（空数组），退出前队列状态有了明确的
+  终局宣告。
+
 ---
 
 ## 4. 接口草案
 
 ```rust
 impl RpcSession {
-    /// 请求退出。`force = false` 走优雅链（abort → 关 stdin → 等退出），
-    /// `force = true` 等价现有 `shutdown()`（立即 SIGKILL）。
+    /// 请求退出。`force = false` 走优雅链（abort → clear_queue → 关 stdin →
+    /// 等退出），`force = true` 等价现有 `shutdown()`（立即 SIGKILL）。
     /// 阻塞至退出或 `timeout` 耗尽；必须在后台线程/执行器上调用。
     pub fn quit(&self, force: bool, timeout: Duration) -> QuitOutcome;
 
@@ -287,14 +314,15 @@ impl RpcSession {
 |---|---|---|
 | 泵消息 | `src/rpc/client.rs` | `PumpMessage` 加一臂 `CloseStdin` |
 | 传输 | `src/rpc/process.rs` | `Transport::close_stdin(&mut self)` — drop `write_tx`；`send_raw` 此后返回错误属预期；`Transport::reap(bound)` — 有界 `try_wait` 收尸，未退兜底 kill |
-| 客户端 | `src/rpc/client.rs` | `RpcClient::quit(force, timeout)` — abort → `CloseStdin` → 等**退出通知**（`Condvar`，与 events 解耦）/超时 → `Shutdown` 兜底；`wait_exit` / `exit_observed` |
+| 客户端 | `src/rpc/client.rs` | `RpcClient::quit(force, timeout)` — abort → `clear_queue`（回执丢弃、失败不中断，§3 D5）→ `CloseStdin` → 等**退出通知**（`Condvar`，与 events 解耦）/超时 → `Shutdown` 兜底；`wait_exit` / `exit_observed` |
 | 会话 | `src/gpui_agent/actor.rs` | `RpcSession::quit` 转调；`Drop` 按 D3 分支 |
 | 常量 | — | 优雅等待默认超时 **5s**（§7 实测定：纯链路 <50ms，对齐上游 Windows ~5s 上限覆盖秒级钩子） |
 
 **顺序约束**：`CloseStdin` 必须排在 `Command` 队列之后（否则同一管道里
 "先关写端、后到的命令行写不进去"）。泵是单线程顺序消费 `from_caller`，按
 到达序处理天然满足，但**宿主侧**必须保证 abort 的响应已收到再发 quit ——
-D1 把 abort 收进 `quit(false)` 内部，正是为了让这个顺序由库保证。
+D1 把 abort 收进 `quit(false)` 内部，正是为了让这个顺序由库保证；清队同理
+（§3 D5），库内插在 abort 与关写端之间。
 
 **测试缝**：现有 `write_script` / `Transport::spawn_rpc` 假 pi 脚本可直接复用
 （脚本读到 stdin EOF 即退出，即可断言 `ExitedGracefully`）；负控已新增
@@ -316,10 +344,15 @@ fake-pi `linger_ms` 行为（读到 EOF 后拖住不退），断言 `KilledAfter
   │                   "正在执行, 是否强行中断?"           │
   │                   ├ 取消 → 不关                      │
   │                   └ 确定 ↓                           │
-  ├─③ 另发 clear_queue (或把 pendingMessageCount==0      │
-  │     纳入①的判据) —— abort 不清队列, 见 §2.4 第 3 条   │
+  ├─③ 预清队列（**回收职责，非安全必需**）────────────────┤
+  │     · 不预清也能退出：quit(false) 内部已含 clear_queue │
+  │       （§3 D5）,队列会自动清空,但内容直接丢弃         │
+  │     · 想把排队消息还给用户,必须在此步自行 clear_queue   │
+  │       并把回执 {steering, followUp} 回填输入框          │
+  │     · 或把 pendingMessageCount==0 纳入①的判据(§2.4 3.)  │
   │                                                       │
   ├─④ session.quit(false, N) ─► QuitOutcome ─────────────┤
+  │     (内部序列: abort → clear_queue[丢弃] → 关 stdin)   │
   │     ├ ExitedGracefully ──────────────────────────────┤
   │     ├ KilledAfterTimeout (记日志, 兜底已达) ──────────┤
   │     └ AlreadyExited ─────────────────────────────────┤
