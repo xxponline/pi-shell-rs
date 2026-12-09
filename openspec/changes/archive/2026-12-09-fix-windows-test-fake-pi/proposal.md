@@ -31,8 +31,12 @@ Windows 上 `cargo test` 双列（默认 / `gpui-support`）合计 119/215 个
   （`mod.rs:10080`），改为平台无关的绝对路径断言。
 - **双列验收恢复全绿**：Windows 上 `cargo test` 与
   `cargo test --features gpui-support` 失败数归零，clippy 双列零告警。
-- 不含产品行为变更（故 `skip_specs: true`——无 spec 级行为变化）；
-  不动 `rpc` 生产代码的 spawn 语义。
+- 产品行为变更**仅一处，且是既有 spec 的实现对齐**（迁移后才暴露）：cmd-c
+  窗口选区复制分支提到焦点闸门之前——spec `gpui-agent-terminal`「输出区
+  可选中可复制 · 跨条目选区」未给复制加焦点前置条件，而 Windows 上拖选
+  起点落在消息文本时点击会挪走输入焦点，原实现下选区在手却复制不了；
+  选区为空仍放行，其它键路不变，不改任何 spec 条文（故 `skip_specs: true`
+  仍成立）；不动 `rpc` 生产代码的 spawn 语义。
 
 ## Capabilities
 

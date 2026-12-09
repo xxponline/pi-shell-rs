@@ -115,6 +115,35 @@ spawn 的路径），调用点仅在需要传行为参数时改。`mod.rs:10080`
 `cargo test` 对应模块绿后再进下一批；全部完成后双列全量验收。
 回滚即 revert——测试基础设施无数据/协议迁移。
 
+另有一处**跨界回收**：`fix-resume-list-cwd-scope` 3.2 在
+`gpui_agent/terminal.rs` 的 `session_cwd_injection_stores_normalized_anchor`
+上留了 `#[cfg_attr(windows, ignore)]`（假 pi 为 .sh 时 Windows 无法
+spawn）。它依赖 `gpui write_stub` 迁移，故随 3.1 同批删除，不计入
+14 处构造点；删除动作与核验分别在 tasks 3.1 / 4.2。
+
+## 实现期修订（D4 开放集落地记录）
+
+- **新增 `exec` 模式**：`embed` 的 bun 假件原本要 `#!/bin/sh` 包一层
+  `exec bun fake-pi.ts <manifest>`（pi 固定传 `--mode rpc`，bun 脚本解析
+  不了），改为 `mode: exec` + `program`/`exec_args`（固定参数、不透传），
+  实现后全仓零 shell 残留。
+- **新增 `--fake-stderr`**：`stderr_is_separate_from_stdout` 要往 stderr 写
+  一行（原脚本 `>&2`），emit/replay 启动时打一段 stderr 原文。
+- **规则字段 `silent` / `text` / `when_argv`**：`reply: Option<Value>` 无法
+  表达“显式不回”（serde 把 JSON null 解成 `None`），故用 `silent: true`；
+  emit 模式的 stdout 原文用 `text`（与 RPC 事件行 `emit` 区分）；`when_argv`
+  支撑 clipboard 按参数分支（原 `$1`/`$*` case）。
+- **D3 双轨补充**：`src/bin/probe/scenario.rs` 的测试在 bin target 里，编译
+  lib 时 `cfg(test)` 关闭、拿不到 `test_util`，按 design 既定的“重复 ~15 行
+  可接受”自带一份同构 helper。
+- **`--fake-dump` 拆成两个旗标**：`--fake-dump`（argv 逐行 + 桥环境，embed
+  argv 断言）与 `--fake-dump-env`（仅桥环境，`spawn_with_injects_child_env`
+  断言单行 `ADDR|TOKEN`）格式不同，合一个会破坏既有断言。
+- **迁移暴露的既有 spec 缺口**：跨条目拖选复制在 Windows 上拿不到剪贴板
+  （拖选挪走输入焦点 + cmd-c 分支被焦点闸门拦住），按既有 spec「跨条目
+  选区」把该分支提到闸门之前——详见 tasks「范围外发现」与 proposal
+  What Changes。
+
 ## Open Questions
 
 （无——bin target、行为接口、定位方案、模式表均已定案；
