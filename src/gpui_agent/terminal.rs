@@ -406,6 +406,19 @@ impl SinkMode {
     }
 }
 
+/// 组件向宿主抛出的对外事件（design D4：宿主形态退出意图回抛）。
+///
+/// 宿主经 `cx.subscribe(&terminal, |_, _, event: &Event, _| ...)` 观察；
+/// 接管形态不产生该事件（仍按 `window.remove_window()` 关窗即退，行为逐字不变）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    /// 用户请求退出——`/quit`、500ms 内双击 ctrl+c、空输入 ctrl+d 三条路径。
+    ///
+    /// 宿主形态下组件不移除宿主窗口、不关闭会话、不回收 pi，把处置权交宿主；
+    /// 同一退出动作至多产生一次（边沿判定，design D4）。
+    QuitIntent,
+}
+
 /// GPUIAgentTerminal：独立窗口/宿主内嵌的 Agent 终端组件。
 ///
 /// 两条构造路径（design D4）：`new()` 按值接管会话（关窗或 app 退出时
@@ -534,6 +547,8 @@ impl TerminalState {
         &self.app.state
     }
 }
+
+impl EventEmitter<Event> for GPUIAgentTerminal {}
 
 impl GPUIAgentTerminal {
     /// 创建组件、接管主事件订阅并启动归约泵，注册 app 退出钩子（自动泵形态）。
@@ -769,6 +784,10 @@ impl GPUIAgentTerminal {
         // 补全打开接管导航键、空闲仅语义键（enter/esc/ctrl+c），其余编辑键
         // 放行给内建 Textarea；Root 键位绑定先于元素监听，拦截层仍是
         // 唯一稳定入口。
+        // 形态判别（design D4）：单一真值即 `build` 的 `session` 槽位（接管形态
+        // Some / 宿主形态 None，与“宿主形态不注册退出钩子”同源），构造时
+        // 捕成 bool 进拦截闭包（`session` 本身随后 move 进结构体）。
+        let host_form = session.is_none();
         let intercept_focus = focus.clone();
         let intercept_entity = cx.weak_entity();
         let interceptor = cx.intercept_keystrokes(move |ev, window, cx| {
@@ -848,13 +867,21 @@ impl GPUIAgentTerminal {
                     // 先同步镜像：Change 订阅投递可能延迟到 flush，语义键
                     //（提交/清空/回填）不能依赖它（task 4.3 桥接时序）。
                     term.sync_editor_from_textarea(cx);
+                    // 退出意图（design D4）：按构造形态分叉，并按**边沿**判定。
+                    // 共享层退出标志只置不清（全仓无复位点），直读电平会让已置位
+                    // 的标志在后续任何 `ToApp` 键上重复触发意图/关窗。
+                    let was_quit = term.state.app.should_quit;
                     term.handle_keystroke(&keystroke);
                     // 语义动作后回写（命令清空/队列回填/补全应用 → 编辑器）。
                     term.push_editor_to_textarea(window, cx);
-                    // 双击 ctrl+c / 双击 Esc 等语义置退出标志 → 关窗
-                    // （关窗即退由 QuitMode::LastWindowClosed 接管）。
-                    if term.state.app.should_quit {
-                        window.remove_window();
+                    if term.state.app.should_quit && !was_quit {
+                        if host_form {
+                            // 宿主形态：窗口与会话归宿主 → 只回抛意图（帧末派发）。
+                            cx.emit(Event::QuitIntent);
+                        } else {
+                            // 接管形态：关窗即退（QuitMode::LastWindowClosed 接管）。
+                            window.remove_window();
+                        }
                     }
                     cx.stop_propagation();
                     cx.notify();
@@ -1732,6 +1759,10 @@ fn route_keystroke_inner(completion_open: bool, ks: &Keystroke) -> Route {
         "enter" if !shift => Route::ToApp, // shift+enter = 换行（编辑器自理）
         "escape" => Route::ToApp,          // 菜单关闭 / 流式中断 / 空闲无操作
         "c" if ctrl => Route::ToApp,       // ctrl+c 清空
+        // ctrl+d 双义（与 TUI `key_intent` 同源）：空输入 = 退出、非空 = 删字符——
+        // 两义都在共享层，故必须进 ToApp；若放行给编辑器，宿主/接管形态的
+        // “空输入 ctrl+d 退出”这条退出路径就永远不会触发（spec: 退出意图三径）。
+        "d" if ctrl && !shift => Route::ToApp,
         // 打开键（task 6.3）：镜像 `app::key_intent` —— ctrl+l → model、
         // alt+t → thinking（不门控菜单状态，与 TUI 意图分发同层）。
         "l" if ctrl && !shift => Route::ToApp,
@@ -3227,8 +3258,8 @@ mod tests {
     //! 显式导入、不用 glob —— 避免 `gpui_kit::*` 把 `#[test]` 宏遮蔽掉
     //! （宿主仓 terminal/mod.rs 同款教训：遮蔽后宏生成的 `#[test]` 递归展开）。
     use super::{
-        Color, GPUIAgentTerminal, INPUT_WAIT_PLACEHOLDER, Keystroke, Modifiers, Route, ScrollDelta,
-        SinkMode, TerminalState, UiEvent, drain_pending, grid_metrics, grid_size, point,
+        Color, Event, GPUIAgentTerminal, INPUT_WAIT_PLACEHOLDER, Keystroke, Modifiers, Route,
+        ScrollDelta, SinkMode, TerminalState, UiEvent, drain_pending, grid_metrics, grid_size, point,
         route_keystroke, wait_box_from_recovered,
     };
     use crate::gpui_agent::actor::RpcSession;
@@ -3238,7 +3269,7 @@ mod tests {
     use gpui_kit::component::text::TextView;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
-        AppContext, Bounds, Context, ElementId, IntoElement, ParentElement, Pixels, Point, Render,
+        App, AppContext, Bounds, Context, ElementId, IntoElement, ParentElement, Pixels, Point, Render,
         Size, Styled, TestAppContext, Window, WindowBounds, WindowOptions, div, px, size,
     };
     use std::fs;
@@ -3504,6 +3535,11 @@ mod tests {
         );
         assert_eq!(
             route_keystroke(false, false, false, &k("c", true, false, false)),
+            Route::ToApp
+        );
+        // ctrl+d 双义（空输入退出 / 非空删字符）均在共享层，故进 App。
+        assert_eq!(
+            route_keystroke(false, false, false, &k("d", true, false, false)),
             Route::ToApp
         );
         assert_eq!(
@@ -7663,6 +7699,199 @@ mod tests {
         let msg = msg_texts(cx, handle);
         assert!(msg.contains("pong"), "from_parts 归约后消息区应含回复: {msg:?}");
         assert!(msg.contains("You:"), "消息区应含用户条目: {msg:?}");
+    }
+
+    /// 宿主形态退出意图可观察（task 2.1；spec: 宿主形态的退出意图）。
+    ///
+    /// 功能: 构造宿主形态组件、以 `App::subscribe` 注册实体事件观察者，直接
+    ///       emit 一次 `QuitIntent`，断言观察者恰好收到一次（`EventEmitter`
+    ///       接线成立；task 2.2 的触发路径复用同一出口）；
+    /// 输入: 无（write_stub fake pi）；
+    /// 输出: 断言通过（收到 1 次、窗口仍在、会话进程仍存活）。
+    #[gpui_kit::test]
+    fn quit_intent_event_is_observable(cx: &mut TestAppContext) {
+        let path = write_stub("quit-intent-wire");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (handle, term) = open_from_parts(cx, &session);
+
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let sink = seen.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&term, move |_emitter, _event: &Event, _cx| {
+                sink.set(sink.get() + 1);
+            })
+        });
+
+        cx.update(|cx| {
+            term.update(cx, |_, cx| cx.emit(Event::QuitIntent));
+        });
+        cx.run_until_parked();
+        assert_eq!(seen.get(), 1, "观察者应收到一次 QuitIntent");
+
+        // emit 本身无副作用：窗口在场、会话进程仍存活。
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("渲染应成功");
+        assert!(
+            session.liveness().process_alive(),
+            "意图可观察不得关会话"
+        );
+        session.shutdown();
+    }
+
+    /// 宿主形态三条退出路径各恰好一次意图、窗口不移除（task 2.2）。
+    ///
+    /// 功能: `/quit`、500ms 内双击 ctrl+c、空输入 ctrl+d 三径分别驱动宿主形态
+    ///       组件，断言每径观察者各收到 1 个 `QuitIntent`、宿主窗口数不变；
+    /// 输入: 无（write_stub fake pi；三径各建一份会话/窗口/组件）；
+    /// 输出: 断言通过（意图恰好一次；组件未调用 `remove_window`）。
+    #[gpui_kit::test]
+    fn host_form_quit_paths_emit_single_intent(cx: &mut TestAppContext) {
+        // 三条退出路径的驱动函数（`(名字, 驱动)`；窗/上下文由调用方给）。
+        type Drive = fn(&mut Window, &mut App);
+        let paths: [(&str, Drive); 3] = [
+            ("slash", |window, cx| {
+                window.input("/quit", cx);
+                window.press("enter", cx);
+            }),
+            ("ctrl-c", |window, cx| {
+                window.press("ctrl-c", cx);
+                window.press("ctrl-c", cx); // 500ms 内双击 = 退出
+            }),
+            ("ctrl-d", |window, cx| {
+                window.press("ctrl-d", cx); // 空输入 ctrl+d = 退出
+            }),
+        ];
+        for (name, drive) in paths {
+            let path = write_stub(&format!("quit-host-{name}"));
+            let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+            let (handle, term) = open_from_parts(cx, &session);
+            let seen = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            let sink = seen.clone();
+            let _sub = cx.update(|cx| {
+                cx.subscribe(&term, move |_, _event: &Event, _| {
+                    sink.set(sink.get() + 1);
+                })
+            });
+            let windows_before = cx.update(|cx| cx.windows().len());
+            cx.update_window(handle, |_, window, cx| drive(window, cx))
+                .unwrap_or_else(|_| panic!("{name}: 驱动退出路径应成功"));
+            cx.run_until_parked();
+            assert_eq!(seen.get(), 1, "{name}: 宿主形态应恰好发出一次退出意图");
+            assert_eq!(
+                cx.update(|cx| cx.windows().len()),
+                windows_before,
+                "{name}: 宿主形态 MUST NOT 移除宿主窗口"
+            );
+            session.shutdown();
+        }
+    }
+
+    /// 接管形态仍关窗即退（task 2.2 的对照分支；spec: 接管形态关窗即退不变）。
+    ///
+    /// 功能: 接管形态下 `/quit` → 共享层置退出标志 → 拦截器走
+    ///       `window.remove_window()`，窗口数减少（未误入宿主形态分支）；
+    /// 输入: 无（write_stub fake pi，接管形态构造）；
+    /// 输出: 断言通过（窗口被移除，行为逐字不变）。
+    #[gpui_kit::test]
+    fn takeover_form_quit_removes_window(cx: &mut TestAppContext) {
+        let (handle, term) = open_focused(cx, "quit-takeover");
+        let windows_before = cx.update(|cx| cx.windows().len());
+        cx.update_window(handle, |_, window, cx| {
+            window.input("/quit", cx);
+            window.press("enter", cx);
+        })
+        .expect("submit /quit");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| cx.windows().len()),
+            windows_before - 1,
+            "接管形态 /quit 应关窗即退"
+        );
+        drop(term);
+    }
+
+    /// 意图未被宿主消费无副作用（task 2.3；spec 场景「意图未被宿主消费无副作用」）。
+    ///
+    /// 功能: 宿主形态**不注册**观察者时礒 `/quit`，断言不 panic、会话进程仍存活、
+    ///       窗口数不变（组件未擅自关会话/移窗口）、共享层 `should_quit` 仍为 true；
+    /// 输入: 无（write_stub fake pi，宿主形态）；
+    /// 输出: 断言通过（意图无人接收也不产生副作用）。
+    #[gpui_kit::test]
+    fn quit_intent_without_observer_is_inert(cx: &mut TestAppContext) {
+        let path = write_stub("quit-no-observer");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let liveness = session.liveness();
+        let (handle, term) = open_from_parts(cx, &session);
+        let windows_before = cx.update(|cx| cx.windows().len());
+
+        cx.update_window(handle, |_, window, cx| {
+            window.input("/quit", cx);
+            window.press("enter", cx);
+        })
+        .expect("submit /quit");
+        cx.run_until_parked();
+
+        assert!(
+            cx.update(|cx| term.read(cx).state.app.should_quit),
+            "共享层退出标志照旧（置位且不复位）"
+        );
+        assert!(
+            cx.update(|cx| cx.windows().contains(&handle)),
+            "窗口实体仍在场"
+        );
+        assert_eq!(
+            cx.update(|cx| cx.windows().len()),
+            windows_before,
+            "宿主窗口 MUST NOT 被移除"
+        );
+        assert!(liveness.process_alive(), "组件 MUST NOT 擅自关闭会话进程");
+        session.shutdown();
+    }
+
+    /// 同一退出动作至多一次意图（task 2.3；spec 场景「同一退出动作至多一次意图」）。
+    ///
+    /// 功能: 礒 `/quit` 后追加 Enter / Esc / 500ms 内双击 ctrl+c，断言观察者
+    ///       仍只收到 1 个 `QuitIntent`（逐键边沿判定）、日志共享层 `should_quit`
+    ///       未复位；
+    /// 输入: 无（write_stub fake pi，宿主形态 + 观察者）；
+    /// 输出: 断言通过（伪信号消失，标志保持）。
+    #[gpui_kit::test]
+    fn quit_intent_fires_once_across_later_keys(cx: &mut TestAppContext) {
+        let path = write_stub("quit-edge");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (handle, term) = open_from_parts(cx, &session);
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let sink = seen.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&term, move |_, _event: &Event, _| {
+                sink.set(sink.get() + 1);
+            })
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.input("/quit", cx);
+            window.press("enter", cx);
+        })
+        .expect("submit /quit");
+        cx.run_until_parked();
+        assert_eq!(seen.get(), 1, "/quit 应发出一次意图");
+
+        // 后续语义键不得追加意图（共享层标志已置位 → 边沿为假）。
+        for key in ["enter", "escape", "ctrl-c", "ctrl-c"] {
+            cx.update_window(handle, |_, window, cx| window.press(key, cx))
+                .unwrap_or_else(|_| panic!("{key}: 按键应可派发"));
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            seen.get(),
+            1,
+            "只应有 1 个意图：后续 Enter/Esc/双击 ctrl+c MUST NOT 追加"
+        );
+        assert!(
+            cx.update(|cx| term.read(cx).state.app.should_quit),
+            "边沿判定不得复位共享层退出标志"
+        );
+        session.shutdown();
     }
 
     /// 宿主形态销毁不关会话 + 结构不持有（task 2.3/2.6；spec: 退出不接管会话）。

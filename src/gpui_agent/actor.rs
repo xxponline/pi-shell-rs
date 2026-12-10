@@ -141,6 +141,52 @@ impl Liveness {
     }
 }
 
+/// 会话活动观察口（spec: 会话活动观察口；design D1/D2）。
+///
+/// 单原子位的共享句柄：`Clone` + `Send` + `Sync`——[`RpcSession::activity`]
+/// 取得后可在任意线程同步读取（不产生事件订阅、不改变事件流向）。
+/// 位由事件泵线程维护：spawn 时按探活快照播种，wire 事件翻转
+/// （`agent_start`/`turn_start`/`compaction_start` 置忙，
+/// `agent_settled`/`compaction_end` 置闲，design D3）。
+/// 与会话同寿命；非单调（忙闲可反复翻转，故不入 [`Liveness`]）。
+#[derive(Clone, Debug)]
+pub struct Activity(Arc<AtomicBool>);
+
+impl Activity {
+    /// 按探活快照创建观察口。
+    ///
+    /// 功能: 以 `isStreaming || isCompacting` 播种忙闲位（design D2 种子口径）；
+    /// 输入: probe — `get_state` 的 data 对象（字段可缺失、类型可不符）；
+    /// 输出: 新句柄——两字段任一为 true 即忙；缺失或非布尔一律按闲
+    ///       （新会话默认闲，与“等待用户输入”一致）。
+    fn from_probe(probe: &Value) -> Self {
+        let flag = |key: &str| probe.get(key).and_then(Value::as_bool).unwrap_or(false);
+        Self(Arc::new(AtomicBool::new(
+            flag("isStreaming") || flag("isCompacting"),
+        )))
+    }
+
+    /// 读忙闲位（纯原子读，任意线程可调）。
+    ///
+    /// 功能: 读取“执行中”位；
+    /// 输入: 无；
+    /// 输出: true=agent run 活跃（流式与工具执行）或压缩中，false=等待用户输入
+    ///       （含队列 pending 但 run 未活跃）。会话关闭时**不复位**，故宿主
+    ///       推徽章 MUST 先判存活三态（spec 场景「会话关闭后忙位保留关闭前状态」）。
+    pub fn busy(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// 翻转忙闲位（事件泵线程写入；design D3：翻转先于事件转发）。
+    ///
+    /// 功能: 按 wire 事件置位（幂等）；
+    /// 输入: busy — true 置忙（执行开始）、false 置闲（执行结束）；
+    /// 输出: 无返回值；副作用为位更新（写 Release，读方 Acquire 同步）。
+    fn set_busy(&self, busy: bool) {
+        self.0.store(busy, Ordering::Release);
+    }
+}
+
 /// kameo 薄层路由 actor：命令交 `RpcClient` 泵线程按 id 路由，
 /// 事件由泵线程 tell 进本 actor 后扇出给全部订阅方；不做状态归约。
 #[derive(kameo::Actor)]
@@ -237,21 +283,51 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// 单个 wire 事件对活动位的翻转意图（design D2 事件集）。
+///
+/// 功能: 把事件 `type` 映射为活动位取值（翻转集的唯一判定点）；
+/// 输入: kind — wire 事件的 `type` 字段（未知类型合法，含非执行态事件）；
+/// 输出: `Some(true)`=置忙、`Some(false)`=置闲、`None`=不翻转。
+///       `turn_end` 不置闲（run 未 settled 前仍为忙，与 `get_state` 判据同口径）；
+///       独立 `bash` 执行不在集合内（其结束信号不经事件泵，design D2）。
+fn activity_flip(kind: &str) -> Option<bool> {
+    match kind {
+        "agent_start" | "turn_start" | "compaction_start" => Some(true),
+        "agent_settled" | "compaction_end" => Some(false),
+        _ => None,
+    }
+}
+
 /// 事件泵：把 `RpcClient` 的事件流逐条 tell 进 actor 扇出。
 ///
 /// 输入: events — `RpcClient::take_events()` 的接收端（泵线程独占）；
 ///       actor — 路由 actor 引用（持有其强引用直至泵退出）；
 ///       liveness — 存活观察口（design D3：首见会话输出置 saw_event，
-///       `Closed` 转发/通道断开置 closed，泵退出清 process_alive）。
+///       `Closed` 转发/通道断开置 closed，泵退出清 process_alive）；
+///       activity — 活动观察口（design D3：按 [`activity_flip`] 在**转发之前**
+///       翻转忙闲位，故订阅方收到事件时读取必已一致）。
 /// 输出: 无返回值；副作用为事件逐条转发 + 观察位翻转；`Closed` 转发后退出，
 ///       通道断开（显式 shutdown 路径未发 `Closed`）则补发一次 `Closed`
 ///       让订阅方感知会话结束；actor 已停则直接退出。
-fn pump_events(events: Receiver<ClientEvent>, actor: ActorRef<RpcActor>, liveness: Liveness) {
+///       泵退出**不**复位活动位（spec 场景「会话关闭后忙位保留关闭前状态」）。
+fn pump_events(
+    events: Receiver<ClientEvent>,
+    actor: ActorRef<RpcActor>,
+    liveness: Liveness,
+    activity: Activity,
+) {
     let mut closed_forwarded = false;
     while let Ok(event) = events.recv() {
         // 会话输出（含解析错误）证明进程在产出 → 置“已见事件”。
         if matches!(event, ClientEvent::Event(_) | ClientEvent::ParseError { .. }) {
             liveness.mark_saw_event();
+        }
+        // 活动位：与 mark_saw_event 同位、同样先翻转后转发（design D3）。
+        if let ClientEvent::Event(json) = &event
+            && let Some(kind) = json.get("type").and_then(Value::as_str)
+            && let Some(busy) = activity_flip(kind)
+        {
+            activity.set_busy(busy);
         }
         if matches!(event, ClientEvent::Closed) {
             // 先置 closed 再转发/清存活：三态推导中间态不误判（design D3）。
@@ -288,6 +364,9 @@ pub struct RpcSession {
     pub probe: Value,
     /// 存活观察口（design D3：三原子位，事件泵线程维护、任意线程同步读）。
     liveness: Liveness,
+    /// 活动观察口（design D1/D2：单忙闲位，spawn 按探活播种、泵线程翻转；
+    /// 宿主轮询读之即得徽章数据）。
+    activity: Activity,
     /// 优雅退出在途截止期（design D6）：`Some(deadline)` = 已发退出信号、
     /// pi 正在优雅收尾（含 `Signaled` 返回后）；确认退出/强杀后清为 `None`。
     /// `Drop` 据此决定先等退出还是直接强杀（写 Release / 读 Acquire 同三原子约定）。
@@ -389,7 +468,12 @@ impl RpcSession {
         let pump_actor = actor.clone();
         let liveness = Liveness::new_running();
         let pump_liveness = liveness.clone();
-        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Session, move || pump_events(events, pump_actor, pump_liveness));
+        // 活动位在泵启动前播种（design D2：种子数据在探活时已在手）。
+        let activity = Activity::from_probe(&probe);
+        let pump_activity = activity.clone();
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Session, move || {
+            pump_events(events, pump_actor, pump_liveness, pump_activity)
+        });
 
         Ok(RpcSession {
             actor,
@@ -397,6 +481,7 @@ impl RpcSession {
             events: Some(primary_rx),
             probe,
             liveness,
+            activity,
             graceful: Mutex::new(None),
         })
     }
@@ -469,6 +554,16 @@ impl RpcSession {
     /// 输出: [`Liveness`] 句柄（Clone + Send + Sync，读取见其方法）。
     pub fn liveness(&self) -> Liveness {
         self.liveness.clone()
+    }
+
+    /// 活动观察口（spec: 会话活动观察口；design D1/D2）。
+    ///
+    /// 功能: 返回忙闲位的共享句柄——事件泵线程维护、任意线程同步读
+    ///       （宿主据此渲染活动徽章），不产生事件订阅、不改变事件流向；
+    /// 输入: 无；
+    /// 输出: [`Activity`] 句柄（Clone + Send + Sync，读取见其方法）。
+    pub fn activity(&self) -> Activity {
+        self.activity.clone()
     }
 
     /// 路由 actor 引用的只读访问（宿主形态构造 `from_parts` 自订阅用）。
@@ -814,6 +909,351 @@ mod tests {
         }
         assert!(lv.closed(), "关闭后 closed 应置位");
         assert!(!lv.process_alive(), "关闭后 process_alive 应清位");
+    }
+
+    /// 活动位按探活快照播种（task 1.1；spec: 探活快照播种）。
+    ///
+    /// 功能: 验证三种种子口径——`isStreaming=true` 置忙、两字段皆 false 置闲、
+    ///       字段缺失置闲（兼验仅 `isCompacting=true` 置忙与类型不符按闲）；
+    /// 输入: 无（就地构造探活 JSON）；
+    /// 输出: 断言通过（位值与 design D2 种子口径一致）。
+    #[test]
+    fn activity_seeds_from_probe_snapshot() {
+        let busy = |v: serde_json::Value| Activity::from_probe(&v).busy();
+        assert!(
+            busy(serde_json::json!({"isStreaming": true})),
+            "isStreaming=true 应置忙"
+        );
+        assert!(
+            busy(serde_json::json!({"isCompacting": true})),
+            "isCompacting=true 应置忙"
+        );
+        assert!(
+            busy(serde_json::json!({"isStreaming": true, "isCompacting": true})),
+            "两字段皆真应置忙"
+        );
+        assert!(
+            !busy(serde_json::json!({"isStreaming": false, "isCompacting": false})),
+            "两字段皆假应置闲"
+        );
+        assert!(!busy(serde_json::json!({})), "字段缺失应置闲");
+        assert!(
+            !busy(serde_json::json!({"isStreaming": "yes"})),
+            "类型不符应置闲"
+        );
+    }
+
+    /// 发一条命令并阻塞等到它触发的**单个**事件（task 1.2/1.3 辅助）。
+    ///
+    /// 功能: 命令往返后从主订阅取回该命令触发的事件原文——单事件命令使
+    ///       泵无后续可翻的事件，消除“读位时位已前进”的竞态；
+    /// 输入: session — 会话；cmd — 命令 `type`（fake pi 规则按此发射事件）；
+    /// 输出: 收到的完整事件 JSON（供断言类型或喂给 `SessionState`）；
+    ///       非事件 / 超时 panic。
+    async fn ask_expect_single_event(session: &RpcSession, cmd: &str) -> Value {
+        session
+            .ask(
+                serde_json::json!({"type": cmd}),
+                Duration::from_secs(5),
+                ResponsePolicy::RequireSuccess,
+            )
+            .await
+            .expect("ask 应成功");
+        match session.events().recv_timeout(Duration::from_secs(2)) {
+            Ok(ClientEvent::Event(v)) => v,
+            other => panic!("应收到单个事件，得到 {other:?}"),
+        }
+    }
+
+    /// 取事件的 `type` 字段名（缺失回 "?"）。
+    ///
+    /// 功能: 便于断言事件种类；
+    /// 输入: v — 事件 JSON；
+    /// 输出: `type` 字符串切片。
+    fn event_type(v: &Value) -> &str {
+        v.get("type").and_then(|t| t.as_str()).unwrap_or("?")
+    }
+
+    /// 探活回执的“忙”判据（design D2：`isStreaming || isCompacting`）。
+    ///
+    /// 功能: 用与活动位同口径把 `get_state` 的 data 归约为忙闲；
+    /// 输入: data — 回执对象（字段可缺失、类型可不符）；
+    /// 输出: true=忙；缺失/非布尔一律 false。
+    fn probe_busy(data: &Value) -> bool {
+        let flag = |k: &str| data.get(k).and_then(Value::as_bool).unwrap_or(false);
+        flag("isStreaming") || flag("isCompacting")
+    }
+
+    /// 每个命令只发射一个 wire 事件的 fake pi 行为（task 1.2）。
+    ///
+    /// 功能: 构造翻转集全五事件的规则表（一命令一事件，便于逐点断言）；
+    /// 输入: 无；
+    /// 输出: 行为 JSON（`get_state` 回空 data，其余各命令发单个事件 + 应答）。
+    fn flip_behavior() -> serde_json::Value {
+        let rule = |cmd: &str, event: &str, data: serde_json::Value| {
+            serde_json::json!({
+                "when_types": [cmd],
+                "emit": [format!("{{\"type\":\"{event}\"}}")],
+                "reply": {"type":"response","id":"{{id}}","success":true,"data":data}
+            })
+        };
+        serde_json::json!({
+            "mode": "echo",
+            "rules": [
+                // get_state 不得发事件（探活应答不许污染事件流）。
+                {
+                    "when_types": ["get_state"],
+                    "reply": {"type":"response","id":"{{id}}","success":true,"data":{}}
+                },
+                rule("e_start", "agent_start", serde_json::json!({})),
+                rule("e_turnend", "turn_end", serde_json::json!({})),
+                rule("e_settled", "agent_settled", serde_json::json!({})),
+                rule("e_compact", "compaction_start", serde_json::json!({})),
+                rule("e_compactend", "compaction_end", serde_json::json!({})),
+            ]
+        })
+    }
+
+    /// 活动位按 wire 事件序列翻转（task 1.2；spec: 执行期为忙、回到输入期为闲）。
+    ///
+    /// 功能: 逐事件验证翻转集口径——`agent_start` 置忙、`turn_end` **不**置闲
+    ///       （run 未 settled）、`agent_settled` 置闲、`compaction_start` 置忙、
+    ///       `compaction_end` 置闲；
+    /// 输入: 无（fake pi 一命令一事件）；
+    /// 输出: 断言通过（每个事件后的位与 design D2 一致）。
+    #[tokio::test]
+    async fn activity_flips_follow_wire_events_in_order() {
+        let path = write_script("activityflip", flip_behavior());
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let act = session.activity();
+        assert!(!act.busy(), "探活皆假：初始应闲");
+
+        assert_eq!(event_type(&ask_expect_single_event(&session, "e_start").await), "agent_start");
+        assert!(act.busy(), "agent_start 后应忙");
+
+        assert_eq!(
+            event_type(&ask_expect_single_event(&session, "e_turnend").await),
+            "turn_end"
+        );
+        assert!(act.busy(), "turn_end 不置闲：run 未 settled 前仍为忙（design D2）");
+
+        assert_eq!(
+            event_type(&ask_expect_single_event(&session, "e_settled").await),
+            "agent_settled"
+        );
+        assert!(!act.busy(), "agent_settled 后应闲");
+
+        assert_eq!(
+            event_type(&ask_expect_single_event(&session, "e_compact").await),
+            "compaction_start"
+        );
+        assert!(act.busy(), "compaction_start 后应忙");
+
+        assert_eq!(
+            event_type(&ask_expect_single_event(&session, "e_compactend").await),
+            "compaction_end"
+        );
+        assert!(!act.busy(), "compaction_end 后应闲");
+
+        session.shutdown();
+    }
+
+    /// 翻转先于事件转发（task 1.2；spec: 翻转先于事件转发）。
+    ///
+    /// 功能: 订阅方（额外订阅）收到 `agent_start` 的那一刻读取活动位，已为忙；
+    /// 输入: 无（fake pi 只发这一个事件，故无“位已前进”的竞态）；
+    /// 输出: 断言通过（happens-before：翻转 -> 扇出）。
+    #[tokio::test]
+    async fn activity_flip_precedes_event_forwarding() {
+        let path = write_script("activityorder", flip_behavior());
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let act = session.activity();
+        let sub = session.subscribe().await;
+        assert!(!act.busy(), "事件到达前应闲");
+
+        session
+            .ask(
+                serde_json::json!({"type": "e_start"}),
+                Duration::from_secs(5),
+                ResponsePolicy::RequireSuccess,
+            )
+            .await
+            .expect("ask 应成功");
+        match sub.recv_timeout(Duration::from_secs(2)) {
+            Ok(ClientEvent::Event(_)) => {
+                assert!(act.busy(), "订阅方收到事件时活动位应已翻为忙");
+            }
+            other => panic!("额外订阅应收到事件，得到 {other:?}"),
+        }
+        session.shutdown();
+    }
+
+    /// 活动位与探活回执同真值（task 1.3a；design Risks 第一条）。
+    ///
+    /// 功能: 在 agent 维度逐点对账——pi 在 `agent_start` 前置真、在
+    ///       `agent_settled` 前清假（源码 `_startRun` / `_emitAgentSettled`），
+    ///       故“事件已被订阅端收到（位已翻）→ 再发 `get_state`”时，回执
+    ///       判据与位 MUST 同真值；压缩维度不在此测（pi 是 emit 先、`finally`
+    ///       清控制器后，事件后回执仍为真 —— 由 task 1.2 的事件驱动期望覆盖）；
+    /// 输入: 无（fake pi 以 `when` 子串区分“事件后的 get_state”与探活握手）；
+    /// 输出: 断言通过（忙与闲两个方向均一致）。
+    #[tokio::test]
+    async fn activity_matches_probe_snapshot_after_agent_events() {
+        use serde_json::json;
+        let reply = |data: Value| json!({"type":"response","id":"{{id}}","success":true,"data":data});
+        let path = write_script(
+            "activityprobe",
+            json!({
+                "mode": "echo",
+                "rules": [
+                    // 事件后的 get_state（when 子串命中），回执按 pi 事件后真值脚本化。
+                    {"when": "after_start_marker", "when_types": ["get_state"],
+                     "reply": reply(json!({"isStreaming": true}))},
+                    {"when": "after_settled_marker", "when_types": ["get_state"],
+                     "reply": reply(json!({"isStreaming": false}))},
+                    // 探活握手：两字段皆无 → 闲（种子不干扰后续比对）。
+                    {"when_types": ["get_state"], "reply": reply(json!({}))},
+                    {"when_types": ["e_start"], "emit": ["{\"type\":\"agent_start\"}"],
+                     "reply": reply(json!({}))},
+                    {"when_types": ["e_settled"], "emit": ["{\"type\":\"agent_settled\"}"],
+                     "reply": reply(json!({}))},
+                ]
+            }),
+        );
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let act = session.activity();
+        assert!(!act.busy(), "探活皆假：初始应闲");
+
+        // 方向一：执行开始 → 位忙，回执亦忙。
+        assert_eq!(
+            event_type(&ask_expect_single_event(&session, "e_start").await),
+            "agent_start"
+        );
+        let snap = session
+            .ask(
+                serde_json::json!({"type": "get_state", "after": "after_start_marker"}),
+                Duration::from_secs(5),
+                ResponsePolicy::RequireSuccess,
+            )
+            .await
+            .expect("get_state 应成功");
+        assert!(probe_busy(&snap), "回执按 pi 事件后真值应为忙");
+        assert_eq!(act.busy(), probe_busy(&snap), "agent_start 后位与回执应同真值");
+
+        // 方向二：run settled → 位闲，回执亦闲。
+        assert_eq!(
+            event_type(&ask_expect_single_event(&session, "e_settled").await),
+            "agent_settled"
+        );
+        let snap = session
+            .ask(
+                serde_json::json!({"type": "get_state", "after": "after_settled_marker"}),
+                Duration::from_secs(5),
+                ResponsePolicy::RequireSuccess,
+            )
+            .await
+            .expect("get_state 应成功");
+        assert!(!probe_busy(&snap), "回执按 pi 事件后真值应为闲");
+        assert_eq!(act.busy(), probe_busy(&snap), "agent_settled 后位与回执应同真值");
+
+        session.shutdown();
+    }
+
+    /// 活动位与组件相位同屏一致（task 1.3b）。
+    ///
+    /// 功能: 同一条事件序列既经泵翻转活动位、又喂给 [`crate::session::SessionState`]
+    ///       （组件状态行 `● streaming` / `○ idle` 的来源），逐事件断言
+    ///       `bit == (phase == Streaming || compacting)` —— 守住“徽章与状态行
+    ///       同屏一致”这条无规格覆盖的口径，防未来新增相位事件只改一处；
+    /// 输入: 无（fake pi 一命令一事件，事件原文直接喂归约）；
+    /// 输出: 断言通过（每个事件后两者一致）。
+    #[tokio::test]
+    async fn activity_bit_agrees_with_transcript_phase() {
+        use crate::session::{Phase, SessionState};
+
+        let path = write_script("activityphase", flip_behavior());
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let act = session.activity();
+        let mut state = SessionState::new();
+
+        for cmd in ["e_start", "e_turnend", "e_settled", "e_compact", "e_compactend"] {
+            let event = ask_expect_single_event(&session, cmd).await;
+            state.handle(&event);
+            let phase_busy = state.phase == Phase::Streaming || state.compacting;
+            assert_eq!(
+                act.busy(),
+                phase_busy,
+                "{cmd}: 活动位应与组件相位一致（phase={:?}, compacting={}）",
+                state.phase,
+                state.compacting
+            );
+        }
+
+        session.shutdown();
+    }
+
+    /// 关闭后忙位保留关闭前状态（task 1.2；spec: 会话关闭后忙位保留关闭前状态）。
+    ///
+    /// 功能: run 活跃期 shutdown → 泵退出后 `closed()==true`，而活动位**不**复位
+    ///       （“已关闭且忙” = 关闭前正在执行，宿主据此区分中断与正常退出）；
+    /// 输入: 无（fake pi 一命令一事件）；
+    /// 输出: 断言通过（位不被泵退出抹掉，design Risks 的反向约束）。
+    #[tokio::test]
+    async fn activity_survives_session_close_while_busy() {
+        let path = write_script("activityclose", flip_behavior());
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let act = session.activity();
+        let lv = session.liveness();
+        assert_eq!(
+            event_type(&ask_expect_single_event(&session, "e_start").await),
+            "agent_start"
+        );
+        assert!(act.busy(), "run 活跃期应忙");
+
+        session.shutdown();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !(lv.closed() && !lv.process_alive()) {
+            assert!(Instant::now() < deadline, "shutdown 后 2s 内应 closed 且清存活");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(lv.closed(), "关闭后 closed 应置位");
+        assert!(
+            act.busy(),
+            "关闭后忙位 MUST NOT 复位（保留关闭前状态）"
+        );
+    }
+
+    /// 探活即忙：会话句柄上的活动位构造后即已播种（task 1.1）。
+    ///
+    /// 功能: 验证 [`RpcSession::activity`] 暴露的位取自 `get_state` 探活快照
+    ///       （不是首个事件后才生效）；
+    /// 输入: 无（fake pi 的 get_state 回 `isStreaming:true`）；
+    /// 输出: 断言通过（构造后即忙、且此时尚未见过任何事件）。
+    #[tokio::test]
+    async fn session_activity_seeded_busy_from_probe() {
+        let path = write_script(
+            "activityseed",
+            serde_json::json!({
+                "mode": "echo",
+                "rules": [{
+                    "when_types": ["get_state"],
+                    "reply": {
+                        "type":"response","id":"{{id}}","success":true,
+                        "data":{"isStreaming":true}
+                    }
+                }]
+            }),
+        );
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        assert!(
+            session.activity().busy(),
+            "探活 isStreaming=true → 构造后活动位即忙"
+        );
+        assert!(
+            !session.liveness().saw_event(),
+            "播种不依赖事件：此时尚未见过任何会话事件"
+        );
+        session.shutdown();
     }
 
     /// 三态推导语义序列（task 1.3；spec: 三态推导 scenario）。

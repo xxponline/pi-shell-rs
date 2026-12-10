@@ -250,6 +250,37 @@ Rust UI: 回到空闲态
 **H. 独立 bash 输出流**（对应 `bash` command）：
 - `bash_execution_update { id?, delta }`
 
+### 3.2.1 活动位事件集（`Activity` 观察口）
+
+会话活动位（忙 = agent run 活跃或压缩中，闲 = 等待输入）只由下列 wire 事件翻转，
+判定集即 `src/gpui_agent/actor.rs` 的 `activity_flip`：
+
+| 事件 | 翻转 |
+|---|---|
+| `agent_start` / `turn_start` / `compaction_start` | 置忙 |
+| `agent_settled` / `compaction_end` | 置闲 |
+| `turn_end` | **不翻**（run 未 settled 前仍忙，与 `get_state.isStreaming` 同口径） |
+| `message_*` / `tool_execution_*` / `queue_update` / `auto_retry_*` | 不翻 |
+| `bash_execution_update` | 不翻（见下第 2 条） |
+
+两条已核对 pi 源码（`dist/core/agent-session.js`）的结论：
+
+1. **压缩重试的间隙回闲**：`_runAutoCompaction` 在 `compaction_end { willRetry }`
+   之后由 `finally` 清 `_autoCompactionAbortController`（即 `isCompacting` 变假），
+   下一轮再发 `compaction_start`；手动压缩更早在 emit 前就清
+   （`_clearManualCompactionState`）。故「end 置闲 / start 置忙」与 pi 同序，
+   无需 `willRetry` 分支。
+2. **独立 `bash` 不覆盖**：`bash` 期间 `_isAgentRunActive` 与 `isCompacting` 都不动
+   （pi 的 `isIdle` 为真），且其结束信号是 id 命中的 `response { command:"bash" }`
+   —— 直回调用方、不经事件泵（`src/rpc/client.rs`），泵侧得不到“结束”。
+   需要命令执行态的前端应读组件状态，而非活动位。
+
+补一条时序约束（测试也依赖它）：agent 维度是「先改标志、后发事件」
+（`_startRun` 置真、`_emitAgentSettled` 先清假再 emit），故事件后读 `get_state`
+必与位同真值；压缩维度相反（先 emit、`finally` 再清），此刻回执仍为
+`isCompacting=true` —— 所以活动位与回执的逐点比对只能做在 agent 维度，
+压缩维度用事件驱动期望（`compaction_start` 后忙、`compaction_end` 后闲）。
+
 ### 3.3 重要：事件**不带 id**
 
 Rust 端不要指望用 id 关联事件到 command。**唯一的关联方式是时间序和状态机**：
