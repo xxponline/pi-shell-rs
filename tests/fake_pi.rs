@@ -21,14 +21,17 @@ fn bin() -> PathBuf {
 /// 起一个假 pi，灌入 `input` 后关 stdin，收齐 stdout 与退出码。
 ///
 /// 输入: args — 传给 fake-pi 的参数；input — 写进 stdin 的全部文本；
-///       copy — `Some(dir)` 时先复制可执行文件到该目录（拷贝式 spawn 用）
-/// 输出: (stdout 全文, 退出码)；进程起不来即 panic
+///       copy — `Some(dir)` 时先复制可执行文件到该目录（拷贝式 spawn 用，
+///       走 [`copy_exec_atomic`]）
+/// 输出: (stdout 全文, 退出码；子进程被信号终止时为 -1)；进程起不来即
+///       panic。stdout 为空或子进程被信号终止时，另向测试 stderr 打印现场
+///       诊断（exe/argv/退出码/信号/stderr/耗时，design D4），正常路径静默。
 fn run_with<A: AsRef<std::ffi::OsStr>>(args: &[A], input: &str, copy: Option<&Path>) -> (String, i32) {
     let exe = match copy {
         Some(dir) => {
             std::fs::create_dir_all(dir).expect("建临时目录");
             let target = dir.join(format!("fake-pi{}", std::env::consts::EXE_SUFFIX));
-            std::fs::copy(bin(), &target).expect("复制 fake-pi");
+            copy_exec_atomic(&bin(), &target);
             target
         }
         None => bin(),
@@ -40,6 +43,7 @@ fn run_with<A: AsRef<std::ffi::OsStr>>(args: &[A], input: &str, copy: Option<&Pa
         .stderr(Stdio::piped())
         .spawn()
         .expect("起 fake-pi");
+    let spawned_at = std::time::Instant::now();
     child
         .stdin
         .take()
@@ -53,8 +57,21 @@ fn run_with<A: AsRef<std::ffi::OsStr>>(args: &[A], input: &str, copy: Option<&Pa
         .expect("取 stdout")
         .read_to_string(&mut out)
         .expect("读 stdout");
+    let mut err = String::new();
+    let _ = child.stderr.take().expect("取 stderr").read_to_string(&mut err);
     let status = child.wait().expect("等 fake-pi 退出");
-    (out, status.code().unwrap_or(-1))
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(not(unix))]
+    let signal: Option<i32> = None;
+    let code = status.code().unwrap_or(-1);
+    // design D4：只在失败路径打现场（stdout 空 或 被信号终止），正常路径静默；
+    // cargo 会把测试 stderr 随失败用例一起打印出来。
+    if out.is_empty() || signal.is_some() {
+        let argv: Vec<String> = args.iter().map(|a| a.as_ref().to_string_lossy().into_owned()).collect();
+        eprintln!("[fake-pi 诊断] exe={exe:?} args={argv:?} code={code} signal={signal:?} stdout_len={} elapsed_ms={} stderr={err:?}", out.len(), spawned_at.elapsed().as_millis());
+    }
+    (out, code)
 }
 
 /// 只取 stdout（不关心退出码）的便捷封装。
@@ -63,6 +80,32 @@ fn run_with<A: AsRef<std::ffi::OsStr>>(args: &[A], input: &str, copy: Option<&Pa
 /// 输出: stdout 全文
 fn run<A: AsRef<std::ffi::OsStr>>(args: &[A], input: &str) -> String {
     run_with(args, input, None).0
+}
+
+/// 把可执行件原子地拷到目标路径（与 `src/test_util.rs` 同构，design D1/D2）。
+///
+/// 功能: 先拷到**同目录**点前缀临时名，再 `fs::rename` 覆盖目标——让每次
+///       拷贝式 spawn 拿到的都是**从未被执行过的新 inode**。原地 `fs::copy`
+///       截断重写一个已 exec 过的目标时，macOS AMFI 会在并发下间歇性判签名
+///       无效并在 `main()` 前 SIGKILL 子进程（`Code Signature Invalid`）。
+/// 输入: src — 源可执行文件；target — 目标路径（其父目录即临时文件所在目录，
+///       跨设备无法 rename）
+/// 输出: 无返回值；副作用为 target 被原子替换为 src 的新拷贝；
+///       任一步失败即 panic（测试 helper，不静默）
+fn copy_exec_atomic(src: &Path, target: &Path) {
+    let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "fake-pi".to_string());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("时间戳")
+        .as_nanos();
+    // 点前缀：避免被按名查找的 helper 误认成真件（design D2）。
+    let tmp = dir.join(format!(".{file_name}.tmp-{nanos}"));
+    std::fs::copy(src, &tmp).expect("拷到临时名");
+    std::fs::rename(&tmp, target).expect("原子替换目标");
 }
 
 /// 无参数启动：行为全由旁挂 `behavior.json` 提供（拷贝式 spawn 用）。
@@ -366,17 +409,31 @@ fn sibling_behavior_json_is_fallback_and_cli_overrides_it() {
     .unwrap();
 
     // 旁挂生效：get_state 走 stateful
-    let (out, _) = run_sibling(&d, "{\"type\":\"get_state\",\"id\":\"1\"}\n");
-    let v: serde_json::Value = serde_json::from_str(out.trim()).expect("合法应答");
+    let (out, code1) = run_sibling(&d, "{\"type\":\"get_state\",\"id\":\"1\"}\n");
+    let v: serde_json::Value = serde_json::from_str(out.trim())
+        .unwrap_or_else(|e| panic!("合法应答(旁挂): {e}; stdout={out:?}; code={code1}"));
     assert_eq!(v["data"]["sessionFile"], "S1.jsonl", "旁挂生效: {out:?}");
 
     // CLI 覆盖旁挂：显式 echo 后 get_state 回默认空 data
-    let (out2, _) = run_with(
-        &["--behavior", "echo"],
+    // --fake-pid：验证子进程是否跑到了 run()（跑到了才会落 pid 文件），
+    // 用于偶发 SIGKILL 的现场取证。
+    let pid2 = d.join("pid2.txt");
+    let (out2, code2) = run_with(
+        &[
+            "--behavior",
+            "echo",
+            "--fake-pid",
+            pid2.to_str().unwrap(),
+        ],
         "{\"type\":\"get_state\",\"id\":\"1\"}\n",
         Some(&d),
     );
-    let v2: serde_json::Value = serde_json::from_str(out2.trim()).expect("合法应答");
+    let v2: serde_json::Value = serde_json::from_str(out2.trim()).unwrap_or_else(|e| {
+        panic!(
+            "合法应答(CLI): {e}; stdout={out2:?}; code={code2}; pid_file_exists={}",
+            pid2.exists()
+        )
+    });
     assert_eq!(v2["data"], serde_json::json!({}), "CLI 优先: {out2:?}");
 
     let _ = std::fs::remove_dir_all(&d);
@@ -461,5 +518,44 @@ fn common_helper_resolves_and_spawns() {
         .expect("读出");
     let _ = child.wait();
     assert_eq!(out2, "via sibling", "拷贝件按旁挂 behavior.json 出文本");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// 集成轨原子替换守门（design D5）：同一目标连续两次拷贝必须换 inode。
+///
+/// 功能: 两次 `common::copy_fake` 打同一目标路径，断言第二次拿到新 inode
+///       且内容与源一致——退回原地 `fs::copy` 时 inode 不变，用例必红；
+/// 输入: 无（自建临时目录）；
+/// 输出: 断言通过即无副作用（目录已尽力清理）；失败即 panic
+#[test]
+fn common_copy_fake_replaces_inode_on_recopy() {
+    let d = dir("common-atomic");
+    let behavior = serde_json::json!({"mode": "echo"});
+
+    let target = common::copy_fake(&d, "fake-pi", behavior.clone());
+    #[cfg(unix)]
+    let first_ino = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&target).expect("读第一次拷贝元数据").ino()
+    };
+
+    let target = common::copy_fake(&d, "fake-pi", behavior);
+    let bytes = std::fs::read(&target).expect("读第二次拷贝");
+    assert_eq!(
+        bytes,
+        std::fs::read(common::fake_pi()).expect("读源文件"),
+        "拷贝内容必须与源一致"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let second_ino = std::fs::metadata(&target).expect("读第二次拷贝元数据").ino();
+        assert_ne!(
+            first_ino, second_ino,
+            "同一目标两次拷贝必须换 inode（原地 fs::copy 会复用 inode，
+             在 macOS 上会被 AMFI 间歇性 SIGKILL）"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&d);
 }

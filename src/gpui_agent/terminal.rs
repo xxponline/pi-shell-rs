@@ -4504,7 +4504,9 @@ mod tests {
     #[gpui_kit::test]
     fn switching_to_dark_repaints_panels_border_and_card(cx: &mut TestAppContext) {
         use crate::gpui_agent::theme::{ThemeSetting, ThemeState, apply};
-        let (handle, term) = open_focused(cx, "tool_call");
+        // stub 区分名按用例唯一名化（design D3）：与 tool_card_click 共用
+        // "tool_call" 会同目录，后者会覆盖前者已执行的拷贝件。
+        let (handle, term) = open_focused(cx, "dark-repaint");
         cx.update(|cx| term.update(cx, |term, _| feed_fixture(term, "tool_call")));
         let probes = || {
             (
@@ -8354,7 +8356,8 @@ mod tests {
     /// 输出: 断言通过（覆盖表翻转 + 卡片面随帧重渲染）。
     #[gpui_kit::test]
     fn tool_card_click_toggles_single_card(cx: &mut TestAppContext) {
-        let (handle, term) = open_focused(cx, "tool_call");
+        // stub 区分名按用例唯一名化（design D3），避免与其它用例共目录。
+        let (handle, term) = open_focused(cx, "tool-card-click");
         cx.update(|cx| {
             term.update(cx, |term, _| feed_fixture(term, "tool_call"));
         });
@@ -8451,7 +8454,8 @@ mod tests {
     #[gpui_kit::test]
     fn tool_card_global_toggle_and_per_card_isolation(cx: &mut TestAppContext) {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let (handle, term) = open_focused(cx, "tool_edit");
+        // stub 区分名按用例唯一名化（design D3），避免与 edit_card_diff 共目录。
+        let (handle, term) = open_focused(cx, "tool-card-global-toggle");
         cx.update(|cx| {
             term.update(cx, |term, _| feed_fixture(term, "tool_edit"));
         });
@@ -8583,7 +8587,8 @@ mod tests {
     /// 输出: 断言通过（两路径正文均渲染）。
     #[gpui_kit::test]
     fn edit_card_diff_field_and_fallback_paths(cx: &mut TestAppContext) {
-        let (handle, term) = open_focused(cx, "tool_edit");
+        // stub 区分名按用例唯一名化（design D3），避免与 tool_card_global 共目录。
+        let (handle, term) = open_focused(cx, "edit-card-diff");
         cx.update(|cx| {
             term.update(cx, |term, _| feed_fixture(term, "tool_edit"));
         });
