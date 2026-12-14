@@ -961,7 +961,8 @@ impl GPUIAgentTerminal {
             commander.clone(),
             state.app.path_slot(),
             EventSink::Channel(ui_tx.clone()),
-        );
+        )
+        .with_trust_slot(state.app.trust_slot());
         let debug = DebugSubsystem::with_session_api();
         let debug_open = false;
 
@@ -1241,6 +1242,16 @@ impl GPUIAgentTerminal {
                     None => "(未处于等待)".to_string(),
                 };
                 self.debug.set_output("out", format!("wait_state → {text}"));
+            }
+            DebugAction::TrustState => {
+                // 同步纯读（零 RPC，与状态格同源）：三态直说，不猜。
+                let text = match self.host.trust_state() {
+                    Some(true) => "已信任",
+                    Some(false) => "未信任",
+                    None => "(未知：pi 未回报)",
+                };
+                self.debug
+                    .set_output("out", format!("trust_state → {text}"));
             }
             DebugAction::Deliver => {
                 // 等待标识取当前等待，正文取输入框（单输入框双用途）。

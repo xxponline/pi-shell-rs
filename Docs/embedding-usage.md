@@ -77,20 +77,76 @@ host.new_session() -> (bool, String)     // 阻塞：同上
 host.set_input_locked(on)                // 业务接管 / 解除（单向入队）
 host.wait_state()                        // 见 §5
 host.deliver(&wait_id, body)             // 见 §5
+host.trust_state()                       // 项目信任三态（纯读，零 RPC）
 host.commander()                         // 数据面命令句柄（直连 RPC）
 ```
 
-**成文集合**：上列 7 个动作即 [`HostApi::SURFACE`]（`session_id` / `list_session` /
-`switch_session` / `new_session` / `set_input_locked` / `wait_state` / `deliver`），
-另有 `headless` / `with_session_dir` / `commander` 三个构造与取句柄辅助。
+**成文集合**：上列 8 个动作即 [`HostApi::SURFACE`]（`session_id` / `list_session` /
+`switch_session` / `new_session` / `set_input_locked` / `wait_state` / `deliver` /
+`trust_state`），
+另有 `headless` / `with_session_dir` / `with_session_cwd` / `with_trust_slot` /
+`commander` 构造与取句柄辅助。
 调试台逐项入口与该集合**双向对齐**（缺任一即单测红）。**未列入本节的公开项
 不承诺稳定。**
+
+**`trust_state()` 三态语义**（嵌入侧 `EmbeddedApp::trust_state()` 同值透出）：
+
+| 返回 | 含义 | 状态格 |
+|---|---|---|
+| `Some(true)` | pi 报告已信任（含 `--approve` 放行） | 不占格 |
+| `Some(false)` | pi 报告未信任（`.pi/*` 资源被跳过） | 显示 `project untrusted (/trust)` |
+| `None` | **未知**：尚无报告、扩展未加载、切会话空窗 | 不占格 |
+
+纯读本机共享槽（与界面状态格同一份），**不产生命令往返**，headless 形态同样可用；
+未接入槽时恒返 `None`（不猜）。每次 pi `session_start` 覆写，切会话/新建的瞬间回 `None`
+（不串上一个会话的结论）。注：GPUI 内核形态的宿主用 `HostApi::with_trust_slot` 接入；
+自建会话的宿主若自行 spawn（不经本仓注入），拿不到报告，恒为 `None`。
 
 **阻塞责任**：`switch_session` / `new_session` 为同步阻塞并自带等待上界（超时返回
 `false` + 原因）。本层不引入 async 运行时，也**不替调用方起线程**——线程调度归
 调用方。界面线程上直接调用会阻塞渲染，消费方应在自己的工作线程调用。
 
 等待入口与逐项动作集合见 §5。
+
+### 4.1 注入点：项目信任报告扩展（无条件）
+
+本仓**每次拉起 pi 进程**都会多注入一个 `-e <临时 .ts>`，用于把 pi 的项目信任状态回报
+给壳（`bridge-extension/trust.ts`，源码 `include_str!` 嵌入、落 `<tmp>/pi-shell-trust-<pid>-<n>.ts`，
+与工具桥扩展并列但同目录下两份文件）：
+
+| 要点 | 行为 |
+|---|---|
+| 是否可选 | **不可选**：与 `EmbedConfig.tools` 无关，不提供清单也注入；三条 pi 启动路径（终端 TUI / embed / GPUI 窗口）都注入 |
+| 时机 | 扩展只在 pi 的 `session_start` 事件里读 `ctx.isProjectTrusted()` 并写 `ctx.ui.setStatus("pi-shell-trust", …)`；`/reload` 会再报一次 |
+| 与 `--no-extensions` | 不冲突：该参数只关项目/全局扩展，**不禁 CLI `-e`** |
+| 多个 `-e` | pi 支持多个 `-e`：工具桥（若启用）与信任报告各占一个 |
+| 写文件失败 | 降级不阻断启动（只打一行 stderr），信任状态留守「未知」 |
+| 无回报时的语义 | 「未知」：不显示未信任提示，宿主查询也返回未知，**不猜测** |
+
+### 4.2 一次性放行：`EmbedConfig.approve`
+
+```rust
+let app = EmbeddedApp::spawn(EmbedConfig {
+    approve: true,          // 默认 false
+    ..Default::default()
+})?;
+```
+
+| 值 | 传给 pi 的参数 | 效果 |
+|---|---|---|
+| `false`（默认） | **无**（既不加 `--approve` 也不加 `--no-approve`） | 信任状态由 pi 自己定（默认 `ask` + RPC 无交互选择器 ⇒ 未信任） |
+| `true` | `--approve` | 本次进程视为**全 cwd 已信任**，跳过信任门直接加载 `.pi/*` 资源 |
+
+语义边界（写清楚以免误用）：
+
+- **比「信任当前项目」更宽**：压过 `trust.json` 里已存的 `false`，且对本次进程的**所有** cwd
+  生效（pi 的既有语义）；要只信任某个项目就走 `/trust` 写 `trust.json`。
+- **不写盘**：`approve` 仅本次运行有效，不修改 `trust.json`（pi 的 `autoTrustOnReloadCwd`
+  在 override 存在时不触发，不存在隐式落盘）。
+- **与报告扩展自洽**：`approve = true` 时 pi 报告 `isProjectTrusted() == true` ⇒
+  `trust_state() == Some(true)`，状态格不显示未信任提示。
+- **不改项登记**：不加 standalone 终端 TUI 的 CLI flag（需透传用 `pi_args`）；不改
+  GPUI 独立窗口的 `RunOptions`（窗口夹具路径本仓不引入 `approve`）。
 
 ## 5. 等待状态与交付
 

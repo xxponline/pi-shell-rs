@@ -292,6 +292,11 @@ pub struct App {
     /// 只在四个确定点重读（design D3）：探活/切会话、`tool_execution_end`、
     /// 交付完成。终端 TUI 无桥时靠它实现只读禁入（design D6）。
     pub(crate) wait: Option<WaitState>,
+    /// 项目信任状态槽（change `trust-visibility-and-approve` D4/D6）：
+    /// `None` = 未知（未收到报告 / 切会话空窗）、`Some(false)` = 未信任、
+    /// `Some(true)` = 已信任。**唯一写入点是本 App**（信任报告扩展的
+    /// `setStatus` 与切会话清空），`HostApi` 持同一 `Arc` 纯读。
+    trust_slot: std::sync::Arc<std::sync::RwLock<Option<bool>>>,
     /// 宿主非交互接管标志（`add-host-session-api` D4）：为真时输入闸门生效，
     /// 白名单与等待期间逐字一致；仅由宿主显式 lock/unlock 翻转，无自动解除。
     input_locked: bool,
@@ -417,6 +422,7 @@ impl App {
             session_handle: None,
             path_slot: std::sync::Arc::new(std::sync::RwLock::new(None)),
             wait: None,
+            trust_slot: std::sync::Arc::new(std::sync::RwLock::new(None)),
             input_locked: false,
             compact_queue: Vec::new(),
             completion: autocomplete::CompletionState::default(),
@@ -501,6 +507,44 @@ impl App {
         self.path_slot.clone()
     }
 
+    /// 未信任状态格的显示文案（change `trust-visibility-and-approve` D3）。
+    ///
+    /// 扩展只写机器记号（`untrusted`），展示文案由壳侧决定；指向本仓已有的
+    /// `/trust` 命令，对齐 pi 聊天区提示里的「Use /trust to save a trust decision」。
+    pub(crate) const TRUST_UNTRUSTED_LABEL: &'static str = "project untrusted (/trust)";
+
+    /// 信任状态共享槽（控制面读点，身份永不更换，与 `path_slot` 同模式）。
+    ///
+    /// 功能: 把 App 内的信任三态槽交给 `HostApi` / `EmbeddedApp` 读取；
+    /// 输入: 无；
+    /// 输出: `Arc<RwLock<Option<bool>>>` 的克隆（`None`/`Some(false)`/`Some(true)`
+    ///       分别为未知/未信任/已信任）；本方法不改状态
+    pub fn trust_slot(&self) -> std::sync::Arc<std::sync::RwLock<Option<bool>>> {
+        self.trust_slot.clone()
+    }
+
+    /// 写入信任三态（全仓唯一写入点）。
+    ///
+    /// 功能: 把信任报告结果写进共享槽并按三态口径维护状态格——未信任时写入
+    ///       显示文案，信任与未知都清掉该格（spec: 未信任才显示）；
+    /// 输入: `state` — `Some(false)` 未信任 / `Some(true)` 已信任 / `None` 未知；
+    /// 输出: 无返回值；副作用为写共享槽与 `status_texts`。锁中毒时取中毒值继续写（不 panic）
+    fn set_trust_state(&mut self, state: Option<bool>) {
+        {
+            let mut guard = self.trust_slot.write().unwrap_or_else(|e| e.into_inner());
+            *guard = state;
+        }
+        if state == Some(false) {
+            self.status_texts.insert(
+                pi_shell_rs::rpc::TRUST_STATUS_KEY.to_string(),
+                Self::TRUST_UNTRUSTED_LABEL.to_string(),
+            );
+        } else {
+            self.status_texts
+                .remove(pi_shell_rs::rpc::TRUST_STATUS_KEY);
+        }
+    }
+
     /// 把当前 `session_file` 同步进稳定路径槽与已注册的桥句柄（双写）。
     ///
     /// 输入: 无（读 self.session_file / path_slot / session_handle）；
@@ -526,10 +570,17 @@ impl App {
     /// 输入: data — `get_state` 响应对象（取 `sessionFile` 字段，可缺省）
     /// 输出: 无返回；副作用为 `session_file` 更新与桥句柄同步
     pub(crate) fn note_session_file(&mut self, data: &serde_json::Value) {
-        self.session_file = data
+        let next = data
             .get("sessionFile")
             .and_then(|f| f.as_str())
             .map(String::from);
+        // 会话身份换了（切会话/新建/分叉）：先回「未知」，不串上一个会话的
+        // 信任结论（change `trust-visibility-and-approve` D5）；新报告由 pi 的
+        // `session_start` 重新送达。同会话的 get_state 刷新不动它。
+        if next != self.session_file {
+            self.set_trust_state(None);
+        }
+        self.session_file = next;
         self.sync_session_handle();
         // 确定点①③：探活落地与会话切换都经此，一并重读等待状态。
         self.refresh_wait();
@@ -726,7 +777,16 @@ impl App {
 
         // standalone 模式不装配工具桥（tool-bridge）：注入只属 embed/gpui 路径，
         // 由上游经 `EmbedConfig.tools` 提供清单与 executor（design D1）。
-        let mut client = match RpcClient::spawn(&binary, &[]) {
+        // 但信任报告扩展是**无条件**注入的（change `trust-visibility-and-approve`
+        // design D8）：三种运行形态都要能显示未信任提示，写文件失败时降级为「未知态」。
+        let trust_args = match pi_shell_rs::rpc::trust::launch_args() {
+            Ok(args) => args,
+            Err(e) => {
+                eprintln!("信任报告扩展注入失败（本次不显示未信任提示）: {e}");
+                Vec::new()
+            }
+        };
+        let mut client = match RpcClient::spawn(&binary, &trust_args) {
             Ok(c) => c,
             Err(e) => Self::fail_early(
                 &mut guard,
@@ -4404,12 +4464,25 @@ impl App {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                match raw.get("statusText").and_then(|v| v.as_str()) {
-                    Some(text) => {
-                        self.status_texts.insert(key, text.to_string());
-                    }
-                    None => {
-                        self.status_texts.remove(&key);
+                let text = raw.get("statusText").and_then(|v| v.as_str());
+                // 信任报告专用的那一格：不进通用分支，而是解成三态（change
+                // `trust-visibility-and-approve` D3：扩展只写机器记号，显示文案
+                // 由壳侧决定；未知/已信任都不占格）。
+                if key == pi_shell_rs::rpc::TRUST_STATUS_KEY {
+                    let state = match text {
+                        Some(pi_shell_rs::rpc::TRUST_STATUS_UNTRUSTED) => Some(false),
+                        Some(pi_shell_rs::rpc::TRUST_STATUS_TRUSTED) => Some(true),
+                        _ => None,
+                    };
+                    self.set_trust_state(state);
+                } else {
+                    match text {
+                        Some(text) => {
+                            self.status_texts.insert(key, text.to_string());
+                        }
+                        None => {
+                            self.status_texts.remove(&key);
+                        }
                     }
                 }
             }
@@ -6667,6 +6740,155 @@ mod input_tests {
             app.overlay,
             Some(crate::app::overlay::Overlay::ExtConfirm { .. })
         ));
+    }
+
+    /// 信任三态：未信任写格子并记 `Some(false)`，已信任与未知都不占格
+    /// （change `trust-visibility-and-approve` task 2.1/2.2）。
+    #[test]
+    fn trust_status_set_status_three_states() {
+        let mut app = App::new();
+        assert_eq!(
+            *app.trust_slot().read().unwrap(),
+            None,
+            "初始为未知态"
+        );
+        assert_eq!(app.status_text_joined(), None, "未知不显示格子");
+
+        // 未信任：写记号 → 状态格出现壳侧文案，三态为 Some(false)
+        app.handle_extension_request(&serde_json::json!({
+            "type":"extension_ui_request","id":"t1","method":"setStatus",
+            "statusKey": pi_shell_rs::rpc::TRUST_STATUS_KEY,
+            "statusText": pi_shell_rs::rpc::TRUST_STATUS_UNTRUSTED
+        }));
+        assert_eq!(*app.trust_slot().read().unwrap(), Some(false));
+        assert_eq!(
+            app.status_text_joined().as_deref(),
+            Some(App::TRUST_UNTRUSTED_LABEL),
+            "未信任显示状态格"
+        );
+
+        // 已信任：写另一记号 → 三态变 Some(true)，格子清掉
+        app.handle_extension_request(&serde_json::json!({
+            "type":"extension_ui_request","id":"t2","method":"setStatus",
+            "statusKey": pi_shell_rs::rpc::TRUST_STATUS_KEY,
+            "statusText": pi_shell_rs::rpc::TRUST_STATUS_TRUSTED
+        }));
+        assert_eq!(*app.trust_slot().read().unwrap(), Some(true));
+        assert_eq!(app.status_text_joined(), None, "已信任不显示格子");
+
+        // 未信任后又收到 null → 回未知态且不占格
+        app.handle_extension_request(&serde_json::json!({
+            "type":"extension_ui_request","id":"t3","method":"setStatus",
+            "statusKey": pi_shell_rs::rpc::TRUST_STATUS_KEY,
+            "statusText": pi_shell_rs::rpc::TRUST_STATUS_UNTRUSTED
+        }));
+        assert_eq!(*app.trust_slot().read().unwrap(), Some(false));
+        app.handle_extension_request(&serde_json::json!({
+            "type":"extension_ui_request","id":"t4","method":"setStatus",
+            "statusKey": pi_shell_rs::rpc::TRUST_STATUS_KEY,
+            "statusText": null
+        }));
+        assert_eq!(*app.trust_slot().read().unwrap(), None);
+        assert_eq!(app.status_text_joined(), None);
+    }
+
+    /// 信任报告专用格不与普通状态格互相覆盖（task 2.2）。
+    #[test]
+    fn trust_status_slot_coexists_with_other_status_keys() {
+        let mut app = App::new();
+        app.handle_extension_request(&serde_json::json!({
+            "type":"extension_ui_request","id":"m1","method":"setStatus",
+            "statusKey":"model","statusText":"claude"
+        }));
+        app.handle_extension_request(&serde_json::json!({
+            "type":"extension_ui_request","id":"m2","method":"setStatus",
+            "statusKey": pi_shell_rs::rpc::TRUST_STATUS_KEY,
+            "statusText": pi_shell_rs::rpc::TRUST_STATUS_UNTRUSTED
+        }));
+        assert_eq!(
+            app.status_text_joined().as_deref(),
+            Some("claude project untrusted (/trust)"),
+            "按 key 字母序拼接：model 在前、pi-shell-trust 在后"
+        );
+        // 清掉信任格不影响其它格
+        app.handle_extension_request(&serde_json::json!({
+            "type":"extension_ui_request","id":"m3","method":"setStatus",
+            "statusKey": pi_shell_rs::rpc::TRUST_STATUS_KEY,
+            "statusText": pi_shell_rs::rpc::TRUST_STATUS_TRUSTED
+        }));
+        assert_eq!(app.status_text_joined().as_deref(), Some("claude"));
+    }
+
+    /// 会话身份变更（切会话/新建/分叉）瞬间先回未知，不串旧会话结论（task 2.3）；
+    /// 同会话的 get_state 刷新不动它。
+    #[test]
+    fn trust_status_resets_when_session_changes() {
+        let mut app = App::new();
+        app.note_session_file(&serde_json::json!({
+            "sessionFile": "/d/2026-01-01T00-00-00-000Z_aaaa.jsonl"
+        }));
+        app.handle_extension_request(&serde_json::json!({
+            "type":"extension_ui_request","id":"r1","method":"setStatus",
+            "statusKey": pi_shell_rs::rpc::TRUST_STATUS_KEY,
+            "statusText": pi_shell_rs::rpc::TRUST_STATUS_UNTRUSTED
+        }));
+        assert_eq!(*app.trust_slot().read().unwrap(), Some(false));
+
+        // 同一会话的 get_state 刷新（路径未变）：结论保留
+        app.note_session_file(&serde_json::json!({
+            "sessionFile": "/d/2026-01-01T00-00-00-000Z_aaaa.jsonl"
+        }));
+        assert_eq!(
+            *app.trust_slot().read().unwrap(),
+            Some(false),
+            "同会话刷新不重置"
+        );
+
+        // 切到另一个会话：立刻回未知，状态格也清掉
+        app.note_session_file(&serde_json::json!({
+            "sessionFile": "/d/2026-01-02T00-00-00-000Z_bbbb.jsonl"
+        }));
+        assert_eq!(*app.trust_slot().read().unwrap(), None);
+        assert_eq!(app.status_text_joined(), None);
+
+        // 新报告到达后覆盖为新值
+        app.handle_extension_request(&serde_json::json!({
+            "type":"extension_ui_request","id":"r2","method":"setStatus",
+            "statusKey": pi_shell_rs::rpc::TRUST_STATUS_KEY,
+            "statusText": pi_shell_rs::rpc::TRUST_STATUS_TRUSTED
+        }));
+        assert_eq!(*app.trust_slot().read().unwrap(), Some(true));
+    }
+
+    /// 控制面与 App 读**同一份**信任真相（task 3.1/3.3 的接线）：App 收到报告后，
+    /// 持 `trust_slot()` 的 `HostApi` 立即读到同一值（与 embed/gpui 的接法同型）。
+    #[test]
+    fn trust_status_host_api_shares_app_state() {
+        let mut app = App::new();
+        let host = crate::app::host_api::HostApi::headless(
+            {
+                let (bin, args) = crate::test_util::drain();
+                crate::rpc::RpcClient::spawn(bin.to_str().unwrap(), &args)
+                    .expect("spawn 假 pi")
+                    .command_sender()
+            },
+            app.path_slot(),
+        )
+        .with_trust_slot(app.trust_slot());
+        assert_eq!(host.trust_state(), None, "未报告前为未知");
+
+        app.handle_extension_request(&serde_json::json!({
+            "type":"extension_ui_request","id":"h1","method":"setStatus",
+            "statusKey": pi_shell_rs::rpc::TRUST_STATUS_KEY,
+            "statusText": pi_shell_rs::rpc::TRUST_STATUS_UNTRUSTED
+        }));
+        assert_eq!(host.trust_state(), Some(false), "与 App 同一份真相");
+
+        // 切会话清空后控制面立即回未知（不串旧会话结论）。
+        app.note_session_file(&serde_json::json!({
+            "sessionFile": "/d/2026-01-01T00-00-00-000Z_zzzz.jsonl"
+        }));
+        assert_eq!(host.trust_state(), None);
     }
 
     #[test]

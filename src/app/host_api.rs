@@ -42,6 +42,10 @@ pub struct HostApi {
     /// 目录，与 `App::set_session_cwd` 同一值（已规范化）。`None` = 未注入，
     /// 回退 pi-shell 进程 cwd（与选择器同源）。
     session_cwd: Option<PathBuf>,
+    /// 项目信任三态槽（change `trust-visibility-and-approve` D6）：与 `App` 同一
+    /// 份 `Arc`，由 `with_trust_slot` 接入；未接入时恒为 `None`（未知）。
+    /// 只读，不发起任何命令往返。
+    trust_slot: Arc<RwLock<Option<bool>>>,
 }
 
 impl HostApi {
@@ -60,6 +64,7 @@ impl HostApi {
         "set_input_locked",
         "wait_state",
         "deliver",
+        "trust_state",
     ];
 
     /// 构造宿主会话操作句柄。
@@ -79,6 +84,7 @@ impl HostApi {
             sink,
             session_dir: None,
             session_cwd: None,
+            trust_slot: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -115,6 +121,28 @@ impl HostApi {
     pub fn with_session_cwd(mut self, cwd: Option<PathBuf>) -> Self {
         self.session_cwd = cwd.map(|p| crate::app::sessions::normalize_cwd(&p));
         self
+    }
+
+    /// 接入信任三态槽（change `trust-visibility-and-approve` D6）。
+    ///
+    /// 功能: 让控制面读到与 `App` 同一份信任状态（`App::trust_slot()` 的克隆）；
+    ///       不接入时 [`Self::trust_state`] 恒返未知；
+    /// 输入: slot — 共享槽（`None` 未知 / `Some(false)` 未信任 / `Some(true)` 已信任）；
+    /// 输出: `Self`（链式）；只换读点，不改变槽内值
+    pub fn with_trust_slot(mut self, slot: Arc<RwLock<Option<bool>>>) -> Self {
+        self.trust_slot = slot;
+        self
+    }
+
+    /// 查询当前 Agent 的项目信任状态（spec: 宿主查询项目信任状态）。
+    ///
+    /// 功能: 读共享槽得到三态结论（与界面状态格同源）；
+    /// 输入: 无；
+    /// 输出: `Some(true)` 已信任 / `Some(false)` 未信任 / `None` 未知（未收到报告、
+    ///       扩展缺席、切会话空窗或本句柄未接入槽）。纯读，无命令往返，锁中毒时
+    ///       取中毒值继续读（不 panic）
+    pub fn trust_state(&self) -> Option<bool> {
+        *self.trust_slot.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 取当前会话标识。
@@ -793,6 +821,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 信任三态查询：三态可区分、headless 可用、无命令往返
+    /// （change `trust-visibility-and-approve` task 3.1）。
+    #[test]
+    fn trust_state_reports_three_states_without_rpc() {
+        let slot: Arc<RwLock<Option<bool>>> = Arc::new(RwLock::new(None));
+        // headless（无界面实体）也能构造并读到未知。
+        let api = HostApi::headless(fake_commander(), handle(None)).with_trust_slot(slot.clone());
+        assert_eq!(api.trust_state(), None, "未报告 = 未知");
+
+        *slot.write().unwrap() = Some(false);
+        assert_eq!(api.trust_state(), Some(false), "报告未信任即可见");
+
+        *slot.write().unwrap() = Some(true);
+        assert_eq!(api.trust_state(), Some(true), "报告已信任即可见");
+
+        // 回未知（切会话清空）时不保留旧结论。
+        *slot.write().unwrap() = None;
+        assert_eq!(api.trust_state(), None);
+
+        // 未接入槽的句柄恒返未知（不猬）。
+        let plain = HostApi::headless(fake_commander(), handle(None));
+        assert_eq!(plain.trust_state(), None);
+    }
+
     /// 成文接口集合（spec: embedder-contract）：控制面方法与 SURFACE 逐项对齐。
     #[test]
     fn surface_lists_every_control_plane_method() {
@@ -808,6 +860,7 @@ mod tests {
                 "set_input_locked",
                 "wait_state",
                 "deliver",
+                "trust_state",
             ],
             "成文接口集合与实现脱节"
         );

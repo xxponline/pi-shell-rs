@@ -187,6 +187,7 @@ mod tests {
                 "unlock_input",
                 "wait_state",
                 "deliver",
+                "trust_state",
                 "result",
             ]
         );
@@ -209,6 +210,7 @@ mod tests {
                             | DebugAction::UnlockInput
                             | DebugAction::WaitState
                             | DebugAction::Deliver
+                            | DebugAction::TrustState
                     ),
                     "未知动作: {label}"
                 );

@@ -51,6 +51,12 @@ pub struct EmbedConfig {
     /// 「上游给内容、pi-shell-rs 送达」模式。`None` = 不注入：不起桥、
     /// 不加 `-e`、不加 env，行为与本能力引入前逐字节一致。
     pub tools: Option<crate::rpc::ToolInjection>,
+    /// 一次性放行本项目资源（change `trust-visibility-and-approve` D7）。
+    ///
+    /// `true` → pi 命令行追加 `--approve`；`false`（默认）→ **不追加任何**信任相关
+    /// 参数（保住既有 argv）。语义注意：pi 的 `--approve` 比「信任当前项目」更宽
+    /// ——压过 `trust.json` 已存的 `false`、对本次进程所有 cwd 生效，且**不写盘**。
+    pub approve: bool,
     /// 整帧取格观测句柄（`render-oracle` D7）：`Some` 时绘制链路挂
     /// [`crate::app::render_oracle::FrameCapture`]，观测方随时可取
     /// 「当前完整屏幕」（逐格字符与样式）。`None` = 不叠帧（纯透传）。
@@ -102,6 +108,16 @@ impl EmbeddedApp {
             }
             None => Vec::new(),
         };
+        // 信任报告扩展无条件注入（change `trust-visibility-and-approve` D8）：
+        // 不依赖 `config.tools`、不依赖桥；写文件失败则降级为「未知态」。
+        match pi_shell_rs::rpc::trust::launch_args() {
+            Ok(args) => extra_args.extend(args),
+            Err(e) => eprintln!("信任报告扩展注入失败（本次不显示未信任提示）: {e}"),
+        }
+        // 一次性放行（D7）：只在开启时追加 `--approve`，默认路径一个信任相关参数都不加。
+        if config.approve {
+            extra_args.push("--approve".to_string());
+        }
 
         let mut client =
             RpcClient::spawn_with(&binary, &extra_args, config.cwd.as_deref(), &env)
@@ -178,7 +194,8 @@ impl EmbeddedApp {
             app.path_slot(),
             EventSink::Channel(sources.keys.clone()),
         )
-        .with_session_cwd(config.cwd.clone());
+        .with_session_cwd(config.cwd.clone())
+        .with_trust_slot(app.trust_slot());
         let events = sources.events;
         let report = sources.report;
         let thread = crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Session, move || {
@@ -299,6 +316,16 @@ impl EmbeddedApp {
     ///       纯读，不产生任何命令往返
     pub fn session_id(&self) -> Option<String> {
         self.host.session_id()
+    }
+
+    /// 查询当前 Agent 的项目信任状态。
+    ///
+    /// 功能: 透出控制面的三态查询（与界面状态格同源）；
+    /// 输入: 无
+    /// 输出: `Some(true)` 已信任 / `Some(false)` 未信任 / `None` 未知（pi 未回报、
+    ///       扩展缺席或切会话空窗）。纯读，不产生任何命令往返
+    pub fn trust_state(&self) -> Option<bool> {
+        self.host.trust_state()
     }
 
     /// 列出当前可切换的会话。
@@ -502,8 +529,89 @@ mod tests {
         }
     }
 
-    /// 工具注入接线：`EmbedConfig.tools` 有值 → 子进程得到 `-e <文件>` 与
-    /// 桥 env；无值 → argv 无 `-e`、桥 env 为空（行为与本能力引入前一致）。
+    /// 嵌入句柄的信任三态查询：启动后尚无报告时为未知，不猬也不报错
+    /// （change `trust-visibility-and-approve` task 3.3）。
+    #[test]
+    fn embedded_trust_state_is_unknown_before_report() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("trust-embed-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let stub = write_arg_dump_stub(&dir);
+
+        let app = EmbeddedApp::spawn(EmbedConfig {
+            pi_bin: Some(stub.to_str().unwrap().to_string()),
+            cwd: Some(dir.clone()),
+            cols: 40,
+            rows: 10,
+            ..Default::default()
+        })
+        .expect("embed spawn");
+        assert_eq!(
+            app.trust_state(),
+            None,
+            "假 pi 不会回报信任状态，查询必须是未知而非猜测"
+        );
+        app.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `EmbedConfig.approve`：默认不追任何信任参数，开启后 argv 含 `--approve`
+    /// （change `trust-visibility-and-approve` task 4.1）。
+    #[test]
+    fn approve_flag_only_added_when_requested() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("approve-embed-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let stub = write_arg_dump_stub(&dir);
+
+        // approve = false（Default）：argv 中无 --approve / --no-approve。
+        let off = EmbeddedApp::spawn(EmbedConfig {
+            pi_bin: Some(stub.to_str().unwrap().to_string()),
+            cwd: Some(dir.clone()),
+            cols: 40,
+            rows: 10,
+            ..Default::default()
+        })
+        .expect("embed spawn");
+        let dump = wait_file(&dir.join("argv.txt"));
+        assert!(!dump.contains("--approve"), "默认不得放行: {dump:?}");
+        assert!(!dump.contains("--no-approve"), "也不得显式关: {dump:?}");
+        off.shutdown();
+
+        // approve = true：argv 尾部含 --approve（其余参数不变）。
+        let _ = fs::remove_file(dir.join("argv.txt"));
+        let on = EmbeddedApp::spawn(EmbedConfig {
+            pi_bin: Some(stub.to_str().unwrap().to_string()),
+            cwd: Some(dir.clone()),
+            cols: 40,
+            rows: 10,
+            approve: true,
+            ..Default::default()
+        })
+        .expect("embed spawn with approve");
+        let dump = wait_file(&dir.join("argv.txt"));
+        let lines: Vec<&str> = dump.lines().collect();
+        assert_eq!(&lines[..2], ["--mode", "rpc"], "基础参数不变: {dump:?}");
+        assert!(
+            lines[..lines.len() - 1].contains(&"--approve"),
+            "开启后必须带 --approve: {dump:?}"
+        );
+        assert!(
+            !dump.contains("--no-approve"),
+            "不另加反向参数: {dump:?}"
+        );
+        on.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 工具注入接线：`EmbedConfig.tools` 有值 → 子进程得到桥的 `-e <文件>` 与
+    /// 桥 env；无值 → argv 仍只剩信任报告扩展的 `-e`（无条件注入），桥 env 为空。
     #[test]
     fn tool_injection_reaches_child_argv_and_env() {
         let unique = std::time::SystemTime::now()
@@ -525,19 +633,33 @@ mod tests {
         .expect("embed spawn");
         let dump = wait_file(&dir.join("argv.txt"));
         let plain_lines: Vec<&str> = dump.lines().collect();
+        // 无工具注入时 argv 只有 `--mode rpc -e <信任报告扩展>`（无条件注入）。
         assert_eq!(
-            &plain_lines[..2],
-            ["--mode", "rpc"],
-            "不注入时命令行只有 --mode rpc: {dump:?}"
+            &plain_lines[..3],
+            ["--mode", "rpc", "-e"],
+            "不注入工具时命令行只有基础参数与信任扩展: {dump:?}"
         );
         assert!(
-            !plain_lines[..plain_lines.len() - 1].contains(&"-e"),
+            std::path::Path::new(plain_lines[3]).is_file(),
+            "信任扩展文件必须已写出: {dump:?}"
+        );
+        let plain_src = fs::read_to_string(plain_lines[3]).unwrap();
+        assert!(
+            plain_src.contains("isProjectTrusted"),
+            "无工具注入时加载的必须是信任报告扩展: {dump:?}"
+        );
+        assert!(
+            !plain_src.contains("PI_SHELL_TOOL_BRIDGE_ADDR"),
             "默认不得加载桥扩展: {dump:?}"
         );
         assert_eq!(
             plain_lines[plain_lines.len() - 1],
             "|",
             "桥 env 必须为空（ADDR|TOKEN 均为空）: {dump:?}"
+        );
+        assert!(
+            !dump.contains("--approve") && !dump.contains("--no-approve"),
+            "默认不追任何信任相关参数: {dump:?}"
         );
         plain.shutdown();
 
@@ -565,14 +687,25 @@ mod tests {
         .expect("embed spawn with tools");
         let dump = wait_file(&dir.join("argv.txt"));
         let lines: Vec<&str> = dump.lines().collect();
-        // argv 形如 `--mode rpc -e <tmp>.ts`（前两段与既有行为一致）。
+        // argv 形如 `--mode rpc -e <tmp>.ts`（前三段与既有行为一致）。
         assert_eq!(&lines[..3], ["--mode", "rpc", "-e"], "argv: {dump:?}");
         assert!(
             std::path::Path::new(lines[3]).is_file(),
             "-e 指向的扩展文件必须已写出: {dump:?}"
         );
         assert!(lines[3].ends_with(".ts"), "扩展必须是 TS: {dump:?}");
-        let (addr, token) = lines[4].split_once('|').expect("addr|token 行");
+        // 第二个 `-e` 是信任报告扩展，两个 `-e` 并存（pi 支持多个 `-e`）。
+        assert_eq!(lines[4], "-e", "argv: {dump:?}");
+        assert!(
+            std::path::Path::new(lines[5]).is_file(),
+            "信任扩展文件必须已写出: {dump:?}"
+        );
+        let trust_src = fs::read_to_string(lines[5]).unwrap();
+        assert!(
+            trust_src.contains("isProjectTrusted"),
+            "第二个 -e 必须指向信任报告扩展: {dump:?}"
+        );
+        let (addr, token) = lines[6].split_once('|').expect("addr|token 行");
         assert!(addr.starts_with("127.0.0.1:"), "只监听回环: {addr}");
         assert!(!token.is_empty(), "token 必须非空");
         assert!(

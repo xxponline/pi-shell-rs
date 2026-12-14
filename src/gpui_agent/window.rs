@@ -209,7 +209,13 @@ pub fn run_with(opts: RunOptions) {
         }
     };
     // 桥服务端随进程存活（drop 即停监听）：放在 run() 栈上，闭包只借不取。
-    let (args, env) = (bridge.args.clone(), bridge.env.clone());
+    let (mut args, env) = (bridge.args.clone(), bridge.env.clone());
+    // 信任报告扩展无条件注入（change `trust-visibility-and-approve` D8）：
+    // 与本路径必有的工具桥 `-e` 并存（pi 支持多个 `-e`）。
+    match crate::rpc::trust::launch_args() {
+        Ok(trust_args) => args.extend(trust_args),
+        Err(e) => eprintln!("信任报告扩展注入失败（本次不显示未信任提示）: {e}"),
+    }
     // 会话句柄先取出（伴生等待文件定位），桥本体随后留栈保活。
     let session_handle = bridge.server.session_handle();
     let _bridge = bridge.server;

@@ -27,6 +27,8 @@ pub enum DebugAction {
     WaitState,
     /// 交付反馈（等待标识取当前等待，正文取输入框）。
     Deliver,
+    /// 查询项目信任状态（信任 / 未信任 / 未知）并回填输出框。
+    TrustState,
 }
 
 /// 调试项：**只有这三类控件**，枚举本身即"未知类型不可表达"的保证。
@@ -209,6 +211,10 @@ impl DebugSubsystem {
             label: "deliver".into(),
             action: DebugAction::Deliver,
         });
+        sub.register(DebugItem::Button {
+            label: "trust_state".into(),
+            action: DebugAction::TrustState,
+        });
         sub.register(DebugItem::Output {
             id: "out".into(),
             label: "result".into(),
@@ -232,6 +238,7 @@ impl DebugSubsystem {
         ("set_input_locked", "unlock_input"),
         ("wait_state", "wait_state"),
         ("deliver", "deliver"),
+        ("trust_state", "trust_state"),
     ];
 }
 

@@ -284,6 +284,34 @@ label（条目名；`/` 菜单中 value==label 视觉不变）。
 **与等待叠加**：两者可同时成立；此时黄条与占位**呈现等待优先**（等待带
 标识、信息量更大），闸门行为本身不受影响。
 
+## 项目未信任提示（trust-visibility-and-approve）
+
+pi 的项目信任是**加载门**：未信任时 `.pi/settings.json`、`.pi/mcp.json`、
+`.pi/extensions|skills|prompts|themes`、`SYSTEM.md`、`APPEND_SYSTEM.md` 与
+（含祖先目录的）`.agents/skills` 全部**被跳过**。RPC 模式没有 pi 的交互式信任
+选择器，所以本仓用一条注入扩展把状态报回来：
+
+```
+bridge-extension/trust.ts   session_start → ctx.isProjectTrusted()
+        │  ctx.ui.setStatus("pi-shell-trust", "trusted" | "untrusted")
+        ▼
+App（解成三态）  Some(false) → 状态格写 `project untrusted (/trust)`
+                Some(true) / None → 不占格
+```
+
+- **只在未信任时显示**：已信任与「未知」（扩展未回报、启动未完成、切会话空窗）
+  都不占状态格，界面与无此能力时一致。
+- **未知不猬**：没有报告时不会当作已信任，宿主查询也返回未知。
+- **每次 `session_start` 重报**（启动/新建/恢复/分叉/`/reload`）；切会话瞬间先
+  回未知，不串上一个会话的结论。
+- 注入是**无条件**的（任何形态、无论有没有工具注入）；写临时文件失败只打一行
+  stderr 降级为未知，不阻断启动。
+- 消除提示的办法与 pi 一致：`/trust` 落盘信任决定后**重启**（本仓 `/trust` 只
+  写当前 cwd 一条，不含 pi 的 Trust parent / session-only 三项）。
+- `--approve`（仅嵌入侧 `EmbedConfig.approve`）：一次性放行，**比「信任当前项目」
+  更宽**——压过 `trust.json` 里已存的 `false`、对本次进程所有 cwd 生效，且不写盘；
+  standalone TUI 无此开关（需要时用 `pi_args` 透传）。
+
 ## 与原生 pi 的已知差异
 
 - **不支持的 markdown**：表格按原文纯文本显示；LaTeX/mermaid 不渲染
@@ -315,6 +343,9 @@ label（条目名；`/` 菜单中 value==label 视觉不变）。
   终端上换行请用 Ctrl+J，undo 无替代键）。
 - 输入区超长单行按水平滚动显示（不视觉换行）；Tab 纯路径补全已落地
   （`add-path-tab-completion`）。
+- **未信任提示位置不同**：pi 在聊天区画一行黄色文字（`This project is not trusted…`），
+  本仓改为状态栏常驻状态格 `project untrusted (/trust)`（见「项目未信任提示」）；
+  已信任时两边都不提示。
 
 ## GPUI 构建模式（可选特性 `gpui-support`）
 
