@@ -20,6 +20,8 @@ pub enum HitKind {
     Tool(String),
     /// thinking 块（全局渲染序号，空块也计数，design D2）。
     Thinking(usize),
+    /// skill 调用消息块（全局消息序号，与 MessageStart 同源）。
+    Skill(usize),
     /// 语义消息起点（用户/assistant 条目首逻辑行的全局序号，add-
     /// prompt-jump-scroll-keys design D1——无覆盖表，点击 no-op、
     /// 跳转取区间起点）。
@@ -1466,6 +1468,38 @@ mod tests {
                 "断行数不一致 w={w}"
             );
         }
+    }
+
+    /// skill 命中优先级：同一首行同时有 Skill(seq) 与 MessageStart(seq) 时
+    /// 内容类命中在前（hit_at 首匹配取 Skill），尾部用户文本行无命中。
+    #[test]
+    fn skill_hit_precedes_message_start_and_tail_is_unmarked() {
+        let meta = vec![
+            vec![HitKind::Skill(0), HitKind::MessageStart(0)],
+            vec![HitKind::Skill(0)],
+            vec![],
+            vec![HitKind::MessageStart(1)],
+        ];
+        let hits = collect_hits(&meta);
+        assert_eq!(
+            (hits[0].start, hits[0].end, &hits[0].kind),
+            (0, 2, &HitKind::Skill(0)),
+            "skill 两行成段且排在 MessageStart 前: {hits:?}"
+        );
+        let first_row = hits
+            .iter()
+            .find(|h| h.start == 0 && h.end > 0)
+            .expect("首行有命中");
+        assert_eq!(first_row.kind, HitKind::Skill(0), "首行点击命中 Skill 而非 MessageStart");
+        assert!(
+            !hits.iter().any(|h| h.start <= 2 && 2 < h.end),
+            "尾部用户文本行（行 2）无命中: {hits:?}"
+        );
+        assert_eq!(
+            hits.last().map(|h| (&h.kind, h.start, h.end)),
+            Some((&HitKind::MessageStart(1), 3, 4)),
+            "后续消息起点保留"
+        );
     }
 
     /// 中性 ⇄ ratatui 转换无损（无 alignment 行）：往返后文本与样式全等。

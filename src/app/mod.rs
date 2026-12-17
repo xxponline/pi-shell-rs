@@ -52,7 +52,10 @@ pub use crate::app::event::{EventSink, UiEvent};
 pub use crate::app::wrap::{GridLine, GridSeg};
 /// GPUI 条目渲染的偏好类型（additive 导出；chat 模块本身保持私有）。
 #[cfg(feature = "gpui-support")]
-pub(crate) use chat::{bash_entry_model, notice_model, thinking_seqs, thinking_visible};
+pub(crate) use chat::{
+    bash_entry_model, notice_model, skill_collapsed_text, skill_markdown, thinking_seqs,
+    thinking_visible,
+};
 /// GPUI 工具卡中性模型与段类型（与 TUI 同源，additive 导出）。
 #[cfg(feature = "gpui-support")]
 pub(crate) use tools::{Seg, SegRole, tool_card_model_ctx};
@@ -231,6 +234,9 @@ pub struct App {
     /// thinking 单块展开覆盖表（全局渲染序号 → 是否展开；Ctrl+T 全局切换时
     /// 清空，design D3——≡ pi setHideThinkingBlock 的 overrides.clear()）。
     thinking_overrides: HashMap<usize, bool>,
+    /// skill 调用块单块展开覆盖表（全局消息序号 → 是否展开；Ctrl+O 全局
+    /// 切换/会话重建时清空，覆盖优先于全局 `expand_tools`）。
+    skill_overrides: HashMap<usize, bool>,
     /// 滚动条瞬态状态（add-message-scrollbar design D3）：visible 仅由滚动
     /// 活动点亮（内容超视口才亮）、activity=最近滚动移动、hovered=悬停
     /// （压制判隐）、drag=拖拽 scrub 中（4.2）。
@@ -398,6 +404,7 @@ impl App {
             scroll: ChatScroll::default(),
             user_tool_expanded: HashMap::new(),
             thinking_overrides: HashMap::new(),
+            skill_overrides: HashMap::new(),
             scrollbar_visible: false,
             scrollbar_activity: None,
             scrollbar_hovered: false,
@@ -493,6 +500,22 @@ impl App {
     ///       调用方回退 pi-shell 进程 cwd（TUI 与默认启动）
     pub fn session_cwd(&self) -> Option<&std::path::Path> {
         self.session_cwd.as_deref()
+    }
+
+    /// 取补全等同源消费者的**生效工作目录**（`fix-completion-cwd-scope` D1
+    /// 统一读取点）。
+    ///
+    /// 功能: 会话工作目录锚点优先、未注入回退 pi-shell 进程 cwd——`@` 文件
+    ///       补全与 Tab 路径补全的基准目录只在此处收敛回退链，避免多处各写
+    ///       一份回退逻辑漂移；
+    /// 输入: 无（读 `session_cwd` 槽与进程 cwd）；
+    /// 输出: 已注入时返回规范化锚点（绝对路径）；未注入时返回进程 cwd；
+    ///       进程 cwd 读取失败时回退空路径（消费方按空路径列目录，不 panic）
+    pub fn effective_cwd(&self) -> std::path::PathBuf {
+        self.session_cwd()
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default()
     }
 
     /// 取稳定会话路径槽（宿主会话操作句柄的原料之一）。
@@ -1366,13 +1389,15 @@ impl App {
         // 全文 wrap 保留供选区绝对行号。主题必须吃 self.theme——否则默认
         // 主题渲染会把 MD_CACHE 重填为默认色（选区点击后下一帧漏回旧色）。
         let (state, cache) = (&mut self.state, &mut self.layout_cache);
-        cache.refresh(
+        cache.refresh_ctx_with_skill(
             state,
             flags,
             &self.user_tool_expanded,
             &self.thinking_overrides,
+            &self.skill_overrides,
             &self.theme,
             self.chat_area.width,
+            None,
         );
         let chunks = cache.chunks();
         // 全文窗口：height = content_len → 窗口即全文（行号 = 绝对行）。
@@ -1610,7 +1635,7 @@ impl App {
     }
 
     /// 左键按下分发（add-select-to-copy design D4/D8）：滚动条列先被
-    /// 消费；浮层早退；组件行（Tool/Thinking）走既有点击并清选区；
+    /// 消费；浮层早退；组件行（Tool/Thinking/Skill）走既有点击并清选区；
     /// 背景（MessageStart/普通行/行界外）落起选（行界外由 start 拒绝）。
     ///
     /// 输入: x/y — 0-based 屏幕坐标
@@ -1623,7 +1648,9 @@ impl App {
             return false;
         }
         match self.hit_at(y) {
-            Some(wrap::HitKind::Tool(_)) | Some(wrap::HitKind::Thinking(_)) => {
+            Some(wrap::HitKind::Tool(_))
+            | Some(wrap::HitKind::Thinking(_))
+            | Some(wrap::HitKind::Skill(_)) => {
                 let clicked = self.handle_click(y);
                 let cleared = self.clear_selection();
                 clicked || cleared
@@ -1650,6 +1677,7 @@ impl App {
             // 共享切换入口（design D4/D1）：TUI 命中与 GPUI 卡片/块点击同源。
             wrap::HitKind::Tool(id) => self.toggle_tool_expanded(&id),
             wrap::HitKind::Thinking(seq) => self.toggle_thinking_block(seq),
+            wrap::HitKind::Skill(seq) => self.toggle_skill_expanded(seq),
             wrap::HitKind::MessageStart(_) => {
                 // 消息起点行点击无动作（add-prompt-jump design D5，
                 // 观察等价 pi 内容行点击；该 kind 不携带状态）。
@@ -1702,6 +1730,38 @@ impl App {
             &format!("thinking block {seq} expanded -> {}", !effective),
         );
         self.layout_cache.invalidate_thinking(seq);
+    }
+
+    /// 翻转 skill 调用块单块展开覆盖（TUI 命中分发与 GPUI 点击共用）。
+    ///
+    /// 功能: 按当前生效值取反写回覆盖表，记录 key 日志并精确失效该块
+    ///       布局缓存（只影响该用户条目）；
+    /// 输入: seq — skill 块的全局消息序号；
+    /// 输出: 无返回值；副作用 = 写 `skill_overrides`、
+    ///       `layout_cache.invalidate_skill(seq)`。
+    pub(crate) fn toggle_skill_expanded(&mut self, seq: usize) {
+        let effective = self.skill_expanded_effective(seq);
+        self.skill_overrides.insert(seq, !effective);
+        self.log_event(
+            "key",
+            &format!("skill block {seq} expanded -> {}", !effective),
+        );
+        self.layout_cache.invalidate_skill(seq);
+    }
+
+    /// skill 调用块单块渲染生效值（覆盖优先、否则全局 `expand_tools`）。
+    ///
+    /// 输入: seq — skill 块的全局消息序号；
+    /// 输出: 渲染态是否展开（覆盖表命中取覆盖值，可压过全局展开）
+    pub(crate) fn skill_expanded_effective(&self, seq: usize) -> bool {
+        crate::app::chat::skill_expanded_effective(
+            seq,
+            crate::app::chat::RenderFlags {
+                show_thinking: self.show_thinking,
+                expand_tools: self.expand_tools,
+            },
+            &self.skill_overrides,
+        )
     }
 
     /// thinking 单块渲染生效值（单块覆盖优先、否则全局；OR 规则与
@@ -3523,7 +3583,9 @@ impl App {
     ///       无路径 token / 零候选（静默，无错误提示）
     fn open_path_completion(&mut self, force: bool, explicit_tab: bool) -> PathOpen {
         let text_before = self.cursor_text_before();
-        let base = std::env::current_dir().unwrap_or_default();
+        // 基准目录 = 会话工作目录（fix-completion-cwd-scope D2：注入锚点优先，
+        // 未注入回退进程 cwd，与 @ 补全/force 续算同源）
+        let base = self.effective_cwd();
         let Some((prefix, items)) = autocomplete::path_suggestions(&text_before, &base, force)
         else {
             return PathOpen::None;
@@ -3607,7 +3669,8 @@ impl App {
             None => {
                 // `@文件` 补全（本地 readdir + 可选 fd；斜杠未命中时才尝试，
                 // 空候选/无 @ 静默关闭——spec：目录不存在不报错）
-                let base = std::env::current_dir().unwrap_or_default();
+                // 基准目录同上（D2）：@ 补全与下方 force 路径续算共用同一 base
+                let base = self.effective_cwd();
                 match autocomplete::at_suggestions(text_before, &base) {
                     Some((prefix, items)) => {
                         self.completion = autocomplete::CompletionState {
@@ -4110,6 +4173,9 @@ impl App {
                 // 广播 setExpanded(新全局值)——全局切换后所有卡跟随新全局，
                 // 此后单卡点击仍可独立切换（spec 场景 4）。
                 self.user_tool_expanded.clear();
+                // skill 单块覆盖同点清空（≡ pi setToolsExpanded 遍历广播）：
+                // 全局切换后所有 skill 块跟随新全局，随后单块点击仍可独立切换。
+                self.skill_overrides.clear();
                 self.log_event("key", &format!("tools toggled -> {}", self.expand_tools));
                 None
             }
@@ -4886,6 +4952,8 @@ impl App {
                 // 工具 id）；load_messages 又是 transcript 唯一整体重写点，
                 // 在此单点清表防旧覆盖错块（design D6）。
                 self.thinking_overrides.clear();
+                // skill 单块键同为全局消息序号，跨会话必撞：同点清表。
+                self.skill_overrides.clear();
                 // 选区坐标指向被替换的 transcript（add-select-to-copy
                 // design D7，pi #9311 同理）。
                 self.clear_selection();
@@ -5115,6 +5183,7 @@ impl App {
             scroll: self.scroll,
             tool_expanded: Some(&self.user_tool_expanded),
             thinking_overrides: Some(&self.thinking_overrides),
+            skill_overrides: Some(&self.skill_overrides),
             // 任务 4.1 接瞬态状态（visible/hovered；design D3）。
             scrollbar: if self.scrollbar_visible {
                 Some(wrap::ScrollbarOverlay {
@@ -5365,6 +5434,90 @@ mod input_tests {
         app.apply_intent(ctrl_t, intent);
         assert!(!app.show_thinking);
         assert!(app.thinking_overrides.is_empty());
+    }
+
+    /// 任务 2.3：click 路由 Skill——组件行点击切换单块并清选区，不开始新拖选；
+    /// 单块独立于全局与他块；再点恢复；浮层下忽略。
+    #[test]
+    fn click_toggles_skill_block_and_clears_selection() {
+        let mut app = selection_test_app();
+        app.card_hits = vec![
+            wrap::Hit { start: 2, end: 4, kind: wrap::HitKind::Skill(0) },
+            wrap::Hit { start: 8, end: 10, kind: wrap::HitKind::Skill(1) },
+        ];
+        assert!(!app.expand_tools, "全局默认折叠");
+
+        // 先在背景起选并拖出非空选区
+        let _ = app.handle_pointer_down(5, 6); // row5，不在 Skill 命中区间
+        assert!(app.selection.is_some(), "背景起选");
+        let _ = app.handle_pointer_drag(10, 8);
+        let _ = app.handle_pointer_up(); // 结束拖拽，保留选区显示
+
+        // 点击 Skill(0) 行（row2 → y=3）：切换单块 + 清选区，且不开始新选区
+        assert!(app.handle_pointer_down(3, 3), "组件点击需重绘");
+        assert_eq!(app.skill_overrides.get(&0), Some(&true), "seq0 展开");
+        assert!(!app.skill_overrides.contains_key(&1), "seq1 不动");
+        assert!(!app.expand_tools, "全局开关不变");
+        assert!(app.selection.is_none(), "点击 skill 块清除选区");
+        assert!(!app.selection_press_active, "不开始拖选");
+        assert!(app.skill_expanded_effective(0));
+        assert!(!app.skill_expanded_effective(1));
+
+        // 再点恢复折叠（覆盖写 false）
+        assert!(app.handle_click(3));
+        assert_eq!(app.skill_overrides.get(&0), Some(&false));
+
+        // 点 Skill(1) 仅动 seq1
+        assert!(app.handle_pointer_down(2, 9));
+        assert_eq!(app.skill_overrides.get(&1), Some(&true));
+        assert_eq!(app.skill_overrides.get(&0), Some(&false), "seq0 保持独立");
+
+        // 浮层打开时点击被忽略
+        app.overlay = Some(Overlay::Tree {
+            tree: Vec::new(),
+            leaf_id: None,
+            rows: Vec::new(),
+            cursor: 0,
+            folded: std::collections::HashSet::new(),
+            filter: crate::app::tree::FilterMode::Default,
+            search: String::new(),
+            loading: true,
+            seq: 0,
+        });
+        assert!(!app.handle_click(3), "浮层下点击忽略");
+        assert_eq!(app.skill_overrides.get(&0), Some(&false), "覆盖表不变");
+    }
+
+    /// 任务 2.3：Ctrl+O 全局联动覆盖单块 skill 状态——全局翻转清空覆盖表，
+    /// 所有块跟随新全局，随后单块点击仍可独立切换。
+    #[test]
+    fn ctrl_o_clears_skill_overrides_and_all_follow_global() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = App::new();
+        app.skill_overrides.insert(0, true);
+        app.skill_overrides.insert(2, false);
+        assert!(!app.expand_tools);
+
+        let ctrl_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        let intent = App::key_intent(ctrl_o, false);
+        assert_eq!(intent, KeyIntent::ToggleTools);
+        app.apply_intent(ctrl_o, intent);
+        assert!(app.expand_tools, "全局翻转为展开");
+        assert!(app.skill_overrides.is_empty(), "单块覆盖被清空");
+        assert!(app.skill_expanded_effective(0), "跟随新全局展开");
+        assert!(app.skill_expanded_effective(2));
+
+        // 全局展开下单块点击仍可独立折叠（覆盖优先于全局）
+        app.toggle_skill_expanded(0);
+        assert_eq!(app.skill_overrides.get(&0), Some(&false));
+        assert!(!app.skill_expanded_effective(0));
+        assert!(app.skill_expanded_effective(2), "他块仍跟随全局");
+
+        // 再按全局 → 折叠且覆盖再次清空
+        app.apply_intent(ctrl_o, intent);
+        assert!(!app.expand_tools);
+        assert!(app.skill_overrides.is_empty());
+        assert!(!app.skill_expanded_effective(0));
     }
 
     /// 选区测试用会话：1 行用户 + 20 行 assistant（含一行中文）。
@@ -7045,6 +7198,29 @@ mod input_tests {
         assert!(app.state.entries().len() >= 2, "transcript 已被替换");
     }
 
+    /// 任务 2.3：会话重建（Messages 应答）清空 skill 单块覆盖，恢复跟随全局。
+    #[test]
+    fn session_reload_clears_skill_overrides() {
+        let mut app = App::new();
+        app.expand_tools = true;
+        app.skill_overrides.insert(0, false);
+        app.skill_overrides.insert(2, true);
+
+        app.handle_async_data(
+            AsyncKind::Messages,
+            0,
+            &serde_json::json!({"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "new session"}]}
+            ]}),
+        );
+
+        assert!(app.skill_overrides.is_empty(), "重建后 skill 单块覆盖清空");
+        assert!(
+            app.skill_expanded_effective(0),
+            "恢复跟随当前全局展开开关"
+        );
+    }
+
     /// fix-host-restore-entry 2.1：会话重建清空本地压缩排队——旧会话
     /// 运行态不带入新会话（tui-app：旧队列状态被重置）。
     #[test]
@@ -8327,6 +8503,158 @@ mod input_tests {
         assert!(matches!(app.open_path_completion(true, true), PathOpen::Menu(_)));
         assert!(matches!(app.open_path_completion(false, true), PathOpen::None));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 进程 cwd 对照标记文件的清理守卫（`fix-completion-cwd-scope` D4）：
+    /// 锚点敏感用例在 pi-shell 进程 cwd（仓根）临时放一个 `launch-only.txt`
+    /// 作负例对照——断言 panic 时也随 Drop 删掉，不给仓根留残留。
+    struct LaunchMarker(std::path::PathBuf);
+
+    impl Drop for LaunchMarker {
+        /// 功能: 删掉标记文件（错误忽略）；输入: self（持有标记路径）；
+        /// 输出: 无返回值，副作用为尽力删除
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// 造唯一临时锚点目录并放入一个标记文件（补全锚点敏感用例共用，D4）。
+    ///
+    /// 功能: 在系统临时目录建唯一目录 → 写入标记文件 → 建一个同级子目录
+    ///       （保证顶层候选 ≥2 条，避开 force+显式 Tab 的单条自动应用分支）；
+    /// 输入: tag — 目录名前缀（同一测试内唯一）；marker — 目录内文件名；
+    /// 输出: (规范化后的锚点目录, 标记文件路径)；调用方用 `remove_dir_all`
+    ///       删锚点目录即可连带清理
+    fn plant_completion_anchor(tag: &str, marker: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let raw = std::env::temp_dir().join(format!(
+            "completion-anchor-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&raw).unwrap();
+        let file = raw.join(marker);
+        std::fs::write(&file, "anchor\n").unwrap();
+        std::fs::create_dir_all(raw.join("subdir")).unwrap();
+        (crate::app::sessions::normalize_cwd(&raw), file)
+    }
+
+    /// 任务 1.2：`effective_cwd()` 回退链——注入取规范化锚点、未注入回退
+    /// 进程 cwd、注入 `None` 复位（`fix-completion-cwd-scope` D1）。
+    #[test]
+    fn effective_cwd_follows_injected_session_cwd() {
+        let mut app = App::new();
+        let proc = std::env::current_dir().unwrap_or_default();
+        assert_eq!(app.effective_cwd(), proc, "未注入应回退进程 cwd");
+
+        // 注入临时目录 → 返回规范化值（canonicalize + 剥 verbatim，
+        // set_session_cwd 已统一 normalize_cwd）
+        let (anchor, _file) = plant_completion_anchor("effective", "anchor-only.txt");
+        app.set_session_cwd(Some(anchor.clone()));
+        assert_eq!(app.effective_cwd(), anchor, "已注入应取锚点");
+
+        // 相对路径注入 → 归一为绝对路径
+        app.set_session_cwd(Some(std::path::PathBuf::from(".")));
+        assert!(app.effective_cwd().is_absolute(), "相对注入应绝对化");
+
+        // 复位 None → 回到进程 cwd（TUI/未带 --cwd 启动行为不变）
+        app.set_session_cwd(None);
+        assert_eq!(app.effective_cwd(), proc, "复位后应回退进程 cwd");
+        let _ = std::fs::remove_dir_all(&anchor);
+    }
+
+    /// 任务 3.1：注入锚点 ≠ 进程 cwd 时，Tab 路径补全列锚点目录
+    /// （`fix-completion-cwd-scope` D4；spec path-completion：注入工作目录
+    /// 与进程 cwd 不一致）。
+    #[test]
+    fn path_completion_anchors_on_injected_session_cwd() {
+        // 对照组：进程 cwd（仓根）放 launch-only.txt，锚点目录放 anchor-only.txt
+        let launch_marker = std::env::current_dir()
+            .unwrap_or_default()
+            .join("launch-only.txt");
+        std::fs::write(&launch_marker, "launch\n").unwrap();
+        let _guard = LaunchMarker(launch_marker);
+
+        let (anchor, _file) = plant_completion_anchor("path", "anchor-only.txt");
+        let mut app = App::new();
+        app.set_session_cwd(Some(anchor.clone()));
+
+        // 非空 token（非 force）：候选来自锚点目录，不含进程 cwd 条目
+        app.editor.replace("anchor-");
+        match app.open_path_completion(false, true) {
+            PathOpen::Menu(st) => {
+                assert!(
+                    st.items.iter().any(|i| i.label == "anchor-only.txt"),
+                    "应列锚点条目: {:?}",
+                    st.items
+                );
+                assert!(
+                    !st.items.iter().any(|i| i.label == "launch-only.txt"),
+                    "不应列进程 cwd 条目: {:?}",
+                    st.items
+                );
+            }
+            other => panic!("锚点命中应开菜单: {other:?}"),
+        }
+
+        // 空 token + force（空白前缀按 Tab）：列锚点顶层而非进程 cwd 顶层
+        app.editor.replace("");
+        match app.open_path_completion(true, true) {
+            PathOpen::Menu(st) => {
+                assert!(
+                    st.items.iter().any(|i| i.label == "anchor-only.txt"),
+                    "空白+Tab 应列锚点顶层: {:?}",
+                    st.items
+                );
+                assert!(
+                    !st.items.iter().any(|i| i.label == "launch-only.txt"),
+                    "不应列进程 cwd 顶层: {:?}",
+                    st.items
+                );
+            }
+            other => panic!("空白+Tab 应列锚点顶层: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&anchor);
+    }
+
+    /// 任务 3.2：注入锚点 ≠ 进程 cwd 时，`@` 文件补全列锚点目录
+    /// （`fix-completion-cwd-scope` D4；spec file-completion：注入工作目录
+    /// 与进程 cwd 不一致）。
+    #[test]
+    fn at_file_completion_anchors_on_injected_session_cwd() {
+        // 对照组同 3.1：进程 cwd 的 launch-only.txt 不得混进候选
+        let launch_marker = std::env::current_dir()
+            .unwrap_or_default()
+            .join("launch-only.txt");
+        std::fs::write(&launch_marker, "launch\n").unwrap();
+        let _guard = LaunchMarker(launch_marker);
+
+        let (anchor, _file) = plant_completion_anchor("atfile", "anchor-only.txt");
+        let mut app = App::new();
+        app.set_session_cwd(Some(anchor.clone()));
+
+        // 编辑器输入 @anchor → refresh_completion 重算（fd 递归根同为锚点）
+        app.editor.replace("@anchor");
+        app.refresh_completion();
+        assert!(app.completion.open, "@应开文件菜单");
+        assert!(
+            matches!(app.completion.kind, Some(autocomplete::CompletionKind::AtFile)),
+            "kind 应为 AtFile: {:?}",
+            app.completion.kind
+        );
+        assert!(
+            app.completion.items.iter().any(|i| i.value == "@anchor-only.txt"),
+            "候选应来自锚点目录: {:?}",
+            app.completion.items
+        );
+        assert!(
+            !app.completion.items.iter().any(|i| i.label.contains("launch-only")),
+            "不应含进程 cwd 条目: {:?}",
+            app.completion.items
+        );
+        let _ = std::fs::remove_dir_all(&anchor);
     }
 
     #[test]
@@ -9674,6 +10002,7 @@ mod input_tests {
         app.scroll.following = false; // 预置偏离默认（贴底跟随关）
         app.user_tool_expanded.insert("t1".to_string(), true);
         app.thinking_overrides.insert(0, true);
+        app.skill_overrides.insert(0, true);
         app.compact_queue.push("stale compact".into());
 
         app.restore_messages(&serde_json::json!({"messages": [
@@ -9699,6 +10028,7 @@ mod input_tests {
             "输入历史重建自 transcript（旧 push 覆盖）"
         );
         assert_eq!(app.editor.history_entry(0), Some("q1"));
+        assert!(app.skill_overrides.is_empty(), "skill 单块覆盖清空");
         assert!(app.compact_queue.is_empty(), "本地压缩排队清空");
     }
 

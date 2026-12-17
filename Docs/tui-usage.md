@@ -119,6 +119,21 @@ label（条目名；`/` 菜单中 value==label 视觉不变）。
   详情，grep/find/ls 各自 limit（`500 matches limit` 等），read 三形态
   （首行超限/行数/字节）。
 
+### skill 调用消息块
+
+pi 把 `/skill:<name> args` 展开成 `<skill name="..." location="...">…</skill>` 用户消息后，
+本 TUI 会把它渲染成独立可折叠块（不再直接露原始标签与整篇技能正文）：
+
+- **折叠态（默认）**：单行 `[skill] <name> (ctrl+o to expand)`，隐藏技能正文。
+- **展开态**（`Ctrl+O` 全局或左键点击该块）：`[skill]` 标签行 + 含名称标题的
+  markdown 技能正文。
+- 尾部追加的用户文本（`\n\n` 分隔）作为独立普通用户消息 `You: …` 渲染；
+  无追加文本时不产生空用户行；不匹配整条格式的消息仍按普通用户消息显示。
+- `Ctrl+O` 使 skill 块与工具卡一起跟随全局展开/折叠并清除单块覆盖；左键点击
+  单个 skill 块只切换该块（不清全局、不影响他块），点击会清除当前选区。
+- 视觉差异（已知）：复用现有 ANSI 配色与行式布局，**不**铺整块背景色、不加
+  上下空白行/左右 padding，也不新增主题字段（`customMessage*` 未复刻）。
+
 ## 界面布局
 
 ```
@@ -132,6 +147,8 @@ label（条目名；`/` 菜单中 value==label 视觉不变）。
 │ │ fn main() { … }                  │
 │ └─                                 │
 │ <thinking N chars>                 │  思考块（默认折叠，Ctrl+T 展开，点击单块切换）
+│ [skill] deploy (ctrl+o to expand)  │  skill 调用块（默认折叠，Ctrl+O/左键单块切换；展开显示 markdown 正文）
+│ You: 追加的用户文本                  │  尾部用户文本独立普通用户消息
 │ ● read Cargo.toml · done · Took 0.0s│  工具卡片（红=error 黄=running 绿=done）
 │ exit 0                             │  运行中流式输出+Elapsed；展开态含结果/diff（Ctrl+O 切换）
 └────────────────────────────────────┘
@@ -205,11 +222,11 @@ label（条目名；`/` 菜单中 value==label 视觉不变）。
 | Ctrl+↑ / Ctrl+↓ | **跳到上/下一条消息起点**（用户与 assistant 条目；ctrl+shift+↑/↓ 同义）；到端点分别归顶 / 贴底恢复跟随；跳转同样点亮滚动条；补全菜单不消费该键、浮层打开时无效。**macOS 注意**：若 plain `ctrl+↑/↓` 被系统 Mission Control / App Exposé 抢占（终端收不到，pi 同样收不到），改用 **`ctrl+shift+↑/↓`**（pi 同款备用键，系统默认未占用） |
 | Ctrl+Home / Ctrl+End | 消息区绝对**顶 / 底**（底 = 贴底恢复跟随） |
 | Shift+PageUp / Shift+PageDown | **半页滚动**（页长一半、至少 1 行）；补全菜单打开时仍为菜单整页翻页 |
-| 鼠标左键点击 | **消息区背景：拖拽选中文本**（双击选词含路径整体、三击选行、贴边自动滚动，释放即自动复制 + `Copied!`）；**组件行**（工具卡片 / thinking 块）：单块展开/收起切换（运行中卡点击无效；点普通文本行即起选）；Ctrl+O / Ctrl+T 全局切换并**重置对应单块状态**（全部跟随新全局）；滚动条列维持滚动条语义（不开始选区） |
+| 鼠标左键点击 | **消息区背景：拖拽选中文本**（双击选词含路径整体、三击选行、贴边自动滚动，释放即自动复制 + `Copied!`）；**组件行**（工具卡片 / thinking 块 / skill 调用块）：单块展开/收起切换（运行中卡点击无效；skill 尾部用户文本行不属组件块可正常起选；点普通文本行即起选）；Ctrl+O / Ctrl+T 全局切换并**重置对应单块状态**（全部跟随新全局；Ctrl+O 同时覆盖 skill 与工具卡）；滚动条列维持滚动条语义（不开始选区） |
 | /resume·/tree 内 ctrl+d | 会话两段式删除（再按一次确认；拒绝删除活跃会话） |
 | /tree 内 ctrl+o / ←→ | 过滤模式循环 / 折叠展开子树 |
 | /tree 内直接键入 | **即时搜索**：可打印字符入查询（空白分词、全部命中、大小写不敏感子串）；backspace 删字符；Esc 先清查询（面板保持）再按才关；标题区显示 `filter:… · search:"…" (n 命中)`，零命中黄字提示；搜索与过滤/折叠正交叠加 |
-| Ctrl+O | 切换工具卡片输出展开/折叠（默认按工具折叠：bash 尾 5 行 / grep 15 / find·ls 20 / 其余头 10 行，带隐藏行数提示） |
+| Ctrl+O | 切换工具卡片输出与 skill 调用块展开/折叠（默认按工具折叠：bash 尾 5 行 / grep 15 / find·ls 20 / 其余头 10 行，带隐藏行数提示；skill 默认折叠单行 `[skill] <name> (ctrl+o to expand)`），并清除对应单块覆盖 |
 | Ctrl+L | 打开模型选择器（↑/↓ 导航，Enter 应用，Esc 取消） |
 | Ctrl+P / Shift+Ctrl+P | 循环切换模型（下一个 / 上一个） |
 | Shift+Tab | 循环 thinking 级别 |
@@ -320,6 +337,11 @@ App（解成三态）  Some(false) → 状态格写 `project untrusted (/trust)`
   ```` ```mermaid ```` 围栏渲染成矢量图（change `add-gpui-mermaid-rendering`）——
   图种未编入 / 语法错 / 过窄放不下时仍回落原生代码块；终端 TUI 保持不渲染；
   图的配色只跟 gpui 暗/亮二值，不与 pi-shell palette 逐色对齐。
+- **skill 调用块的视觉差异**：语义已对齐 pi（折叠单行 `[skill] <name>
+  (ctrl+o to expand)`、展开标签+markdown 正文、尾部用户文本独立、Ctrl+O 全局
+  与左键单块切换），但**不复刻** pi 的 `customMessageBg` 整块背景、`paddingY=1`
+  上下空白与 `outputPad` 左右 padding，也不新增 `TuiTheme` 主题字段，沿用现有
+  ANSI 配色与行式布局。
 - Windows 键位差异（pi 在 Windows 用 ctrl+q 等）未做平台分支——当前只按
   macOS 键位实现。
 - **Windows 家目录解析与 pi `os.homedir()` 对齐**（`fix-windows-home-and-default-build`）：
@@ -456,7 +478,10 @@ PI_GPUI_RENDER_PROBE=1 cargo run --bin pi-shell-gpui --features gpui-support
   落条目后收敛为尾部 500 行截断 + `…（已截断 N 行）` + `exit` 状态行；
   命令行黄粗与 TUI 同，浅底用暗黄适配）；
   **仅已有结果的卡/thinking 块点击翻转共享覆盖表**（运行中卡点击无效），
-  运行中工具每 1s 自动重绘 `Elapsed` 走字（结束即停）。
+  运行中工具每 1s 自动重绘 `Elapsed` 走字（结束即停）；**skill 调用块**与 TUI
+  同语义：折叠单行 `[skill] <name> (ctrl+o to expand)`、展开 `[skill]` 标签 +
+  markdown 正文、尾部用户文本独立 `You:` 渲染、左键单块点击（带选区防护）与
+  `ctrl+o` 全局切换清覆盖，折叠态不渲染正文/不纳入 mermaid 缓存。
 - 消息区与输入区之间两条可选带（空则不占位）：**队列条**（复用
   `view::queue_lines`：`[steer]`/`[queue]` 前缀、最多 2 行 + `… N more`）与
   **扩展 widget 面板**（` widget ` 标题上边框、青色文字；`setWidget` 数据

@@ -49,6 +49,8 @@ pub struct ViewUi<'a> {
     pub tool_expanded: Option<&'a std::collections::HashMap<String, bool>>,
     /// thinking 单块展开覆盖表（None=无覆盖，全部跟随全局，design D3/D5）。
     pub thinking_overrides: Option<&'a std::collections::HashMap<usize, bool>>,
+    /// skill 单块展开覆盖表（None=无覆盖，全部跟随全局 `expand_tools`）。
+    pub skill_overrides: Option<&'a std::collections::HashMap<usize, bool>>,
     /// 滚动条绘制覆盖（None=本帧不画，design D2）。
     pub scrollbar: Option<crate::app::wrap::ScrollbarOverlay>,
     /// 注入配色（宿主配色注入 design D1；默认 = 深底现值）。
@@ -105,6 +107,7 @@ pub fn render(
         ui.scroll,
         ui.tool_expanded,
         ui.thinking_overrides,
+        ui.skill_overrides,
         ui.scrollbar,
         &ui.theme,
         cache,
@@ -153,6 +156,7 @@ pub fn render(
             scroll: ui.scroll,
             tool_expanded: ui.tool_expanded,
             thinking_overrides: ui.thinking_overrides,
+            skill_overrides: ui.skill_overrides,
             scrollbar: ui.scrollbar,
             theme: ui.theme.clone(),
         }
@@ -471,13 +475,14 @@ fn render_header(frame: &mut Frame, area: ratatui::layout::Rect, state: &Session
 ///   scroll — 当前滚动状态（following 贴底 / 钉住开窗）
 ///   tool_expanded — 单卡展开覆盖表（None=无覆盖，design D1）
 ///   thinking_overrides — thinking 单块覆盖（None=无覆盖，design D3）
+///   skill_overrides — skill 单块覆盖（None=无覆盖，跟随全局）
 ///   cache — 条目级布局缓存（design D1/D2/D7；refresh + 分块借出）
 ///   previews — edit 预览上下文（task3.3；None=无预览，测试/oracle 路径）
 /// 输出: `(吸收后的 ChatScroll, Vec<Hit>)`——前者为窗口首行/贴底判定/
 ///       视口高回写，后者为可点击内容绝对屏行命中区间（design D1/D2）；
 ///       副作用为在 area 上绘制消息区
 // 参：frame/area/state/flags/scroll/tool_expanded/thinking_overrides/
-// scrollbar/cache —— 逐参语义直白优于打包结构（design D5 取舍）。
+// skill_overrides/scrollbar/cache —— 逐参语义直白优于打包结构（design D5 取舍）。
 #[allow(clippy::too_many_arguments)]
 fn render_chat(
     frame: &mut Frame,
@@ -487,6 +492,7 @@ fn render_chat(
     scroll: ChatScroll,
     tool_expanded: Option<&std::collections::HashMap<String, bool>>,
     thinking_overrides: Option<&std::collections::HashMap<usize, bool>>,
+    skill_overrides: Option<&std::collections::HashMap<usize, bool>>,
     scrollbar: Option<crate::app::wrap::ScrollbarOverlay>,
     theme: &crate::app::theme::TuiTheme,
     cache: &mut LayoutCache,
@@ -496,11 +502,22 @@ fn render_chat(
     let overrides = tool_expanded.unwrap_or(&empty);
     let empty_t = std::collections::HashMap::new();
     let thinking = thinking_overrides.unwrap_or(&empty_t);
+    let empty_skill = std::collections::HashMap::new();
+    let skill = skill_overrides.unwrap_or(&empty_skill);
     // 分段计量（render_probe）：布局/wrap/paint 分段（高亮/工具卡/wrap 计数
     // 段由各模块内部计入，均落在布局段内）。
     let seg_t0 = std::time::Instant::now();
     // 条目级布局缓存（design D1/D2/D7）：增量重排 + 易失尾常新。
-    cache.refresh_ctx(state, flags, overrides, thinking, theme, area.width, previews);
+    cache.refresh_ctx_with_skill(
+        state,
+        flags,
+        overrides,
+        thinking,
+        skill,
+        theme,
+        area.width,
+        previews,
+    );
     let seg_t1 = std::time::Instant::now();
     crate::app::render_probe::record_layout(seg_t1.duration_since(seg_t0).as_nanos() as u64);
     // 分块借出给 wrap（避免全文拼装克隆；与全量路径逐字节一致）。
@@ -1377,6 +1394,51 @@ mod render_tests {
             !plain_buf.contains("secret thoughts"),
             "无覆盖时折叠: {plain_buf}"
         );
+    }
+
+    /// 任务 2.4：`ViewUi.skill_overrides` 覆盖表进入渲染——默认折叠仅显
+    /// 折叠单行（隐藏正文），覆盖 true 展开显示 [skill] 标签与正文。
+    #[test]
+    fn render_uses_skill_override() {
+        use pi_shell_rs::session::{Entry, SessionState};
+        let mut state = SessionState::new();
+        state.transcript.push(Entry::User {
+            text: "<skill name=\"deploy\" location=\"/s/SKILL.md\">\nRun skill body.\n</skill>\n\nargs here"
+                .into(),
+        });
+        let mut map = std::collections::HashMap::new();
+        map.insert(0usize, true);
+
+        let backend = TestBackend::new(60, 16);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                let ui = ViewUi {
+                    wait_id: None,
+                    input: "",
+                    skill_overrides: Some(&map),
+                    ..ViewUi::default()
+                };
+                let _ = render(frame, &state, &ui);
+            })
+            .unwrap();
+        let mut overridden = String::new();
+        for y in 0..16 {
+            for x in 0..60 {
+                overridden.push_str(terminal.backend().buffer()[(x, y)].symbol());
+            }
+            overridden.push('\n');
+        }
+        assert!(overridden.contains("[skill]"), "覆盖展开标签: {overridden}");
+        assert!(overridden.contains("Run skill body."), "覆盖展开正文: {overridden}");
+        assert!(overridden.contains("You: args here"), "尾部用户文本独立");
+
+        let plain = render_to_buffer(&state, "", 60, 16);
+        assert!(
+            plain.contains("[skill] deploy (ctrl+o to expand)"),
+            "默认折叠单行: {plain}"
+        );
+        assert!(!plain.contains("Run skill body."), "折叠隐藏正文: {plain}");
     }
 
     /// 任务 2.2：ViewUi.scrollbar 透传到 wrap——Some → 末列滚动条字形，

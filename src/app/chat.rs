@@ -6,7 +6,9 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use pi_shell_rs::session::{Block, Entry, SessionState, ToolExecution, ToolStatus};
+use pi_shell_rs::session::{
+    Block, Entry, ParsedSkillBlock, SessionState, ToolExecution, ToolStatus, parse_skill_block,
+};
 
 use crate::app::theme::TuiTheme;
 use crate::app::wrap::HitKind;
@@ -49,17 +51,44 @@ pub fn chat_lines(
     chat_lines_themed(state, flags, overrides, thinking_overrides, &TuiTheme::default())
 }
 
-/// 构建全部聊天行（带注入配色，[`chat_lines`] 的 themed 实现体）。
+/// 构建全部聊天行（带注入配色，[`chat_lines`] 的 themed 兼容包装）。
 ///
 /// 输入: state/flags/overrides/thinking_overrides — 同 [`chat_lines`]；
 ///       theme — 注入配色（工具卡三态面板色等，宿主配色注入 design D1）
-/// 输出: 同 [`chat_lines`]；相同状态 + 相同 flags + 相同 theme 产出相同
-///       内容（纯函数，可离线单测）
+/// 输出: 同 [`chat_lines`]；skill 单块覆盖表为空（全部跟随全局
+///       `flags.expand_tools`），保持既有签名兼容，新调用方用
+///       [`chat_lines_themed_with_skill`]
 pub fn chat_lines_themed(
     state: &SessionState,
     flags: RenderFlags,
     overrides: &std::collections::HashMap<String, bool>,
     thinking_overrides: &std::collections::HashMap<usize, bool>,
+    theme: &TuiTheme,
+) -> (Vec<Line<'static>>, Vec<Vec<HitKind>>) {
+    chat_lines_themed_with_skill(
+        state,
+        flags,
+        overrides,
+        thinking_overrides,
+        &std::collections::HashMap::new(),
+        theme,
+    )
+}
+
+/// 构建全部聊天行（带注入配色与 skill 单块覆盖表｜加法入口）。
+///
+/// 输入: state — 会话状态；flags — 渲染偏好；overrides — 工具卡单卡覆盖；
+///       thinking_overrides — thinking 单块覆盖；skill_overrides — skill
+///       单块覆盖（全局消息序号 → 是否展开，覆盖优先否则跟随全局）；
+///       theme — 注入配色
+/// 输出: `(行序列, 逐行命中 meta)`——skill 块逻辑行追加 `Skill(msg_seq)`，
+///       尾部用户文本行不打该标记；其余同 [`chat_lines`]
+pub fn chat_lines_themed_with_skill(
+    state: &SessionState,
+    flags: RenderFlags,
+    overrides: &std::collections::HashMap<String, bool>,
+    thinking_overrides: &std::collections::HashMap<usize, bool>,
+    skill_overrides: &std::collections::HashMap<usize, bool>,
     theme: &TuiTheme,
 ) -> (Vec<Line<'static>>, Vec<Vec<HitKind>>) {
     let mut lines = Vec::new();
@@ -70,11 +99,12 @@ pub fn chat_lines_themed(
     let mut msg_seq = 0usize;
     // 逐条目布局（与条目缓存同源，design D2——保证缓存路径逐字节等价）。
     for entry in state.entries() {
-        let (el, em) = layout_entry(
+        let (el, em) = layout_entry_with_skill(
             entry,
             flags,
             overrides,
             thinking_overrides,
+            skill_overrides,
             &mut thinking_seq,
             &mut msg_seq,
             theme,
@@ -107,11 +137,13 @@ pub fn chat_lines_themed(
 /// 单条目布局（oracle 与条目缓存共用的唯一实现，design D2）。
 ///
 /// 输入: entry — transcript 条目；flags/overrides/thinking_overrides/theme —
-///       同 [`chat_lines_themed`]；thinking_seq/msg_seq — 全局序号游标
+///       同 [`chat_lines_themed_with_skill`]；thinking_seq/msg_seq — 全局序号游标
 ///       （入口值 = 该条目基值，函数内推进，出口 = 下一条目基值）；
 ///       previews — edit 预览上下文（task3.3；None=无预览）
 /// 输出: `(该条目的逻辑行, 逐行命中 meta)`——两者等长，命中种属携带
-///       **全局**序号（以入口游标为基渲染）；错误情形：无
+///       **全局**序号（以入口游标为基渲染）；skill 块逻辑行标
+///       `Skill(seq)`（尾部用户文本行不标）；错误情形：无
+#[allow(dead_code)] // 兼容包装；skill 主路径走 layout_entry_with_skill
 #[allow(clippy::too_many_arguments)] // previews 穿参（task3.3）+ append_blocks 同款
 pub(crate) fn layout_entry(
     entry: &Entry,
@@ -123,12 +155,57 @@ pub(crate) fn layout_entry(
     theme: &TuiTheme,
     previews: Option<&PreviewCtx<'_>>,
 ) -> (Vec<Line<'static>>, Vec<Vec<HitKind>>) {
+    layout_entry_with_skill(
+        entry,
+        flags,
+        overrides,
+        thinking_overrides,
+        &std::collections::HashMap::new(),
+        thinking_seq,
+        msg_seq,
+        theme,
+        previews,
+    )
+}
+
+/// 单条目布局（skill 单块覆盖表版本｜oracle 与条目缓存共用实现）。
+///
+/// 输入: 同 [`layout_entry`]；skill_overrides — skill 单块展开覆盖表；
+/// 输出: 同 [`layout_entry`]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn layout_entry_with_skill(
+    entry: &Entry,
+    flags: RenderFlags,
+    overrides: &std::collections::HashMap<String, bool>,
+    thinking_overrides: &std::collections::HashMap<usize, bool>,
+    skill_overrides: &std::collections::HashMap<usize, bool>,
+    thinking_seq: &mut usize,
+    msg_seq: &mut usize,
+    theme: &TuiTheme,
+    previews: Option<&PreviewCtx<'_>>,
+) -> (Vec<Line<'static>>, Vec<Vec<HitKind>>) {
     let mut lines = Vec::new();
     let mut meta: Vec<Vec<HitKind>> = Vec::new();
     let is_message = matches!(entry, Entry::User { .. } | Entry::Assistant { .. });
     match entry {
         Entry::User { text } => {
-            lines.push(prefixed("You", text, Color::Cyan, true));
+            if let Some(skill) = parse_skill_block(text) {
+                let seq = *msg_seq;
+                let expanded = skill_expanded_effective(seq, flags, skill_overrides);
+                let skill_lines = skill_block_lines(&skill, expanded, theme);
+                let skill_meta = skill_lines.len();
+                lines.extend(skill_lines);
+                meta.resize(lines.len(), Vec::new());
+                let skill_meta_start = meta.len() - skill_meta;
+                for row in &mut meta[skill_meta_start..] {
+                    row.push(HitKind::Skill(seq));
+                }
+                if let Some(user) = &skill.user_message {
+                    lines.push(prefixed("You", user, Color::Cyan, true));
+                }
+            } else {
+                lines.push(prefixed("You", text, Color::Cyan, true));
+            }
         }
         Entry::Assistant { blocks, .. } => {
             append_blocks(
@@ -529,6 +606,67 @@ fn prefixed(label: &str, text: &str, color: Color, bold_label: bool) -> Line<'st
         Span::styled(format!("{label}: "), style),
         Span::raw(text.to_string()),
     ])
+}
+
+/// skill 折叠行纯文本（TUI/GPUI 共用，与 pi `[skill] <name> (ctrl+o to expand)` 对齐）。
+///
+/// 输入: name — 技能名称；
+/// 输出: 折叠态单行文案
+#[allow(dead_code)] // GPUI 前端共用；TUI 折叠行需逐段设样式
+pub(crate) fn skill_collapsed_text(name: &str) -> String {
+    format!("[skill] {name} (ctrl+o to expand)")
+}
+
+/// skill 展开态 markdown 源（含技能名称粗体标题）。
+///
+/// 输入: name — 技能名称；content — 技能正文；
+/// 输出: `**<name>**\n\n<content>`（与 pi 标题拼接语义一致）
+pub(crate) fn skill_markdown(name: &str, content: &str) -> String {
+    format!("**{name}**\n\n{content}")
+}
+
+/// skill 单块生效展开态（单块覆盖优先、否则全局 `expand_tools`）。
+///
+/// 输入: seq — 全局消息序号；flags — 渲染偏好；skill_overrides — 单块覆盖；
+/// 输出: 是否展开（覆盖表命中即取覆盖值，可压过全局展开）
+pub(crate) fn skill_expanded_effective(
+    seq: usize,
+    flags: RenderFlags,
+    skill_overrides: &std::collections::HashMap<usize, bool>,
+) -> bool {
+    skill_overrides
+        .get(&seq)
+        .copied()
+        .unwrap_or(flags.expand_tools)
+}
+
+/// 构造 skill 调用块逻辑行（折叠单行 / 展开标签+markdown 正文）。
+///
+/// 输入: skill — 解析结果；expanded — 生效展开态；theme — 注入配色；
+/// 输出: 逻辑行序列（不含尾部用户文本；无背景/padding，复刻语义非像素）
+fn skill_block_lines(
+    skill: &ParsedSkillBlock,
+    expanded: bool,
+    theme: &TuiTheme,
+) -> Vec<Line<'static>> {
+    let label_style = Style::default()
+        .fg(Color::Magenta)
+        .add_modifier(Modifier::BOLD);
+    if expanded {
+        let mut out = vec![Line::from(Span::styled("[skill]", label_style))];
+        out.extend(crate::app::markdown::render_markdown_themed(
+            &skill_markdown(&skill.name, &skill.content),
+            theme,
+        ));
+        out
+    } else {
+        vec![Line::from(vec![
+            Span::styled("[skill]", label_style),
+            Span::raw(" "),
+            Span::raw(skill.name.clone()),
+            Span::styled(" (ctrl+o to expand)", Style::default().fg(Color::DarkGray)),
+        ])]
+    }
 }
 
 
@@ -1485,5 +1623,130 @@ mod tests {
                 "默认 theme 应等于现值"
             );
         }
+    }
+
+    /// 任务 2.1：skill 调用消息折叠渲染——单行标签隐藏正文、尾部用户
+    /// 文本独立成普通用户消息、原始标签不外泄；meta 同步断言 Skill 标记
+    /// 覆盖块行、尾部文本行不打标、MessageStart 共存不覆盖。
+    #[test]
+    fn skill_collapsed_hides_body_and_keeps_trailing_user_text() {
+        use pi_shell_rs::session::Entry;
+        let mut s = SessionState::new();
+        s.transcript.push(Entry::User {
+            text: "<skill name=\"deploy\" location=\"/s/deploy/SKILL.md\">\nRun the script.\n</skill>\n\nnow please".into(),
+        });
+        let empty_tools: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let empty_t: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
+        let (lines, meta) = chat_lines(&s, RenderFlags::default(), &empty_tools, &empty_t);
+        let text = render_to_string(&lines);
+        assert!(
+            text.contains("[skill] deploy (ctrl+o to expand)"),
+            "折叠单行文案: {text}"
+        );
+        assert!(!text.contains("Run the script."), "折叠隐藏正文: {text}");
+        assert!(!text.contains("<skill"), "不展示原始标签: {text}");
+        assert!(text.contains("You: now please"), "尾部用户文本独立: {text}");
+        assert_eq!(lines.len(), 2, "折叠块一行 + 尾部用户消息一行");
+        assert_eq!(lines.len(), meta.len(), "meta 与行等长");
+        assert!(meta[0].contains(&HitKind::Skill(0)), "skill 块行打标: {:?}", meta[0]);
+        assert!(meta[0].contains(&HitKind::MessageStart(0)), "首行保留消息起点");
+        assert!(meta[1].is_empty(), "尾部用户文本行不打 Skill 标记: {:?}", meta[1]);
+    }
+
+    /// 任务 2.1：展开渲染显示 [skill] 标签与 markdown 正文（含名称标题），
+    /// 全局开关与单块覆盖优先级正确；展开后所有 skill 逻辑行均带 Skill 标记。
+    #[test]
+    fn skill_expanded_renders_markdown_and_follows_overrides() {
+        use pi_shell_rs::session::Entry;
+        let mut s = SessionState::new();
+        s.transcript.push(Entry::User {
+            text: "<skill name=\"deploy\" location=\"/s/deploy/SKILL.md\">\nRun **the** script.\n</skill>\n\nnow please".into(),
+        });
+        let empty_tools: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let empty_t: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
+        let theme = TuiTheme::default();
+
+        // 全局展开（无覆盖）→ 展开态可见正文与尾部文本
+        let expanded_flags = RenderFlags { expand_tools: true, ..RenderFlags::default() };
+        let (expanded, _) =
+            chat_lines_themed_with_skill(&s, expanded_flags, &empty_tools, &empty_t, &empty_t, &theme);
+        let expanded_text = render_to_string(&expanded);
+        assert!(expanded_text.contains("[skill]"), "展开标签: {expanded_text}");
+        assert!(expanded_text.contains("deploy"), "名称标题: {expanded_text}");
+        assert!(expanded_text.contains("Run"), "展开正文: {expanded_text}");
+        assert!(!expanded_text.contains("<skill"), "仍不泄漏原始标签");
+        assert!(expanded_text.contains("the"), "markdown 渲染正文");
+        assert!(expanded_text.contains("You: now please"), "尾部独立");
+
+        // 单块覆盖 false 可压过全局展开 → 折叠
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert(0usize, false);
+        let (collapsed, _) =
+            chat_lines_themed_with_skill(&s, expanded_flags, &empty_tools, &empty_t, &overrides, &theme);
+        let collapsed_text = render_to_string(&collapsed);
+        assert!(collapsed_text.contains("[skill] deploy (ctrl+o to expand)"));
+        assert!(!collapsed_text.contains("Run "), "覆盖 false 应折叠: {collapsed_text}");
+
+        // 单块覆盖 true 可压过全局折叠 → 展开；全部 skill 行打 Skill(0)
+        let mut overrides_on = std::collections::HashMap::new();
+        overrides_on.insert(0usize, true);
+        let (lines, meta) = chat_lines_themed_with_skill(
+            &s,
+            RenderFlags::default(),
+            &empty_tools,
+            &empty_t,
+            &overrides_on,
+            &theme,
+        );
+        let joined = render_to_string(&lines);
+        assert!(joined.contains("Run"), "覆盖 true 展开正文: {joined}");
+        let skill_rows = meta
+            .iter()
+            .filter(|m| m.contains(&HitKind::Skill(0)))
+            .count();
+        assert_eq!(skill_rows, lines.len() - 1, "除尾部文本外所有块行打标");
+    }
+
+    /// 任务 2.1：skill-only 消息不产生空用户行；非 skill 消息渲染不变。
+    #[test]
+    fn skill_only_has_no_empty_user_line_and_non_skill_unchanged() {
+        use pi_shell_rs::session::Entry;
+        let mut s = SessionState::new();
+        s.transcript.push(Entry::User {
+            text: "<skill name=\"deploy\" location=\"/s/deploy/SKILL.md\">\nbody\n</skill>".into(),
+        });
+        s.transcript.push(Entry::User { text: "plain question".into() });
+        s.transcript.push(Entry::User {
+            text: "prefix <skill name=\"x\" location=\"y\">\nbody\n</skill>".into(),
+        });
+        let empty_tools: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let empty_t: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
+        let (lines, meta) = chat_lines(&s, RenderFlags::default(), &empty_tools, &empty_t);
+        let text = render_to_string(&lines);
+        assert!(
+            text.contains("[skill] deploy (ctrl+o to expand)"),
+            "skill-only 折叠块: {text}"
+        );
+        assert!(!text.contains("You: \n"), "不产生空普通用户消息: {text}");
+        assert!(text.contains("You: plain question"), "普通用户消息不变");
+        assert!(
+            text.contains("You: prefix <skill"),
+            "非整条锚定按普通用户消息渲染: {text}"
+        );
+        // 普通消息首行仅 MessageStart，无 Skill 标记
+        assert!(
+            meta[1]
+                .iter()
+                .all(|k| !matches!(k, HitKind::Skill(_))),
+            "普通消息不打 Skill: {:?}",
+            meta[1]
+        );
+        assert!(
+            meta[2]
+                .iter()
+                .all(|k| !matches!(k, HitKind::Skill(_))),
+            "非锚定消息不打 Skill: {:?}",
+            meta[2]
+        );
     }
 }
