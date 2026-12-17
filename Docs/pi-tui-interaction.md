@@ -171,12 +171,15 @@ macOS 实现）。
 | 16 | 工具卡片状态**仅**背景色（运行灰/成功绿/失败红），无 `running/done` 状态文字 | ✅ 保留圆点+状态文字——规格 `tui-app`「工具调用卡片」明文要求“显示状态（进行中/成功/失败）与耗时”；后续工具卡片对齐 change 可叠加背景面板，但不替代文字 | 忽略（规格背离，保持现状） |
 | 17 | read 卡片折叠态**不显示**结果（仅头行 + expand 提示） | ✅ 保留折叠预览（头部 10 行）——规格要求“read 显示文件路径与**内容预览**”；折叠即预览是刻意的可用性差异 | 忽略（规格背离，保持现状） |
 | 18 | **工具卡片渲染**：运行中流式输出、Elapsed/Took 计时、背景面板、bash 折叠取尾、截断警告带数字、头行 prompt/行范围/limit/compact 分类 | ✅ 已对齐（`align-tool-card-rendering`：partialResult 进状态并实时渲染、计时格式对齐 pi、三态背景面板、exit 行与警告不受折叠、各工具 limit 警告与行数提示） | ~~中~~ 已完成 |
+| 19 | **skill 调用消息块视觉**：`SkillInvocationMessageComponent` 用 `customMessageBg` 铺整块背景、`paddingY=1`/`outputPad` 留白、`customMessageLabel/Text` 主题色 | ✅ 语义已对齐（`render-skill-invocation-block`：折叠 `[skill] <name> (ctrl+o to expand)` / 展开 `[skill]` 标签 + markdown 正文 / 尾部用户文本独立 / Ctrl+O 全局清覆盖 / 左键单块切换）；**视觉差异保留**——复用现有 ANSI 配色与行式布局，不铺背景、不加空白/padding、不扩展 `TuiTheme` | 忽略（视觉差异，语义对齐） |
 
 ## 6. 已实现且对齐的部分
 
 - Enter 提交（空输入忽略）、流式中断（esc → abort）
 - 模型选择器（ctrl+l）与循环（ctrl+p / shift+ctrl+p）、thinking 循环（shift+tab）
-- thinking 块折叠切换（ctrl+t）、工具输出展开（ctrl+o）
+- thinking 块折叠切换（ctrl+t）、工具输出展开（ctrl+o）、skill 调用消息块
+  折叠/展开（`[skill] <name> (ctrl+o to expand)`、展开 markdown 正文、尾部用户
+  文本独立、Ctrl+O 全局与左键单块切换；差异 #19 的视觉项不复刻）
 - follow_up 排队（alt+enter）与取回（alt+up，按 pi 语义修正为 clear_queue 全部取回）
 - 扩展 UI 9 种 method、read/bash/edit/write/grep/find/ls 工具卡片
 - 空闲退出（我们为 esc/q，pi 为 ctrl+d 空输入——差异 #2）

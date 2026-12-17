@@ -39,7 +39,9 @@ use crate::gpui_agent::scroll::{ScrollMetrics, jump_target, page_down_target, pa
 use crate::gpui_agent::input::keystroke_to_keyevents;
 use crate::gpui_agent::mermaid::{Fallback, MermaidBlock, MermaidCache, MermaidTheme};
 use crate::rpc::{ClientEvent, CommandSender};
-use crate::session::{Block, Entry, SessionState, ToolExecution, ToolStatus};
+use crate::session::{
+    Block, Entry, ParsedSkillBlock, SessionState, ToolExecution, ToolStatus, parse_skill_block,
+};
 /// 主题调色板双表（spec: 独立窗口主题三模式；design D2/D6）。
 ///
 /// `LIGHT`/`DARK` 两套31 字段常数：语义 token 由 pi `light.json`/
@@ -1868,27 +1870,38 @@ impl Render for GPUIAgentTerminal {
         // 跨条目穿透；每帧一次前缀扫描，行回调 O(1) 取基值，design D2）。
         let session = self.state.session();
         let entries = session.entries();
+        let mut seq_bases = Vec::with_capacity(entries.len() + 1);
+        let mut msg_bases = Vec::with_capacity(entries.len() + 1);
+        let mut cursor = 0usize;
+        let mut msg_cursor = 0usize;
+        for entry in entries {
+            seq_bases.push(cursor);
+            msg_bases.push(msg_cursor);
+            if let Entry::Assistant { blocks, .. } = entry {
+                cursor = thinking_seqs(blocks, cursor).1;
+            }
+            if entry_consumes_msg_seq(entry) {
+                msg_cursor += 1;
+            }
+        }
+        seq_bases.push(cursor); // 流式尾块基值 = 全部条目出口
+        msg_bases.push(msg_cursor);
         // mermaid 缓存对账（change add-gpui-mermaid-rendering task 4.3）：
-        // 条目正文变化时才重算存活源码集合，对账释放已消失条目的缓存。
+        // 条目正文变化时才重算存活源码集合，对账释放已消失条目的缓存；
+        // skill 折叠态只计入可见尾部用户文本（隐藏正文不渲染也不留缓存）。
         prune_mermaid_cache(
             entries
                 .iter()
-                .flat_map(entry_mermaid_texts)
+                .enumerate()
+                .flat_map(|(i, entry)| {
+                    entry_mermaid_texts(entry, &self.state.app, msg_bases[i])
+                })
                 .chain(session.in_flight().iter().filter_map(|b| match b {
-                    Block::Text { text } => Some(text.as_str()),
+                    Block::Text { text } => Some(text.clone()),
                     _ => None,
                 })),
             session.in_flight().len(),
         );
-        let mut seq_bases = Vec::with_capacity(entries.len() + 1);
-        let mut cursor = 0usize;
-        for entry in entries {
-            seq_bases.push(cursor);
-            if let Entry::Assistant { blocks, .. } = entry {
-                cursor = thinking_seqs(blocks, cursor).1;
-            }
-        }
-        seq_bases.push(cursor); // 流式尾块基值 = 全部条目出口
         let in_flight_seqs = thinking_seqs(session.in_flight(), cursor).0;
         let this = cx.weak_entity();
         let scroller_el = MessageScroller::new(
@@ -1909,7 +1922,7 @@ impl Render for GPUIAgentTerminal {
                 };
                 let entries = session.entries();
                 if let Some(entry) = entries.get(index) {
-                    entry_element(entry, index, &ctx, seq_bases[index], pal)
+                    entry_element(entry, index, &ctx, seq_bases[index], msg_bases[index], pal)
                 } else if let Some(block) = session.in_flight().get(index - entries.len()) {
                     // 流式尾块（未 message_end）：与条目同样式逐块渲染。
                     let seq = in_flight_seqs.get(index - entries.len()).copied().flatten();
@@ -2492,35 +2505,42 @@ struct EntryCtx<'a> {
 /// 输入: entry — 会话条目；index — 条目序号（元素 id 稳定性）；
 ///       ctx — 条目渲染上下文（渲染偏好/覆盖表查询/点击回路）；
 ///       seq_base — 本条目的 thinking 全局序号基值（前缀扫描出口）；
+///       msg_seq — 本条目的全局消息序号基值（skill 覆盖表查表用）；
 ///       pal — 当前 mode 调色板（面板/文字随模式取表）；
-/// 输出: 条目行元素（User 标签+markdown / Assistant 分块 / Notice 色条 /
-///       Bash 命令+输出摘要；未知内容不 panic）。
+/// 输出: 条目行元素（User 标签+markdown / skill 可折叠块 + 尾部用户文本 /
+///       Assistant 分块 / Notice 色条 / Bash 命令+输出摘要；未知内容不 panic）。
 fn entry_element(
     entry: &Entry,
     index: usize,
     ctx: &EntryCtx,
     seq_base: usize,
+    msg_seq: usize,
     pal: &'static palette::Palette,
 ) -> Div {
     match entry {
-        Entry::User { text } => div()
-            .flex()
-            .flex_col()
-            .px_2()
-            .py_1()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(pal.user_label)
-                    .test_text("You:")
-                    .child("You:"),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .test_text(text.clone())
-                    .child(mermaid_markdown(format!("md-u-{index}"), text.clone())),
-            ),
+        Entry::User { text } => {
+            if let Some(skill) = parse_skill_block(text) {
+                return skill_entry_element(&skill, msg_seq, ctx, index, pal);
+            }
+            div()
+                .flex()
+                .flex_col()
+                .px_2()
+                .py_1()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(pal.user_label)
+                        .test_text("You:")
+                        .child("You:"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .test_text(text.clone())
+                        .child(mermaid_markdown(format!("md-u-{index}"), text.clone())),
+                )
+        }
         Entry::Assistant { blocks, .. } => {
             // thinking 全局序号（共享规则：空块也占号，design D2）。
             let (seqs, _) = thinking_seqs(blocks, seq_base);
@@ -2552,6 +2572,123 @@ fn entry_element(
             pal,
         ),
     }
+}
+
+/// 条目是否消耗一个全局消息序号（镜像 TUI `layout_entry` + `message_start_indices`
+/// 规则：User 恒消耗；Assistant 有可见 Text/Thinking/ToolCall 才消耗；其他不消耗）。
+///
+/// 输入: entry — 会话条目；
+/// 输出: true = 消耗 1 个 msg_seq（skill 覆盖键与 TUI 对齐）
+fn entry_consumes_msg_seq(entry: &Entry) -> bool {
+    match entry {
+        Entry::User { .. } => true,
+        Entry::Assistant { blocks, .. } => blocks.iter().any(|b| match b {
+            Block::Text { text } => !text.is_empty(),
+            Block::Thinking { text } => !text.is_empty(),
+            Block::ToolCall { .. } => true,
+        }),
+        _ => false,
+    }
+}
+
+/// skill 调用用户条目 → 元素（折叠单行 / 展开标签+markdown 正文 + 可选尾部用户文本）。
+///
+/// 功能: 消费共享解析结果与生效展开态；块本身挂 id / test_support / 点击监听
+///       （带选区防护），尾部用户文本作为独立普通 `You:` 消息渲染；
+/// 输入: skill — 解析出的 skill 块；seq — 全局消息序号（覆盖表键）；
+///       ctx — 条目渲染上下文（App 生效态查询 + 点击弱引用）；index — 条目
+///       序号（元素 id 稳定性）；pal — 当前 mode 调色板；
+/// 输出: 条目元素（不含 customMessage 背景/padding；尾部文本无则不占行）
+fn skill_entry_element(
+    skill: &ParsedSkillBlock,
+    seq: usize,
+    ctx: &EntryCtx,
+    index: usize,
+    pal: &'static palette::Palette,
+) -> Div {
+    let expanded = ctx.app.skill_expanded_effective(seq);
+    let this = ctx.this.clone();
+    let clickable = div()
+        .id(format!("skill-{seq}"))
+        .w_full()
+        .flex()
+        .flex_col()
+        .on_click(move |_, window, cx| {
+            if TextSelection::has_selection(window, cx) {
+                return;
+            }
+            let Some(entity) = this.upgrade() else {
+                return;
+            };
+            entity.update(cx, |term, cx| {
+                term.state.app.toggle_skill_expanded(seq);
+                cx.notify();
+            });
+        });
+    let mut block = clickable.test_support();
+    if expanded {
+        block = block.child(
+            div()
+                .test_text("[skill]")
+                .font_weight(FontWeight::BOLD)
+                .text_color(pal.user_label)
+                .child("[skill]"),
+        );
+        let md = crate::app::skill_markdown(&skill.name, &skill.content);
+        block = block.child(
+            div()
+                .w_full()
+                .test_text(md.clone())
+                .child(mermaid_markdown(format!("md-skill-{index}"), md)),
+        );
+    } else {
+        let collapsed = crate::app::skill_collapsed_text(&skill.name);
+        block = block.child(
+            div()
+                .flex()
+                .test_text(collapsed)
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(pal.user_label)
+                        .child("[skill]"),
+                )
+                .child(div().text_color(pal.card_text).child(" "))
+                .child(div().text_color(pal.card_text).child(skill.name.clone()))
+                .child(
+                    div()
+                        .text_color(pal.card_dim)
+                        .child(" (ctrl+o to expand)"),
+                ),
+        );
+    }
+    let mut entry = div()
+        .flex()
+        .flex_col()
+        .px_2()
+        .py_1()
+        .child(block);
+    if let Some(user) = &skill.user_message {
+        entry = entry.child(
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(pal.user_label)
+                        .test_text("You:")
+                        .child("You:"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .test_text(user.clone())
+                        .child(mermaid_markdown(format!("md-u-{index}"), user.clone())),
+                ),
+        );
+    }
+    entry
 }
 
 /// assistant 块 → 元素（markdown / thinking 折叠 / 工具卡）。
@@ -2879,8 +3016,8 @@ fn mermaid_raster(
 /// 输入: texts — 条目 / 尾块的正文迭代器（用户消息 + 助手文本块）；
 ///       in_flight — 流式尾块数（进指纹，尾块变化也触发对账）；
 /// 输出: 无返回；条目数与总字节未变则跳过，变了则用源码集合裁剪 SVG 与栅格缓存
-fn prune_mermaid_cache<'a>(texts: impl Iterator<Item = &'a str>, in_flight: usize) {
-    let texts: Vec<&str> = texts.collect();
+fn prune_mermaid_cache(texts: impl Iterator<Item = String>, in_flight: usize) {
+    let texts: Vec<String> = texts.collect();
     let total_len: usize = texts.iter().map(|t| t.len()).sum();
     let fingerprint = (texts.len(), in_flight, total_len);
     let unchanged = MERMAID_RENDER.with(|cell| cell.borrow().live_fingerprint == Some(fingerprint));
@@ -2901,24 +3038,41 @@ fn prune_mermaid_cache<'a>(texts: impl Iterator<Item = &'a str>, in_flight: usiz
     });
 }
 
-/// 取一个条目里会走 markdown 渲染的正文（用户消息正文 + 助手文本块）。
+/// 取一个条目里会走 markdown 渲染的可见正文（用户消息 / skill 可见部分 /
+/// 助手文本块）。
 ///
-/// 输入: entry — 会话条目；
-/// 输出: 正文切片迭代器（仅 md 渲染面；工具卡/通知/bash 不入）
-fn entry_mermaid_texts(entry: &Entry) -> std::vec::IntoIter<&str> {
+/// 输入: entry — 会话条目；app — 共享状态（skill 生效展开态查询）；
+///       msg_seq_base — 本条目全局消息序号基值（skill 覆盖表键）；
+/// 输出: 正文拥有字符串（折叠态 skill 仅含可见尾部用户文本，隐藏正文不入）；
+///       工具卡/通知/bash 不入
+fn entry_mermaid_texts(entry: &Entry, app: &AppState, msg_seq_base: usize) -> Vec<String> {
     let mut out = Vec::new();
     match entry {
-        Entry::User { text } => out.push(text.as_str()),
+        Entry::User { text } => {
+            if let Some(skill) = parse_skill_block(text) {
+                if app.skill_expanded_effective(msg_seq_base) {
+                    out.push(crate::app::skill_markdown(
+                        &skill.name,
+                        &skill.content,
+                    ));
+                }
+                if let Some(user) = skill.user_message {
+                    out.push(user);
+                }
+            } else {
+                out.push(text.clone());
+            }
+        }
         Entry::Assistant { blocks, .. } => {
             for block in blocks {
                 if let Block::Text { text } = block {
-                    out.push(text.as_str());
+                    out.push(text.clone());
                 }
             }
         }
         _ => {}
     }
-    out.into_iter()
+    out
 }
 
 /// 轻量扫出一段 markdown 里的已闭合 mermaid 围栏源码（只用于缓存对账）。
@@ -3718,6 +3872,104 @@ mod tests {
                     "锚点应等于规范化后的 --cwd"
                 );
                 let _ = std::fs::remove_dir_all(&raw);
+            })
+        });
+    }
+
+    /// `set_session_cwd` 注入后组件补全候选来自锚点（`fix-completion-cwd-scope`
+    /// task 3.3；spec: file-completion / path-completion「注入工作目录与进程
+    /// cwd 不一致」）。
+    ///
+    /// 功能: 开窗构造组件 → 注入仅含 `anchor-only.txt` 的临时锚点 → 编辑器
+    ///       输入 `@anchor` 触发 `refresh_completion`，断言 @ 补全候选来自
+    ///       锚点目录；再清空输入按 Tab（force 路径补全），断言候选同样来自
+    ///       锚点而非 pi-shell 进程 cwd（顶层单条 → 走单条自动应用）；
+    /// 输入: 测试上下文（fake pi 提供会话）；
+    /// 输出: 断言通过（实体 Drop 回收 fake pi；锚点目录断言后删除）
+    #[gpui_kit::test]
+    fn completion_candidates_follow_injected_session_cwd(cx: &mut TestAppContext) {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let path = write_stub("completion-cwd");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        cx.update(gpui_kit::init);
+        let (_handle, term) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(800.), px(600.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        GPUIAgentTerminal::new_with_sink(session, SinkMode::Manual, window, cx)
+                    })
+                },
+            )
+            .expect("open test window")
+        });
+
+        cx.update(|cx| {
+            term.update(cx, |term, _| {
+                // 锚点目录：仅 anchor-only.txt（顶层单条，Tab 命中即自动应用）
+                let raw = std::env::temp_dir().join(format!(
+                    "gpui-completion-cwd-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ));
+                std::fs::create_dir_all(&raw).unwrap();
+                std::fs::write(raw.join("anchor-only.txt"), "anchor\n").unwrap();
+                let anchor = crate::app::sessions::normalize_cwd(&raw);
+                term.set_session_cwd(Some(raw.clone()));
+                assert_eq!(
+                    term.state.app.effective_cwd(),
+                    anchor,
+                    "生效工作目录应为注入锚点"
+                );
+
+                // ① @ 文件补全：候选来自锚点目录（fd 递归根同为锚点）
+                term.state.app.editor.replace("@anchor");
+                term.state.app.refresh_completion();
+                {
+                    let comp = &term.state.app.completion;
+                    assert!(
+                        comp.open
+                            && matches!(
+                                comp.kind,
+                                Some(crate::app::autocomplete::CompletionKind::AtFile)
+                            ),
+                        "@ 应开文件菜单: {:?}",
+                        comp.kind
+                    );
+                    assert!(
+                        comp.items.iter().any(|i| i.value == "@anchor-only.txt"),
+                        "@ 候选应来自锚点目录: {:?}",
+                        comp.items
+                    );
+                }
+
+                // ② Tab 路径补全：先关 @ 菜单（Tab 在菜单打开时是应用键），
+                //    空输入 force 列锚点顶层（非进程 cwd 顶层）
+                term.state.app.completion.close();
+                term.state.app.editor.replace("");
+                term.state.app.handle_key(
+                    KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+                    &term.commander,
+                    &term.ui_tx,
+                );
+                assert_eq!(
+                    term.state.app.editor.text(),
+                    "anchor-only.txt",
+                    "Tab 候选应来自锚点而非进程 cwd"
+                );
+                assert!(!term.state.app.completion.open, "单条自动应用不开菜单");
+
+                let _ = std::fs::remove_dir_all(&anchor);
             })
         });
     }
@@ -11927,6 +12179,179 @@ mod tests {
         assert!(
             (wide_h - expect_wide_h).abs() < 60.0,
             "大图高应≈容器宽×比例({expect_wide_h:.0})，实测 {wide_h}（文本宽 {text_w}）"
+        );
+    }
+
+    /// 任务 3.1/3.3：GPUI skill 调用块端到端——折叠单行隐藏正文、尾部用户
+    /// 文本独立 `You:` 可见；点击 `skill-0` 单块展开（不改全局）；Ctrl+O
+    /// 全局联动清覆盖；再点仍可独立收起。
+    #[gpui_kit::test]
+    fn skill_block_collapsed_expanded_click_and_ctrl_o(cx: &mut TestAppContext) {
+        let (handle, term) = open_focused(cx, "skill-block");
+        let data = serde_json::json!({"messages": [{
+            "role": "user",
+            "content": [{"type": "text", "text": "<skill name=\"deploy\" location=\"/s/SKILL.md\">\nRun **skill** body.\n</skill>\n\nargs here"}]
+        }]});
+        cx.update(|cx| term.update(cx, |term, cx| term.restore_messages(&data, cx)));
+        cx.run_until_parked();
+        render_frame(cx, handle);
+
+        let msg = msg_texts(cx, handle);
+        assert!(msg.contains("[skill] deploy (ctrl+o to expand)"), "折叠单行: {msg:?}");
+        assert!(!msg.contains("Run"), "折叠隐藏技能正文: {msg:?}");
+        assert!(!msg.contains("<skill"), "不泄漏原始标签: {msg:?}");
+        assert!(msg.contains("You:"), "尾部用户标签: {msg:?}");
+        assert!(msg.contains("args here"), "尾部用户文本独立可见: {msg:?}");
+
+        // 点块：仅该块展开，全局仍折叠（无覆盖 seq 仍 false）。
+        cx.update_window(handle, |_, window, cx| window.click("skill-0", cx))
+            .expect("click skill-0");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        let msg = msg_texts(cx, handle);
+        assert!(msg.contains("[skill]"), "展开标签: {msg:?}");
+        assert!(msg.contains("deploy"), "名称标题: {msg:?}");
+        assert!(msg.contains("Run"), "展开正文: {msg:?}");
+        assert!(msg.contains("args here"), "尾部文本仍可见: {msg:?}");
+        assert!(
+            cx.update(|cx| term.read(cx).state.app.skill_expanded_effective(0)),
+            "单块展开"
+        );
+        assert!(
+            !cx.update(|cx| term.read(cx).state.app.skill_expanded_effective(999)),
+            "点击不应翻转全局"
+        );
+
+        // Ctrl+O 全局展开 → 清空单块覆盖；再按回折叠 → 块跟随折叠。
+        cx.update_window(handle, |_, window, cx| window.press("ctrl-o", cx))
+            .expect("press ctrl-o");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        assert!(cx.update(|cx| term.read(cx).state.app.skill_expanded_effective(999)), "全局展开");
+        assert!(msg_texts(cx, handle).contains("Run"), "全局展开后正文可见");
+
+        cx.update_window(handle, |_, window, cx| window.press("ctrl-o", cx))
+            .expect("press ctrl-o again");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        assert!(!cx.update(|cx| term.read(cx).state.app.skill_expanded_effective(0)), "覆盖已清且跟随折叠");
+        let msg = msg_texts(cx, handle);
+        assert!(msg.contains("[skill] deploy (ctrl+o to expand)"), "回折叠单行: {msg:?}");
+        assert!(!msg.contains("Run"), "折叠隐藏正文: {msg:?}");
+
+        // 全局切换后单块点击仍可独立切换。
+        cx.update_window(handle, |_, window, cx| window.click("skill-0", cx))
+            .expect("click skill-0 after global");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        assert!(cx.update(|cx| term.read(cx).state.app.skill_expanded_effective(0)), "再点独立展开");
+        assert!(msg_texts(cx, handle).contains("Run"));
+    }
+
+    /// 任务 3.3：多个 skill 条目端到端——`msg_seq` 基值前缀正确，点击
+    /// `skill-1` 只翻块 1（块 0 仍折叠、全局未翻），Ctrl+O 再使两块统一
+    /// 跟随新全局并清空单块覆盖。
+    #[gpui_kit::test]
+    fn skill_blocks_multiple_isolated_click_and_global(cx: &mut TestAppContext) {
+        let (handle, term) = open_focused(cx, "skill-multi");
+        let data = serde_json::json!({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": "<skill name=\"deploy\" location=\"/s/a/SKILL.md\">\nbody-a\n</skill>"}]},
+            {"role": "user", "content": [{"type": "text", "text": "<skill name=\"analyze\" location=\"/s/b/SKILL.md\">\nbody-b\n</skill>"}]},
+        ]});
+        cx.update(|cx| term.update(cx, |term, cx| term.restore_messages(&data, cx)));
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        let msg = msg_texts(cx, handle);
+        assert!(msg.contains("[skill] deploy (ctrl+o to expand)"));
+        assert!(msg.contains("[skill] analyze (ctrl+o to expand)"));
+        assert!(!msg.contains("body-a") && !msg.contains("body-b"));
+
+        // 点块 1：仅 seq1 展开，seq0 与全局不变。
+        cx.update_window(handle, |_, window, cx| window.click("skill-1", cx))
+            .expect("click skill-1");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        let msg = msg_texts(cx, handle);
+        assert!(msg.contains("body-b"), "块1 展开: {msg:?}");
+        assert!(!msg.contains("body-a"), "块0 仍折叠: {msg:?}");
+        assert!(!cx.update(|cx| term.read(cx).state.app.skill_expanded_effective(0)));
+        assert!(cx.update(|cx| term.read(cx).state.app.skill_expanded_effective(1)));
+        assert!(!cx.update(|cx| term.read(cx).state.app.skill_expanded_effective(999)));
+
+        // Ctrl+O 全局展开：覆盖清空、两块均展开。
+        cx.update_window(handle, |_, window, cx| window.press("ctrl-o", cx))
+            .expect("ctrl-o expand");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        assert!(cx.update(|cx| term.read(cx).state.app.skill_expanded_effective(0)));
+        assert!(cx.update(|cx| term.read(cx).state.app.skill_expanded_effective(1)));
+        let msg = msg_texts(cx, handle);
+        assert!(msg.contains("body-a") && msg.contains("body-b"), "双块均展开: {msg:?}");
+
+        // 再 Ctrl+O：全局折叠、两块同回折叠（证明单块覆盖已被清空）。
+        cx.update_window(handle, |_, window, cx| window.press("ctrl-o", cx))
+            .expect("ctrl-o collapse");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        assert!(!cx.update(|cx| term.read(cx).state.app.skill_expanded_effective(0)));
+        assert!(!cx.update(|cx| term.read(cx).state.app.skill_expanded_effective(1)));
+        let msg = msg_texts(cx, handle);
+        assert!(!msg.contains("body-a") && !msg.contains("body-b"), "双块折叠: {msg:?}");
+    }
+
+    /// 任务 3.1：skill 折叠态隐藏 mermaid 正文——不渲染围栏、不纳入对账
+    /// 文本；展开后才按现有 markdown/mermaid 语义出图。
+    #[gpui_kit::test]
+    fn skill_block_collapsed_hides_mermaid_until_expanded(cx: &mut TestAppContext) {
+        let (handle, term) = open_focused(cx, "skill-mermaid");
+        let skill_text = "<skill name=\"diagram\" location=\"/s/SKILL.md\">\n```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```\n</skill>\n\ntrailing args";
+        let data = serde_json::json!({"messages": [{
+            "role": "user",
+            "content": [{"type": "text", "text": skill_text}]
+        }]});
+        cx.update(|cx| term.update(cx, |term, cx| term.restore_messages(&data, cx)));
+        cx.run_until_parked();
+
+        // 对账文本：折叠排除正文、保留可见尾部；展开纳入正文。
+        {
+            let entry = Entry::User { text: skill_text.into() };
+            let mut app = crate::app::App::new();
+            let folded = super::entry_mermaid_texts(&entry, &app, 0);
+            assert!(
+                folded.iter().all(|t| !t.contains("flowchart")),
+                "折叠态不应把隐藏正文纳入 mermaid 对账: {folded:?}"
+            );
+            assert!(folded.iter().any(|t| t.contains("trailing args")), "尾部文本可见");
+            app.toggle_skill_expanded(0);
+            let expanded = super::entry_mermaid_texts(&entry, &app, 0);
+            assert!(
+                expanded.iter().any(|t| t.contains("flowchart")),
+                "展开态应纳入技能正文: {expanded:?}"
+            );
+        }
+
+        reset_mermaid_stats();
+        render_frame(cx, handle);
+        assert_eq!(mermaid_stats(), (0, 0), "折叠态不渲染 mermaid");
+        let msg = msg_texts(cx, handle);
+        assert!(!msg.contains("flowchart") && !msg.contains("Start"), "折叠隐藏正文: {msg:?}");
+        assert!(msg.contains("trailing args"), "尾部 args 可见: {msg:?}");
+
+        cx.update_window(handle, |_, window, cx| window.click("skill-0", cx))
+            .expect("click skill-0");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        assert_eq!(mermaid_stats(), (1, 0), "展开态按 mermaid 语义出图");
+
+        // 再折叠并渲染：对账回收，缓存不残留隐藏正文。
+        cx.update_window(handle, |_, window, cx| window.click("skill-0", cx))
+            .expect("click collapse");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        assert_eq!(
+            MERMAID_RENDER.with(|cell| cell.borrow().svg.len()),
+            0,
+            "折叠后 mermaid 缓存应回收"
         );
     }
 }

@@ -7,10 +7,10 @@
 
 use crate::app::theme::TuiTheme;
 use crate::app::{
-    App, bash_entry_model, notice_model, thinking_seqs, thinking_visible,
-    tool_card_model_ctx,
+    App, bash_entry_model, notice_model, skill_collapsed_text, skill_markdown, thinking_seqs,
+    thinking_visible, tool_card_model_ctx,
 };
-use crate::session::{Block, Entry};
+use crate::session::{Block, Entry, parse_skill_block};
 
 /// 文本平均字符推进宽（px）。经验常数：spike 探针 D1/D2/D3/WRAP/E1/C00
 /// 实测折行容量在 760px 文本宽下收敛于 64 字符（token 59-68、带空格
@@ -51,17 +51,42 @@ pub(crate) fn message_start_indices(entries: &[Entry]) -> Vec<usize> {
     entries
         .iter()
         .enumerate()
-        .filter(|(_, e)| match e {
-            Entry::User { .. } => true,
-            Entry::Assistant { blocks, .. } => blocks.iter().any(|b| match b {
-                Block::Text { text } => !text.is_empty(),
-                Block::Thinking { text } => !text.is_empty(),
-                Block::ToolCall { .. } => true,
-            }),
-            _ => false,
-        })
+        .filter(|(_, e)| consumes_msg_seq(e))
         .map(|(i, _)| i)
         .collect()
+}
+
+/// 条目是否消耗一个全局消息序号（镜像 TUI `layout_entry`：User 恒是；
+/// Assistant 有可见 Text/Thinking/ToolCall 才是；通知与 `!` bash 不是）。
+///
+/// 输入: entry — 会话条目；
+/// 输出: true = 消耗 1 个 msg_seq
+fn consumes_msg_seq(entry: &Entry) -> bool {
+    match entry {
+        Entry::User { .. } => true,
+        Entry::Assistant { blocks, .. } => blocks.iter().any(|b| match b {
+            Block::Text { text } => !text.is_empty(),
+            Block::Thinking { text } => !text.is_empty(),
+            Block::ToolCall { .. } => true,
+        }),
+        _ => false,
+    }
+}
+
+/// 条目 → 全局消息序号基值前缀表（与 TUI/GPUI 渲染侧 msg_bases 同源）。
+///
+/// 输入: entries — 全部会话条目；
+/// 输出: 与 entries 等长的基值表（第 i 项 = 第 i 条目的入口 msg_seq）
+fn msg_seq_bases(entries: &[Entry]) -> Vec<usize> {
+    let mut bases = Vec::with_capacity(entries.len());
+    let mut cursor = 0usize;
+    for entry in entries {
+        bases.push(cursor);
+        if consumes_msg_seq(entry) {
+            cursor += 1;
+        }
+    }
+    bases
 }
 
 /// prompt 跳转目标（镜像 TUI `prompt_jump_target`，条目粒度）。
@@ -140,18 +165,39 @@ pub(crate) fn wrapped_rows(text: &str, m: &ScrollMetrics) -> f32 {
 ///       段落折行行数×文本行高；assistant = 外层内边距 + 各块（段落折行 /
 ///       思考可见行×网格行高 / 工具卡模型行×网格行高+卡内边距）；
 ///       notice/bash = 内边距 + 模型行×网格行高；
-/// 输入: entry — 会话条目；app — 共享状态（thinking/工具卡生效展开态查询）；
+/// 输入: entry — 会话条目；app — 共享状态（thinking/工具卡/skill 生效展开态查询）；
 ///       seq_base — 本条目 thinking 全局序号基值（与渲染侧前缀扫描同源）；
+///       msg_base — 本条目全局消息序号基值（skill 覆盖表键）；
 ///       m — 度量六参；
 /// 输出: 估算高度 px（非负；markdown 软换行与按宽折行为主要误差源）。
 pub(crate) fn estimated_entry_px(
     entry: &Entry,
     app: &App,
     seq_base: usize,
+    msg_base: usize,
     m: &ScrollMetrics,
 ) -> f32 {
     match entry {
-        Entry::User { text } => m.user_folded + wrapped_rows(text, m) * m.text_line,
+        Entry::User { text } => {
+            if let Some(skill) = parse_skill_block(text) {
+                let expanded = app.skill_expanded_effective(msg_base);
+                let mut px = m.base_pad;
+                if expanded {
+                    px += m.text_line; // [skill] label row
+                    px += wrapped_rows(&skill_markdown(&skill.name, &skill.content), m)
+                        * m.text_line;
+                } else {
+                    px += wrapped_rows(&skill_collapsed_text(&skill.name), m) * m.text_line;
+                }
+                if let Some(user) = &skill.user_message {
+                    px += (m.user_folded - m.base_pad).max(0.0); // You: label row
+                    px += wrapped_rows(user, m) * m.text_line;
+                }
+                px
+            } else {
+                m.user_folded + wrapped_rows(text, m) * m.text_line
+            }
+        }
         Entry::Assistant { blocks, .. } => {
             let (seqs, _) = thinking_seqs(blocks, seq_base);
             let mut px = m.base_pad;
@@ -239,6 +285,7 @@ fn seq_bases(entries: &[Entry]) -> Vec<usize> {
     bases
 }
 
+
 /// 整页向下：取位移最接近 `page_px` 的条目顶落点（S1 内容估算步进）。
 ///
 /// 功能: 从当前视口顶 `(from_ix, from_offset_px)` 出发，累计估算高度，
@@ -256,6 +303,7 @@ pub(crate) fn page_down_target(
     m: &ScrollMetrics,
 ) -> usize {
     let bases = seq_bases(entries);
+    let msg_bases = msg_seq_bases(entries);
     let from = from_ix.min(entries.len().saturating_sub(1));
     let target = page_px.max(0.0);
     let mut acc = -from_offset_px.max(0.0); // 候选 from 的位移（对齐条目顶 = 上移 offset）
@@ -263,7 +311,7 @@ pub(crate) fn page_down_target(
     let mut best_err = (acc - target).abs();
     let mut ix = from;
     while ix + 1 < entries.len() {
-        acc += estimated_entry_px(&entries[ix], app, bases[ix], m);
+        acc += estimated_entry_px(&entries[ix], app, bases[ix], msg_bases[ix], m);
         ix += 1;
         let err = (acc - target).abs();
         if err < best_err {
@@ -290,6 +338,7 @@ pub(crate) fn page_up_target(
     m: &ScrollMetrics,
 ) -> usize {
     let bases = seq_bases(entries);
+    let msg_bases = msg_seq_bases(entries);
     let from = from_ix.min(entries.len().saturating_sub(1));
     let target = -page_px.max(0.0);
     let mut acc = -from_offset_px.max(0.0); // 候选 from：向下为负位移语义的镜像起点
@@ -297,7 +346,7 @@ pub(crate) fn page_up_target(
     let mut best_err = (acc - target).abs();
     let mut ix = from;
     while ix > 0 {
-        acc -= estimated_entry_px(&entries[ix - 1], app, bases[ix - 1], m);
+        acc -= estimated_entry_px(&entries[ix - 1], app, bases[ix - 1], msg_bases[ix - 1], m);
         ix -= 1;
         let err = (acc - target).abs();
         if err < best_err {
@@ -337,21 +386,21 @@ mod tests {
         let e = Entry::User {
             text: "a\nb\nc".into(),
         };
-        let px = estimated_entry_px(&e, &app, 0, &m());
+        let px = estimated_entry_px(&e, &app, 0, 0, &m());
         assert!((px - (30.0 + 20.0)).abs() < 1e-6, "实际 {px}");
 
         // 200 字符 → ceil(2000/1000)=2 行。
         let e = Entry::User {
             text: "x".repeat(200),
         };
-        let px = estimated_entry_px(&e, &app, 0, &m());
+        let px = estimated_entry_px(&e, &app, 0, 0, &m());
         assert!((px - (30.0 + 2.0 * 20.0)).abs() < 1e-6, "折行 {px}");
 
         // 空行分段：两段各 1 行 → 2 行。
         let e = Entry::User {
             text: "hi\n\nthere".into(),
         };
-        let px = estimated_entry_px(&e, &app, 0, &m());
+        let px = estimated_entry_px(&e, &app, 0, 0, &m());
         assert!((px - (30.0 + 2.0 * 20.0)).abs() < 1e-6, "分段 {px}");
     }
 
@@ -367,7 +416,7 @@ mod tests {
             blocks: vec![mk("")],
             usage: None,
         };
-        let px = estimated_entry_px(&empty, &app, 0, &m());
+        let px = estimated_entry_px(&empty, &app, 0, 0, &m());
         assert!((px - 8.0).abs() < 1e-6, "空块仅内边距: {px}");
 
         let one = Entry::Assistant {
@@ -375,7 +424,7 @@ mod tests {
             blocks: vec![mk("hi")],
             usage: None,
         };
-        let px = estimated_entry_px(&one, &app, 0, &m());
+        let px = estimated_entry_px(&one, &app, 0, 0, &m());
         assert!((px - (8.0 + 10.0)).abs() < 1e-6, "折叠 1 行: {px}");
 
         // 单块覆盖翻转为展开（全局位私有，经共享切换入口）→ 两行正文两网格行。
@@ -385,7 +434,7 @@ mod tests {
             blocks: vec![mk("l1\nl2")],
             usage: None,
         };
-        let px = estimated_entry_px(&two, &app, 0, &m());
+        let px = estimated_entry_px(&two, &app, 0, 0, &m());
         assert!((px - (8.0 + 2.0 * 10.0)).abs() < 1e-6, "展开 2 行: {px}");
     }
 
@@ -426,7 +475,7 @@ mod tests {
         );
         let rows = 1 + model.body.len() + usize::from(model.hint.is_some()) + model.tail.len();
         let expect = 8.0 + 8.0 + rows as f32 * 10.0;
-        let px = estimated_entry_px(&e, &app, 0, &m());
+        let px = estimated_entry_px(&e, &app, 0, 0, &m());
         assert!((px - expect).abs() < 1e-6, "卡 {px} vs {expect}");
     }
 
@@ -446,7 +495,7 @@ mod tests {
         };
         let expect_rows =
             bash_entry_model("seq", &out, Some(0), false, false, None, false, false).len();
-        let px = estimated_entry_px(&e, &app, 0, &m());
+        let px = estimated_entry_px(&e, &app, 0, 0, &m());
         assert!((px - (8.0 + expect_rows as f32 * 10.0)).abs() < 1e-6);
     }
 
@@ -556,5 +605,61 @@ mod tests {
         // 从 10 起向上 170px（≈2.5 条）→ 落点 7 或 8。
         let t = page_up_target(&entries, &app, 10, 0.0, 170.0, &m);
         assert!((7..=8).contains(&t), "向上落点 {t}");
+    }
+
+    /// 任务 3.2：skill 条目高度估算按生效展开态区分（折叠 vs 展开不同），
+    /// 跟随单块覆盖与全局 Ctrl+O；键按 msg_seq 隔离；非 skill 用户不变。
+    #[test]
+    fn estimator_skill_block_follows_effective_expansion() {
+        use crate::rpc::CommandSender;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = App::new();
+        let text = "<skill name=\"deploy\" location=\"/s/SKILL.md\">\nline one\nline two\n</skill>\n\nargs here";
+        let entry = Entry::User { text: text.into() };
+        let m = m();
+        let label_chrome = (m.user_folded - m.base_pad).max(0.0);
+        let collapsed_expected = m.base_pad
+            + wrapped_rows(&skill_collapsed_text("deploy"), &m) * m.text_line
+            + label_chrome
+            + wrapped_rows("args here", &m) * m.text_line;
+        let expanded_expected = m.base_pad
+            + m.text_line
+            + wrapped_rows(&skill_markdown("deploy", "line one\nline two"), &m) * m.text_line
+            + label_chrome
+            + wrapped_rows("args here", &m) * m.text_line;
+
+        let collapsed = estimated_entry_px(&entry, &app, 0, 0, &m);
+        assert!((collapsed - collapsed_expected).abs() < 1e-6, "折叠高度 {collapsed}");
+
+        // 单块覆盖 true 展开，高度增加；其它 msg_seq 不受影响。
+        app.toggle_skill_expanded(0);
+        let expanded = estimated_entry_px(&entry, &app, 0, 0, &m);
+        assert!((expanded - expanded_expected).abs() < 1e-6, "展开高度 {expanded}");
+        assert!(expanded > collapsed, "展开高度应大于折叠: {expanded} vs {collapsed}");
+        let other_seq = estimated_entry_px(&entry, &app, 0, 1, &m);
+        assert!((other_seq - collapsed_expected).abs() < 1e-6, "msg_seq 隔离");
+
+        // Ctrl+O 全局展开并清空单块覆盖 → 高度跟随展开。
+        let commander = CommandSender::disconnected();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let ctrl_o = || KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        app.handle_key(ctrl_o(), &commander, &tx);
+        assert!(app.skill_expanded_effective(0));
+        assert!(app.skill_expanded_effective(1), "覆盖已清且跟随全局");
+        let global_expanded = estimated_entry_px(&entry, &app, 0, 0, &m);
+        assert!((global_expanded - expanded_expected).abs() < 1e-6);
+
+        // 全局展开下单块覆盖 false 可压过全局 → 高度回到折叠。
+        app.toggle_skill_expanded(0);
+        assert!(!app.skill_expanded_effective(0));
+        assert!(app.skill_expanded_effective(1), "他块仍跟随全局");
+        let overridden_folded = estimated_entry_px(&entry, &app, 0, 0, &m);
+        assert!((overridden_folded - collapsed_expected).abs() < 1e-6);
+
+        // 再按 Ctrl+O 回折叠并清覆盖；非 skill 用户消息高度保持原公式。
+        app.handle_key(ctrl_o(), &commander, &tx);
+        let plain = Entry::User { text: "plain".into() };
+        let plain_px = estimated_entry_px(&plain, &app, 0, 0, &m);
+        assert!((plain_px - (m.user_folded + m.text_line)).abs() < 1e-6, "非 skill 不变: {plain_px}");
     }
 }

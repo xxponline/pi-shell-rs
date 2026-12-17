@@ -217,9 +217,10 @@ fn hash_json(h: &mut u64, v: &serde_json::Value) {
 /// 渲染选项（thinking/工具展开生效位——查表结果折入，键值本身不入：
 /// 基值平移后生效位不变即不失配），内容或选项任一变化即失配。
 ///
-/// 输入: entry — 待指纹条目；flags/overrides/thinking_overrides — 渲染
-///       选项（生效位折入指纹）；thinking_base — 该条目思考全局序号基值
-///       （查表用）
+/// 输入: entry — 待指纹条目；flags/overrides/thinking_overrides/
+///       skill_overrides — 渲染选项（生效位折入指纹）；thinking_base —
+///       该条目思考全局序号基值；msg_base — 该条目全局消息序号基值
+///       （skill 覆盖表查询用）
 /// 输出: Some(指纹)；错误情形：含随 wall-clock 变化渲染的卡（运行中/
 ///       无服务端时长的已完结计时）时返回 None = 恒重建，保计时走字
 fn entry_fingerprint(
@@ -227,7 +228,9 @@ fn entry_fingerprint(
     flags: RenderFlags,
     overrides: &std::collections::HashMap<String, bool>,
     thinking_overrides: &std::collections::HashMap<usize, bool>,
+    skill_overrides: &std::collections::HashMap<usize, bool>,
     thinking_base: usize,
+    msg_base: usize,
 ) -> Option<u64> {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let mut think_seq = thinking_base;
@@ -235,6 +238,10 @@ fn entry_fingerprint(
         Entry::User { text } => {
             fnv_mix(&mut h, b"U");
             fnv_mix(&mut h, text.as_bytes());
+            if pi_shell_rs::session::parse_skill_block(text).is_some() {
+                let expanded = chat::skill_expanded_effective(msg_base, flags, skill_overrides);
+                fnv_mix(&mut h, &[0x60 + u8::from(expanded)]);
+            }
         }
         Entry::Assistant { blocks, .. } => {
             // turn/usage 不进布局（状态行消费），不入指纹。
@@ -353,7 +360,7 @@ fn shift_meta(meta: &mut [Vec<HitKind>], d_think: i64, d_msg: i64) {
                 HitKind::Thinking(seq) if d_think != 0 => {
                     *seq = (*seq as i64 + d_think) as usize;
                 }
-                HitKind::MessageStart(seq) if d_msg != 0 => {
+                HitKind::MessageStart(seq) | HitKind::Skill(seq) if d_msg != 0 => {
                     *seq = (*seq as i64 + d_msg) as usize;
                 }
                 _ => {}
@@ -424,6 +431,7 @@ impl LayoutCache {
     ///       对账兜住）；整键变化（width/theme/flags）全量重建；错误情形：
     ///       漏标（rev 变而无脏）时降级全量**指纹校验**（失配条目重排，
     ///       不渲染 stale）并累计 `miss_rebuilds`（不 panic）
+    #[allow(dead_code)] // 兼容包装；生产主路径走 refresh_ctx_with_skill
     pub fn refresh(
         &mut self,
         state: &mut SessionState,
@@ -433,21 +441,63 @@ impl LayoutCache {
         theme: &TuiTheme,
         width: u16,
     ) {
-        self.refresh_ctx(state, flags, overrides, thinking_overrides, theme, width, None);
+        self.refresh_ctx_with_skill(
+            state,
+            flags,
+            overrides,
+            thinking_overrides,
+            &std::collections::HashMap::new(),
+            theme,
+            width,
+            None,
+        );
     }
 
     /// [`refresh`] 预览版（task3.3）：`previews` 进布局键——预览变迁即
     /// 整键重建；None = 无预览（测试/oracle 路径，等价旧 `refresh`）。
     ///
     /// 输入: 同 [`refresh`]；previews — edit 预览上下文；
-    /// 输出: 同 [`refresh`]
-    #[allow(clippy::too_many_arguments)] // previews 穿参（task3.3）
+    /// 输出: 同 [`refresh`]；skill 单块覆盖表为空（兼容包装）
+    #[allow(dead_code)] // 兼容包装；生产主路径走 refresh_ctx_with_skill
+    #[allow(clippy::too_many_arguments)]
     pub fn refresh_ctx(
         &mut self,
         state: &mut SessionState,
         flags: RenderFlags,
         overrides: &std::collections::HashMap<String, bool>,
         thinking_overrides: &std::collections::HashMap<usize, bool>,
+        theme: &TuiTheme,
+        width: u16,
+        previews: Option<&PreviewCtx<'_>>,
+    ) {
+        self.refresh_ctx_with_skill(
+            state,
+            flags,
+            overrides,
+            thinking_overrides,
+            &std::collections::HashMap::new(),
+            theme,
+            width,
+            previews,
+        );
+    }
+
+    /// [`refresh`] 预览+skill 覆盖表版（加法入口）：skill 生效展开态入
+    /// 指纹，传覆盖表后缓存路径与 [`chat::chat_lines_themed_with_skill`]
+    /// oracle 逐字节等价。
+    ///
+    /// 输入: state/flags/overrides/thinking_overrides — 同 [`refresh`]；
+    ///       skill_overrides — skill 单块覆盖表（全局消息序号 → 展开）；
+    ///       theme — 注入配色；width — 视口宽；previews — edit 预览上下文
+    /// 输出: 无返回值；副作用同 [`refresh`]
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_ctx_with_skill(
+        &mut self,
+        state: &mut SessionState,
+        flags: RenderFlags,
+        overrides: &std::collections::HashMap<String, bool>,
+        thinking_overrides: &std::collections::HashMap<usize, bool>,
+        skill_overrides: &std::collections::HashMap<usize, bool>,
         theme: &TuiTheme,
         width: u16,
         previews: Option<&PreviewCtx<'_>>,
@@ -518,7 +568,15 @@ impl LayoutCache {
         for i in kept..n {
             let entry = &state.entries()[i];
             let (t0, m0, r0) = (thinking_base, msg_base, row_base);
-            let fp = entry_fingerprint(entry, flags, overrides, thinking_overrides, t0);
+            let fp = entry_fingerprint(
+                entry,
+                flags,
+                overrides,
+                thinking_overrides,
+                skill_overrides,
+                t0,
+                m0,
+            );
             if fp.is_some()
                 && self
                     .entries
@@ -544,11 +602,12 @@ impl LayoutCache {
             // 失配：全量 oracle 同源重排该条目。
             let mut tcur = t0;
             let mut mcur = m0;
-            let (lines, meta) = chat::layout_entry(
+            let (lines, meta) = chat::layout_entry_with_skill(
                 entry,
                 flags,
                 overrides,
                 thinking_overrides,
+                skill_overrides,
                 &mut tcur,
                 &mut mcur,
                 theme,
@@ -726,6 +785,22 @@ impl LayoutCache {
             .iter()
             .position(|e| seq >= e.base_thinking && seq < e.base_thinking + e.thinking_count)
         {
+            self.pending_from = self.pending_from.min(i);
+        }
+    }
+
+    /// 标记含指定全局消息序号的 skill 条目待重排（点击单块展开）。
+    ///
+    /// 输入: seq — 全局消息序号（来自命中表，必落在某用户条目的
+    ///       `[base_msg, base_msg + msg_consumed)` 区间内）
+    /// 输出: 无返回值；副作用为 `pending_from` 收紧到命中条目下标；
+    ///       未找到时为无操作
+    pub fn invalidate_skill(&mut self, seq: usize) {
+        if let Some(i) = self.entries.iter().position(|e| {
+            e.meta
+                .iter()
+                .any(|m| m.iter().any(|k| matches!(k, HitKind::Skill(s) if *s == seq)))
+        }) {
             self.pending_from = self.pending_from.min(i);
         }
     }
@@ -1912,6 +1987,75 @@ mod tests {
         assert!(
             best < budget,
             "暖帧 {best:.2}ms 应 < {budget:.0}ms（预算 3ms 宿主 release 口径；现状 = 尾窗/in-flight 每帧全量重排）"
+        );
+    }
+
+    /// 2.4 skill 单块覆盖：invalidate_skill 精确命中 skill 条目（不误撞
+    /// 同序号的 assistant），失效后缓存与 skill oracle 逐字节/逐号 parity；
+    /// shift_meta 同步平移 Skill(seq) 与 MessageStart(seq)。
+    #[test]
+    fn skill_override_invalidation_and_parity() {
+        let mut cache = LayoutCache::default();
+        let mut state = SessionState::new();
+        let (o, t, theme) = defaults();
+        let flags = RenderFlags::default();
+        state.transcript.push(Entry::User {
+            text: "<skill name=\"deploy\" location=\"/s/deploy/SKILL.md\">\nbody line\n</skill>\n\ntail args".into(),
+        });
+        state.transcript.push(Entry::Assistant {
+            turn: 1,
+            blocks: vec![Block::Text { text: "a1".into() }],
+            usage: None,
+        });
+        for i in 0..4 {
+            state.push_notice("info", format!("note {i}"));
+        }
+        let empty_skill: HashMap<usize, bool> = HashMap::new();
+        cache.refresh_ctx_with_skill(&mut state, flags, &o, &t, &empty_skill, &theme, 80, None);
+        let (cl, _) = flatten(&cache);
+        let (ol, _) = chat::chat_lines_themed_with_skill(&state, flags, &o, &t, &empty_skill, &theme);
+        assert_eq!(cl, ol, "初始折叠态 parity");
+
+        // invalidate_skill 只认带 Skill 标记的条目：assistant msg seq=1 不命中
+        cache.pending_from = usize::MAX;
+        cache.invalidate_skill(1);
+        assert_eq!(cache.pending_from, usize::MAX, "assistant seq 不命中 skill 失效");
+        cache.invalidate_skill(0);
+        assert_eq!(cache.pending_from, 0, "skill 条目被精确标脏");
+
+        // 单块覆盖 true：失效后增量重排与 oracle 逐字节/逐号相等
+        let mut skill = HashMap::new();
+        skill.insert(0usize, true);
+        cache.refresh_ctx_with_skill(&mut state, flags, &o, &t, &skill, &theme, 80, None);
+        let (cl, cm) = flatten(&cache);
+        let (ol, om) = chat::chat_lines_themed_with_skill(&state, flags, &o, &t, &skill, &theme);
+        assert_eq!(cl, ol, "覆盖展开后 lines parity");
+        assert_eq!(cm, om, "覆盖展开后 meta parity");
+        let text: String = cl
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(text.contains("body line"), "展开后正文可见: {text}");
+        assert!(text.contains("tail args"), "尾部用户文本仍可见");
+
+        // 全局展开 + 单块覆盖 false（覆盖优先）同样 parity
+        let flags_on = RenderFlags { expand_tools: true, ..flags };
+        let mut skill_off = HashMap::new();
+        skill_off.insert(0usize, false);
+        cache.invalidate_skill(0);
+        cache.refresh_ctx_with_skill(&mut state, flags_on, &o, &t, &skill_off, &theme, 80, None);
+        let (cl, cm) = flatten(&cache);
+        let (ol, om) = chat::chat_lines_themed_with_skill(&state, flags_on, &o, &t, &skill_off, &theme);
+        assert_eq!(cl, ol, "覆盖折叠压过全局展开 lines parity");
+        assert_eq!(cm, om, "覆盖折叠压过全局展开 meta parity");
+
+        // shift_meta 同时平移 Skill 与 MessageStart
+        let mut meta = vec![vec![HitKind::Skill(0), HitKind::MessageStart(0)]];
+        shift_meta(&mut meta, 0, 2);
+        assert_eq!(
+            meta[0],
+            vec![HitKind::Skill(2), HitKind::MessageStart(2)],
+            "Skill/MessageStart 同步平移"
         );
     }
 
