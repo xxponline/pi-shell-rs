@@ -165,6 +165,10 @@ pub enum AsyncKind {
     BashDone,
     /// export_html 响应：{path} → 绿条提示。
     ExportDone,
+    /// `/reload` 后台执行链的最终结果（change reload-pi-resources-via-extension
+    /// design D3/D4）：data 为 {piReloaded, degraded, commands, sessionsDir}，
+    /// 主线程据此设置提示条（绿=全量完成，黄=如实降级）并在成功时回填动态命令。
+    ReloadFinished,
 }
 
 /// 事件源句柄：主循环消费端 + 上报端 + 键注入端。

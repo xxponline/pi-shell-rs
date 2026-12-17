@@ -69,6 +69,14 @@ mod tests {
             TRUST_EXTENSION_SOURCE.contains("session_start"),
             "取值必须挂在 session_start（factory 期取值恒错）"
         );
+        assert!(
+            TRUST_EXTENSION_SOURCE.contains("registerCommand(\"reload\""),
+            "必须注册 reload 驱动命令（change reload-pi-resources-via-extension D2）"
+        );
+        assert!(
+            TRUST_EXTENSION_SOURCE.contains("ctx.reload()"),
+            "reload 命令必须经 ctx.reload() 触达 pi 核心全量重载"
+        );
     }
 
     /// 临时文件：内容与嵌入源码一致，两次写出路径不同（并发 spawn 不交错）。

@@ -1,4 +1,6 @@
-// 项目信任状态报告扩展（change `trust-visibility-and-approve` design D1/D2/D3）。
+// 项目信任状态报告扩展（change `trust-visibility-and-approve` design D1/D2/D3），
+// 兼任 `/reload` 驱动命令宿主（change `reload-pi-resources-via-extension` design D2：
+// 本扩展是唯一「三种运行形态都注入、不依赖工具桥」的扩展，命令寄宿于此免改装配点）。
 //
 // 为什么需要它：RPC 模式没有交互式信任选择器（pi `main.ts` 的
 // `hasUI: isInitialRuntime && trustPromptMode === "interactive"` 恒为假），未信任时
@@ -22,11 +24,11 @@ const UNTRUSTED = "untrusted";
 const TRUSTED = "trusted";
 
 /**
- * 扩展入口：每次会话开始/重建时回报项目信任状态。
+ * 扩展入口：每次会话开始/重建时回报项目信任状态，并注册 `/reload` 驱动命令。
  *
- * 输入: pi — pi 扩展 API（`on("session_start", ...)` 在加载期合法）
- * 输出: 无返回值；副作用为一次 `ctx.ui.setStatus`。任何异常都被吞掉——宁可没有
- *       信任信号，也不能让报告扩展影响 pi 的会话启动
+ * 输入: pi — pi 扩展 API（`on("session_start", ...)` / `registerCommand` 在加载期合法）
+ * 输出: 无返回值；副作用为一次 `ctx.ui.setStatus` 与一条扩展命令注册。任何异常
+ *       都被吞掉——宁可没有信任信号，也不能让报告扩展影响 pi 的会话启动
  * @param {import("@earendil-works/pi-coding-agent").ExtensionAPI} pi
  */
 export default function (pi) {
@@ -41,5 +43,27 @@ export default function (pi) {
 		});
 	} catch (err) {
 		console.error(`[pi-shell trust] 注册失败: ${err}`);
+	}
+	// change `reload-pi-resources-via-extension`（design D1/D2）：RPC 没有 reload
+	// 命令，但扩展命令 ctx 是唯一能触达 `session.reload()` 的旁路。命令名取
+	// `reload`（与内置同名 → 补全合并规则自动过滤，菜单零噪音；壳侧 /reload
+	// 本地分发在前，只有壳的预检流程会经 `prompt "/reload"` 发到这里）。
+	// handler 内的 await 完成后 agent-session 才回 `disposition: "handled"`，
+	// 壳侧据此同步判断重载完成。
+	try {
+		pi.registerCommand("reload", {
+			description: "重载 pi 资源（skills/扩展/提示模板）",
+			handler: async (_args, ctx) => {
+				try {
+					// 会话流式/压缩中这里会抛（pi 自带守卫）——吞掉并留痕：
+					// handler 抛错也会回 handled，壳侧靠预检+重拉降级判定。
+					await ctx.reload();
+				} catch (err) {
+					console.error(`[pi-shell reload] pi 侧重载失败: ${err}`);
+				}
+			},
+		});
+	} catch (err) {
+		console.error(`[pi-shell reload] 命令注册失败: ${err}`);
 	}
 }

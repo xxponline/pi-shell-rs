@@ -415,6 +415,11 @@ pub struct BridgeServer {
     addr: std::net::SocketAddr,
     token: String,
     manifest_served: Arc<std::sync::atomic::AtomicBool>,
+    /// 清单被取走的累计次数（每帧 Manifest +1）。
+    ///
+    /// change `reload-pi-resources-via-extension` 3.1 的重连验收观测点：
+    /// pi 侧重载后桥接扩展重连并重新取清单，次数 MUST 递增。
+    manifest_served_count: Arc<std::sync::atomic::AtomicUsize>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     /// 当前会话文件的共享句柄（写伴生等待文件时据此定位，design D2）。
     ///
@@ -461,6 +466,8 @@ impl BridgeServer {
 
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let manifest_served = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let manifest_served_count =
+            Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let session = Arc::new(std::sync::RwLock::new(None::<std::path::PathBuf>));
         let (hs_tx, hs_rx) = std::sync::mpsc::channel::<()>();
 
@@ -472,6 +479,7 @@ impl BridgeServer {
             let token = token.clone();
             let warn = warn.clone();
             let served = manifest_served.clone();
+            let served_count = manifest_served_count.clone();
             let hs_tx = hs_tx.clone();
             let session = session.clone();
             crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Session, move || {
@@ -488,11 +496,13 @@ impl BridgeServer {
                             let token = token.clone();
                             let warn = warn.clone();
                             let served = served.clone();
+                            let served_count = served_count.clone();
                             let hs_tx = hs_tx.clone();
                             let session = session.clone();
                             crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Session, move || {
                                 handle_connection(
-                                    stream, &token, specs, exec, warn, served, hs_tx, session,
+                                    stream, &token, specs, exec, warn, served, served_count,
+                                    hs_tx, session,
                                 )
                             });
                         }
@@ -523,6 +533,7 @@ impl BridgeServer {
             addr,
             token,
             manifest_served,
+            manifest_served_count,
             stop,
             session,
         })
@@ -551,6 +562,15 @@ impl BridgeServer {
     /// 是否已有连接成功取走清单（测试/诊断用）。
     pub fn manifest_served(&self) -> bool {
         self.manifest_served
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 清单被取走的累计次数（测试/诊断用）。
+    ///
+    /// 输入: 自身；输出: ≥1 = 至少一次握手注册；次数再增 = 连接被替换后
+    ///       重新注册（pi 侧重载验收的观测点，change reload-pi-resources 3.1）
+    pub fn manifest_served_count(&self) -> usize {
+        self.manifest_served_count
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
@@ -613,6 +633,7 @@ fn send_frame(write: &std::sync::Mutex<std::net::TcpStream>, frame: &Value) -> b
 ///
 /// 输入: stream — 已接纳的 TCP 连接；token — 合法共享 token；specs/exec —
 ///       已校验清单与执行器；warn — 告警出口；served — 握手完成标志；
+///       served_count — 清单取走累计计数（每帧 Manifest +1，重连验收用）；
 ///       hs_tx — 握手完成信号；session — 当前会话文件共享句柄（每次 call
 ///       现取现用，不跨阻塞的 executor 持锁）
 /// 输出: 无返回值；连接断开或鉴权失败时线程结束。断链时若有在途调用，
@@ -625,6 +646,7 @@ fn handle_connection(
     exec: ToolExecutor,
     warn: WarnFn,
     served: Arc<std::sync::atomic::AtomicBool>,
+    served_count: Arc<std::sync::atomic::AtomicUsize>,
     hs_tx: std::sync::mpsc::Sender<()>,
     session: Arc<std::sync::RwLock<Option<std::path::PathBuf>>>,
 ) {
@@ -664,6 +686,7 @@ fn handle_connection(
             BridgeFrame::Hello { .. } => continue,
             BridgeFrame::Manifest { .. } => {
                 served.store(true, Ordering::SeqCst);
+                served_count.fetch_add(1, Ordering::SeqCst);
                 let _ = hs_tx.send(());
                 if let Some(reply) = route_frame(&frame, &specs, &exec, None) {
                     send_frame(&write, &reply);

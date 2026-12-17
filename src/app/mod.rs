@@ -2543,6 +2543,119 @@ impl App {
         });
     }
 
+    /// 启动 `/reload` 后台执行链（change reload-pi-resources-via-extension design D3）。
+    ///
+    /// 功能: 工作线程串行执行 ① 预检 `get_commands`（确认注入扩展的 `reload`
+    ///       命令在列）→ ② 命中才发 `prompt "/reload"`（pi 侧 `ctx.reload()` 的
+    ///       await 完成后才回 `disposition=handled`）→ ③ 重拉 `get_commands`；
+    ///       最终回报一次 [`AsyncKind::ReloadFinished`]。预检未命中 MUST NOT 发
+    ///       prompt（扩展缺席时该文本会被当普通消息发给模型，design D4 行 2）。
+    /// 输入: commander — RPC 命令句柄；report_tx — 回报通道；settings_path — 设置
+    ///       文件（skill 开关随重拉同次读取）；sessions_dir — 会话根（进提示文案）
+    /// 输出: 无返回值；副作用为线程内发至多三条 RPC 并回报一次 ReloadFinished；
+    ///       任何一步失败都以降级载荷回报（黄条文案），不 panic、不静默吞掉
+    fn spawn_reload_chain(
+        commander: &CommandSender,
+        report_tx: &Sender<UiEvent>,
+        settings_path: std::path::PathBuf,
+        sessions_dir: std::path::PathBuf,
+    ) {
+        let report = report_tx.clone();
+        let cmd = commander.clone();
+        crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
+            let sessions = sessions_dir.display().to_string();
+            let report_result =
+                |pi_reloaded: bool, degraded: Option<String>, commands: Option<serde_json::Value>| {
+                    let _ = report.send(UiEvent::AsyncData {
+                        kind: AsyncKind::ReloadFinished,
+                        seq: 0,
+                        data: serde_json::json!({
+                            "piReloaded": pi_reloaded,
+                            "degraded": degraded,
+                            "commands": commands,
+                            "sessionsDir": sessions,
+                        }),
+                    });
+                };
+            // ① 预检：注入扩展的 reload 命令必须在列
+            let pre = cmd.send_command(
+                serde_json::json!({"type": "get_commands"}),
+                Duration::from_secs(15),
+                ResponsePolicy::RequireSuccess,
+            );
+            let has_reload_cmd = pre.as_ref().is_ok_and(|data| {
+                data.get("commands")
+                    .and_then(|c| c.as_array())
+                    .is_some_and(|list| {
+                        list.iter().any(|c| {
+                            c.get("name").and_then(|n| n.as_str()) == Some("reload")
+                                && c.get("source").and_then(|s| s.as_str())
+                                    == Some("extension")
+                        })
+                    })
+            });
+            if !has_reload_cmd {
+                report_result(
+                    false,
+                    Some(
+                        "pi 侧资源未重载（注入扩展的 reload 命令不可用），仅本地缓存已失效"
+                            .into(),
+                    ),
+                    None,
+                );
+                return;
+            }
+            // ② 驱动 pi 核心全量重载（handled = ctx.reload() await 完成）
+            let prompted = cmd.send_command(
+                serde_json::json!({"type": "prompt", "message": "/reload"}),
+                Duration::from_secs(30),
+                ResponsePolicy::RequireSuccess,
+            );
+            let handled = prompted.as_ref().is_ok_and(|data| {
+                data.get("disposition").and_then(|d| d.as_str()) == Some("handled")
+            });
+            if !handled {
+                let reason = match &prompted {
+                    Err(e) => e.to_string(),
+                    Ok(data) => format!(
+                        "disposition={}",
+                        data.get("disposition")
+                            .and_then(|d| d.as_str())
+                            .unwrap_or("null")
+                    ),
+                };
+                report_result(
+                    false,
+                    Some(format!("pi 侧重载未确认（{reason}），仅本地缓存已失效")),
+                    None,
+                );
+                return;
+            }
+            // ③ 重拉动态命令（此刻 pi 侧快照已刷新）
+            let again = cmd.send_command(
+                serde_json::json!({"type": "get_commands"}),
+                Duration::from_secs(15),
+                ResponsePolicy::RequireSuccess,
+            );
+            match again {
+                Ok(data) => {
+                    let skill_enabled =
+                        crate::app::settings_io::read_enable_skill_commands(&settings_path);
+                    let commands = serde_json::json!({
+                        "commands": data.get("commands").cloned().unwrap_or_default(),
+                        "skillEnabled": skill_enabled,
+                    });
+                    report_result(true, None, Some(commands));
+                }
+                Err(e) => report_result(
+                    true,
+                    Some(format!("pi 资源已重载，但动态命令列表刷新失败（{e}），补全保持旧值")),
+                    None,
+                ),
+            }
+        });
+    }
+
     /// 消费 get_commands：解析为动态命令缓存（坏项跳过、不 panic）。
     ///
     /// 输入: data — {commands:[{name,description,source}], skillEnabled}
@@ -2586,11 +2699,58 @@ impl App {
         );
     }
 
-    /// /reload：空闲时重读本地配置（会话目录设置 + 补全缓存失效）并绿条
-    /// 提示、触发重绘；流式/压缩中黄条拒绝（spec：配置重读）。
+    /// 消费 `/reload` 执行链回报：按 design D4 结果矩阵设置提示条，重载成功
+    /// 且回带列表时回填动态命令缓存。
     ///
-    /// 输入: self — 应用状态
-    /// 输出: 无返回值；副作用为提示与缓存复位
+    /// 输入: data — {piReloaded, degraded, commands, sessionsDir}
+    ///       （`spawn_reload_chain` 产出）
+    /// 输出: 无返回值；副作用为 notice（绿=全量完成；黄=如实降级文案）与
+    ///       （commands 非 null 时）dynamic_commands/skill 开关回填
+    fn apply_reload_finished(&mut self, data: &serde_json::Value) {
+        let pi_reloaded = data
+            .get("piReloaded")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let degraded = data.get("degraded").and_then(|v| v.as_str());
+        let sessions = data
+            .get("sessionsDir")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let Some(commands) = data.get("commands")
+            && !commands.is_null()
+        {
+            self.apply_commands_fetched(commands);
+        }
+        self.notice = Some(match (pi_reloaded, degraded) {
+            (true, None) => (
+                format!(
+                    "✓ 配置已重新加载（pi 资源已重载：skills/扩展/提示模板；sessions: {sessions}）"
+                ),
+                Color::Green,
+            ),
+            (_, Some(reason)) => (
+                format!("{reason}（sessions: {sessions}）"),
+                Color::Yellow,
+            ),
+            // 防御分支：未重载又没给降级文案——同样不得声称完成
+            (false, None) => (
+                "重载结果缺失（未确认），仅本地缓存已失效".to_string(),
+                Color::Yellow,
+            ),
+        });
+        self.log_event(
+            "async",
+            &format!("reload finished: pi_reloaded={pi_reloaded} degraded={degraded:?}"),
+        );
+    }
+
+    /// /reload：空闲时本地缓存失效并启动 pi 侧重载执行链（预检 → prompt 驱动
+    /// `ctx.reload()` → 重拉动态命令）；提示条在执行链回报
+    /// [`AsyncKind::ReloadFinished`] 后按 design D4 结果矩阵如实设置——
+    /// 分发瞬间不预设成功文案；流式/压缩中黄条拒绝（spec：配置重读）。
+    ///
+    /// 输入: self — 应用状态；commander/report_tx — RPC 句柄与回报通道
+    /// 输出: 无返回值；副作用为本地参数缓存复位 + 后台执行链启动 + 清旧提示条
     fn cmd_reload(&mut self, commander: &CommandSender, report_tx: &Sender<UiEvent>) {
         self.log_event("slash", "reload");
         if self.state.phase == Phase::Streaming {
@@ -2609,10 +2769,10 @@ impl App {
         self.levels_requested = false;
         let dir = crate::app::sessions::resolve_sessions_dir();
         self.log_event("slash", &format!("reload sessions_dir={}", dir.display()));
-        // 联动：重拉动态命令与 skill 开关（design D4）
+        // 结果未到先清旧提示：文案必须与最终结果一致（design D4），不预设成功
+        self.notice = None;
         let settings_path = self.settings_path();
-        Self::fetch_commands_quiet(commander, report_tx, settings_path);
-        self.notice = Some((format!("✓ 配置已重新加载（sessions: {}）", dir.display()), Color::Green));
+        Self::spawn_reload_chain(commander, report_tx, settings_path, dir);
     }
 
     /// trust.json 路径（对齐 pi `~/.pi/agent/trust.json`）。
@@ -5037,6 +5197,9 @@ impl App {
                     .unwrap_or("(未知路径)");
                 self.notice = Some((format!("✓ 已导出 HTML → {path}"), Color::Green));
                 self.log_event("slash", &format!("export_html → {path}"));
+            }
+            AsyncKind::ReloadFinished => {
+                self.apply_reload_finished(data);
             }
             AsyncKind::Stats => {
                 if let Some(Overlay::Info {
@@ -8857,15 +9020,14 @@ mod input_tests {
         assert!(text.contains("压缩"), "{text}");
         assert_eq!(color, Color::Yellow);
 
-        // 空闲 → 绿条 + 缓存失效
+        // 空闲 → 启动执行链：缓存立即失效、分发瞬间不预设提示
+        // （文案由 ReloadFinished 回报按 D4 矩阵设置，见下方执行链用例）
         app.state.compacting = false;
         app.models_requested = true;
         app.levels_requested = true;
         app.models_cache.push("x/y".into());
         crate::app::commands::dispatch(&mut app, &commander, &tx, "/reload");
-        let (text, color) = app.notice.clone().unwrap();
-        assert!(text.contains("已重新加载"), "{text}");
-        assert_eq!(color, Color::Green);
+        assert!(app.notice.is_none(), "分发瞬间不得预设提示文案");
         assert!(app.models_cache.is_empty() && app.levels_cache.is_empty(), "缓存失效");
         assert!(!app.models_requested && !app.levels_requested, "允许重拉");
         assert!(app.editor.is_empty());
@@ -10333,27 +10495,218 @@ mod input_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// /reload 执行链（change reload-pi-resources-via-extension design D3/D4）：
+    /// 预检 get_commands → 命中才 prompt "/reload" → 重拉；回报到达才出绿条
+    /// （分发瞬间不预设文案），且新列表回填补全缓存，命令顺序可证。
     #[test]
-    fn reload_refetches_dynamic_commands() {
-        let (client, dir, log) = recording_commander("reload-cmds", r#"{"steering":[],"followUp":[]}"#);
+    fn reload_chain_precheck_then_prompt_then_refetch() {
+        let dir = std::env::temp_dir().join(format!(
+            "reload-chain-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("recv.log");
+        let args = crate::test_util::behavior_args(
+            &dir,
+            serde_json::json!({
+                "mode": "echo",
+                "log": log,
+                "default": {"type":"response","id":"{{id}}","success":true},
+                "rules": [
+                    {"when": "\"type\":\"get_commands\"", "reply": {
+                        "type":"response","id":"{{id}}","success":true,
+                        "data": {"commands": [
+                            {"name":"reload","description":"d","source":"extension"},
+                            {"name":"after-reload","description":"s","source":"skill"}
+                        ]}
+                    }},
+                    {"when": "\"type\":\"prompt\"", "reply": {
+                        "type":"response","id":"{{id}}","success":true,
+                        "data": {"disposition":"handled"}
+                    }}
+                ]
+            }),
+        );
+        let client = pi_shell_rs::rpc::RpcClient::spawn(
+            crate::test_util::fake_pi().to_str().unwrap(),
+            &args,
+        )
+        .unwrap();
         let commander = client.command_sender();
-        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
         let mut app = App::new();
-        app.dynamic_commands.clear();
 
-        // /reload → 静默重拉（get_commands 进日志）
+        app.models_cache.push("x/y".into());
         app.editor.replace("/reload");
         assert!(crate::app::commands::dispatch(&mut app, &commander, &tx, "/reload"));
         assert!(app.editor.is_empty());
-        read_log_until(&log, "get_commands", 2000).expect("reload 应重拉 get_commands");
-        // 响应回填（模拟事件）
-        app.apply_commands_fetched(&serde_json::json!({
-            "skillEnabled": true,
-            "commands": [{"name": "after-reload", "description": "d", "source": "extension"}]
-        }));
-        assert_eq!(app.dynamic_commands.len(), 1);
-        assert_eq!(app.dynamic_commands[0].name, "after-reload");
+        // 2.1：分发后不立即出现提示（结果未到不预设成功文案）
+        assert!(app.notice.is_none(), "分发瞬间不得预设提示");
+        assert!(app.models_cache.is_empty(), "本地缓存立即失效");
+
+        // 等执行链回报（三步 RPC 此刻已在 fake-pi 侧落盘）
+        let ev = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("执行链应回报 ReloadFinished");
+        let UiEvent::AsyncData { kind, seq, data } = ev else {
+            panic!("应为 AsyncData，实际 {ev:?}");
+        };
+        assert!(matches!(kind, AsyncKind::ReloadFinished), "kind={kind:?}");
+        // 命令顺序：get_commands(预检) → prompt → get_commands(重拉)
+        let log_text =
+            read_log_until(&log, "\"type\":\"prompt\"", 2000).expect("prompt 应落盘");
+        let first = log_text
+            .find("\"type\":\"get_commands\"")
+            .expect("预检 get_commands 应在前");
+        let prompt = log_text.find("\"type\":\"prompt\"").expect("prompt 应在中");
+        let second = log_text[prompt..]
+            .find("\"type\":\"get_commands\"")
+            .map(|i| i + prompt)
+            .expect("重拉 get_commands 应在后");
+        assert!(first < prompt && prompt < second, "顺序必须 预检→prompt→重拉：{log_text}");
+
+        // 回报消费：绿条（含 pi 资源已重载）+ 动态列表回填
+        app.handle_async_data_with_edges(kind, seq, &data, &commander, &tx);
+        let (text, color) = app.notice.clone().unwrap();
+        assert!(text.contains("已重新加载") && text.contains("pi 资源已重载"), "{text}");
+        assert_eq!(color, Color::Green);
+        assert!(
+            app.dynamic_commands.iter().any(|c| c.name == "after-reload"),
+            "重拉列表应回填 dynamic_commands"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 预检未命中（get_commands 无 reload 扩展命令）：MUST NOT 发 prompt，
+    /// 黄条如实降级「pi 侧资源未重载，仅本地缓存已失效」（design D4 行 2）。
+    #[test]
+    fn reload_degrades_without_reload_command() {
+        // 默认应答：get_commands 成功但无 commands → 预检未命中
+        let (client, dir, log) = recording_commander("reload-no-cmd", r#"{"steering":[],"followUp":[]}"#);
+        let commander = client.command_sender();
+        let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
+        let mut app = App::new();
+
+        app.models_cache.push("x/y".into());
+        app.editor.replace("/reload");
+        assert!(crate::app::commands::dispatch(&mut app, &commander, &tx, "/reload"));
+        let ev = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("执行链应回报");
+        let UiEvent::AsyncData { kind, seq, data } = ev else {
+            panic!("应为 AsyncData，实际 {ev:?}");
+        };
+        assert!(matches!(kind, AsyncKind::ReloadFinished));
+        assert_eq!(data.get("piReloaded").and_then(|v| v.as_bool()), Some(false));
+        let degraded = data.get("degraded").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(degraded.contains("未重载"), "降级文案：{degraded}");
+        // 预检未命中不得发 prompt（否则被当普通消息发给模型）
+        let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(!log_text.contains("\"type\":\"prompt\""), "不得发 prompt：{log_text}");
+        // 提示如实降级 + 本地缓存已失效
+        app.handle_async_data_with_edges(kind, seq, &data, &commander, &tx);
+        let (text, color) = app.notice.clone().unwrap();
+        assert!(text.contains("未重载") && text.contains("仅本地缓存已失效"), "{text}");
+        assert_eq!(color, Color::Yellow);
+        assert!(app.models_cache.is_empty(), "本地缓存已失效");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 预检命中但 prompt 非 handled（如排队/失败）：黄条「pi 侧重载未确认」，
+    /// 不得声称重载完成（design D4 行 3）。
+    #[test]
+    fn reload_degrades_when_prompt_unconfirmed() {
+        let dir = std::env::temp_dir().join(format!(
+            "reload-unconf-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("recv.log");
+        let args = crate::test_util::behavior_args(
+            &dir,
+            serde_json::json!({
+                "mode": "echo",
+                "log": log,
+                "default": {"type":"response","id":"{{id}}","success":true},
+                "rules": [
+                    {"when": "\"type\":\"get_commands\"", "reply": {
+                        "type":"response","id":"{{id}}","success":true,
+                        "data": {"commands": [
+                            {"name":"reload","description":"d","source":"extension"}
+                        ]}
+                    }},
+                    {"when": "\"type\":\"prompt\"", "reply": {
+                        "type":"response","id":"{{id}}","success":true,
+                        "data": {"disposition":"queued"}
+                    }}
+                ]
+            }),
+        );
+        let client = pi_shell_rs::rpc::RpcClient::spawn(
+            crate::test_util::fake_pi().to_str().unwrap(),
+            &args,
+        )
+        .unwrap();
+        let commander = client.command_sender();
+        let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
+        let mut app = App::new();
+
+        app.editor.replace("/reload");
+        assert!(crate::app::commands::dispatch(&mut app, &commander, &tx, "/reload"));
+        let ev = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("执行链应回报");
+        let UiEvent::AsyncData { kind, seq, data } = ev else {
+            panic!("应为 AsyncData，实际 {ev:?}");
+        };
+        assert!(matches!(kind, AsyncKind::ReloadFinished));
+        assert_eq!(data.get("piReloaded").and_then(|v| v.as_bool()), Some(false));
+        let degraded = data.get("degraded").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(degraded.contains("未确认"), "降级文案：{degraded}");
+        // prompt 确实发过（预检命中）
+        let log_text = read_log_until(&log, "\"type\":\"prompt\"", 2000).expect("prompt 应落盘");
+        assert!(log_text.contains("\"type\":\"prompt\""));
+        app.handle_async_data_with_edges(kind, seq, &data, &commander, &tx);
+        let (text, color) = app.notice.clone().unwrap();
+        assert!(text.contains("未确认") && text.contains("仅本地缓存已失效"), "{text}");
+        assert_eq!(color, Color::Yellow);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 重拉失败（pi 已重载但列表没刷上）：黄条不得声称列表已刷新，
+    /// dynamic_commands 保持旧值（design D4 行 4）。
+    #[test]
+    fn reload_refetch_failure_keeps_old_list_and_accurate_notice() {
+        let mut app = App::new();
+        app.dynamic_commands.push(crate::app::autocomplete::DynamicCommand {
+            name: "old-cmd".into(),
+            description: "d".into(),
+            source: "extension".into(),
+        });
+        app.handle_async_data(
+            AsyncKind::ReloadFinished,
+            0,
+            &serde_json::json!({
+                "piReloaded": true,
+                "degraded": "pi 资源已重载，但动态命令列表刷新失败（timeout），补全保持旧值",
+                "commands": serde_json::Value::Null,
+                "sessionsDir": "/tmp/sessions"
+            }),
+        );
+        let (text, color) = app.notice.clone().unwrap();
+        assert_eq!(color, Color::Yellow);
+        assert!(!text.contains("列表已刷新"), "不得声称列表已刷新：{text}");
+        assert!(text.contains("刷新失败"), "{text}");
+        assert_eq!(app.dynamic_commands.len(), 1, "缓存保持旧值");
+        assert_eq!(app.dynamic_commands[0].name, "old-cmd");
     }
 
     // ── 外部编辑器（spec：外部编辑器） ──

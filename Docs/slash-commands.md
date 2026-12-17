@@ -47,7 +47,7 @@
 | 20 | `/new` | ✅ | 新会话，消息区清空（4b） |
 | 21 | `/compact [指令]` | ✅ | 手动压缩；压缩期间输入本地排队、结束自动补发（4b） |
 | 22 | `/resume` | ✅ | 会话选择器（当前项目会话、两段式删除、Enter 切换）（4b） |
-| 23 | `/reload` | ⚠️ 简化 | 空闲时重读本地配置（会话目录解析）+ 补全缓存失效 + **重拉动态命令与 skill 开关** + 绿条提示；流式/压缩中黄条拒绝。pi 重载 keybindings/extensions/skills/prompts/themes——本 TUI 无这些运行时，RPC 无 reload 方法 |
+| 23 | `/reload` | ✅ | 空闲时执行链（change `reload-pi-resources-via-extension`）：本地参数缓存失效（模型/级别 + sessions 解析）→ 预检 `get_commands` 确认注入扩展的 `reload` 命令在列 → `prompt "/reload"` 驱动 pi 核心 `session.reload()` **全量重载**（settings/skills/扩展/提示模板/主题/上下文重扫 + 扩展重启，与 pi 交互式 `/reload` 同一入口）→ 重拉动态命令回填 → 按结果出提示：绿条「pi 资源已重载」；降级黄条如实说明（命令不可用 →「pi 侧资源未重载，仅本地缓存已失效」且**不发 prompt**；重载未确认 / 列表刷新失败 → 对应黄条）。流式/压缩中黄条拒绝（pi 侧 `ctx.reload()` 自带同语义守卫兕底） |
 | 24 | `/quit` | ✅ | 退出（4b） |
 
 ## 动态命令（扩展 / skill / 模板）
@@ -65,8 +65,10 @@
   skill/模板与普通消息一样本地排队——它们的展开在压缩检查之后，立即发会被 pi 拒绝
 - 扩展的参数补全（pi 独有 `getArgumentCompletions`）与模板 `argumentHint`
   **未实现**（RPC 不返回）
-- 扩展运行时动态注册/注销后，列表需 `/reload` 才刷新（执行不受影响——pi 按
-  其当前注册表判定，我们只负责发送文本）
+- 扩展/skill/模板的磁盘增删改：`/reload` 后**立即生效**——壳侧执行链先经
+  扩展命令驱动 pi 核心 `session.reload()` 全量重扫（不再停留于启动时快照），
+  再重拉 `get_commands` 刷新补全列表（change `reload-pi-resources-via-extension`；
+  预检未命中（扩展缺席）时降级为仅本地缓存失效并如实黄条，不把命令文本当消息发出）
 
 ## 未命中与边界
 

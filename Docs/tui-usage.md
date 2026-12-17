@@ -39,7 +39,8 @@ cargo run                       # 默认运行 TUI（default-run）
 - 🚫 提示桩：`/share` `/bug`（网络上报）· `/login` `/logout`（不做交互式登录，靠预登录）
 - 未命中的 `/xxx` 作为普通消息照常发送（与 pi 一致）——其中**扩展/skill/模板
   命令由 pi 内部拦截执行**；补全菜单会列出它们（描述带 `[extension]`/`[prompt]`/
-  `[skill]` 标签），`/reload` 可刷新列表
+  `[skill]` 标签），`/reload` 可让磁盘上新增/修改/删除的 skill、扩展、模板
+  **立即生效**（驱动 pi 核心全量重载 + 刷新补全列表；扩展缺席时降级黄条如实说明）
 
 ### bash 模式（`!` 前缀）
 
