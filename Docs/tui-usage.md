@@ -316,6 +316,10 @@ App（解成三态）  Some(false) → 状态格写 `project untrusted (/trust)`
 
 - **不支持的 markdown**：表格按原文纯文本显示；LaTeX/mermaid 不渲染
   （降级为暗色原文/代码样式）；图片不显示（显示 `(image: url)` 提示）。
+  例外：**GPUI 窗口**（`--features gpui-support` 的 `pi-shell-gpui`）会把顶层已闭合的
+  ```` ```mermaid ```` 围栏渲染成矢量图（change `add-gpui-mermaid-rendering`）——
+  图种未编入 / 语法错 / 过窄放不下时仍回落原生代码块；终端 TUI 保持不渲染；
+  图的配色只跟 gpui 暗/亮二值，不与 pi-shell palette 逐色对齐。
 - Windows 键位差异（pi 在 Windows 用 ctrl+q 等）未做平台分支——当前只按
   macOS 键位实现。
 - **Windows 家目录解析与 pi `os.homedir()` 对齐**（`fix-windows-home-and-default-build`）：

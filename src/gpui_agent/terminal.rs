@@ -8,6 +8,7 @@
 //! 绘制面仍为占位（5.x 接入）。
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -15,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use kameo::actor::ActorRef;
 use gpui_kit::base::{
-    Collapsible, TextSelection, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun,
-    TestTextExt, Theme,
+    Collapsible, MarkdownNode, TextSelection, TextSelectionHandle, TextSelectionRegistration,
+    TextSelectionRun, TestTextExt, Theme,
 };
 use gpui_kit::component::input::{InputEvent, Position, Textarea, TextareaState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
@@ -36,6 +37,7 @@ use crate::gpui_agent::actor::{RpcActor, RpcSession, Subscribe};
 use crate::gpui_agent::debug::subsystem::{DebugAction, DebugSubsystem};
 use crate::gpui_agent::scroll::{ScrollMetrics, jump_target, page_down_target, page_up_target};
 use crate::gpui_agent::input::keystroke_to_keyevents;
+use crate::gpui_agent::mermaid::{Fallback, MermaidBlock, MermaidCache, MermaidTheme};
 use crate::rpc::{ClientEvent, CommandSender};
 use crate::session::{Block, Entry, SessionState, ToolExecution, ToolStatus};
 /// 主题调色板双表（spec: 独立窗口主题三模式；design D2/D6）。
@@ -1866,6 +1868,18 @@ impl Render for GPUIAgentTerminal {
         // 跨条目穿透；每帧一次前缀扫描，行回调 O(1) 取基值，design D2）。
         let session = self.state.session();
         let entries = session.entries();
+        // mermaid 缓存对账（change add-gpui-mermaid-rendering task 4.3）：
+        // 条目正文变化时才重算存活源码集合，对账释放已消失条目的缓存。
+        prune_mermaid_cache(
+            entries
+                .iter()
+                .flat_map(entry_mermaid_texts)
+                .chain(session.in_flight().iter().filter_map(|b| match b {
+                    Block::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })),
+            session.in_flight().len(),
+        );
         let mut seq_bases = Vec::with_capacity(entries.len() + 1);
         let mut cursor = 0usize;
         for entry in entries {
@@ -2505,7 +2519,7 @@ fn entry_element(
                 div()
                     .w_full()
                     .test_text(text.clone())
-                    .child(TextView::markdown(format!("md-u-{index}"), text.clone())),
+                    .child(mermaid_markdown(format!("md-u-{index}"), text.clone())),
             ),
         Entry::Assistant { blocks, .. } => {
             // thinking 全局序号（共享规则：空块也占号，design D2）。
@@ -2561,7 +2575,7 @@ fn assistant_block(
         Block::Text { text } if !text.is_empty() => div().w_full().child(
             div()
                 .test_text(text.clone())
-                .child(TextView::markdown(format!("md-{index}-{bi}"), text.clone())),
+                .child(mermaid_markdown(format!("md-{index}-{bi}"), text.clone())),
         ),
         Block::Text { .. } => div(),
         Block::Thinking { text } => {
@@ -2636,6 +2650,317 @@ fn thinking_block(
     }
     // 观测/点击壳外套一层普通容器保持 Div 返回类型（同 tool_card）。
     div().flex().flex_col().child(block)
+}
+
+// —————————————————— mermaid 围栏渲染（change add-gpui-mermaid-rendering）——————————
+
+/// 自定义 markdown block 节点名（parser 产出与 renderer 注册共用键）。
+const MERMAID_BLOCK_NAME: &str = "mermaid";
+
+/// 可用宽度估算时扣除的水平留白（消息区 `px_2` 两侧 + markdown 块内边距）。
+/// 只影响可读性阈值与栅格像素量；元素宽度由 `w_full` 与容器实际宽度决定。
+const MERMAID_H_PADDING: f32 = 48.0;
+
+/// 可用宽度的量化粒度（逻辑 px）：窗口缩放时不按每像素重栅格，缓存键也用桶值。
+const MERMAID_WIDTH_BUCKET: f32 = 32.0;
+
+/// 栅格纹理边长硬上限（px）：gpui atlas 会按图像尺寸开纹理，超大图会拖慢上传。
+const MERMAID_MAX_RASTER_SIDE: f32 = 4096.0;
+
+/// 栅格总像素预算（约 8MB RGBA）：超出按比例整体缩小（矢量无损，不影响可读性）。
+const MERMAID_MAX_RASTER_PIXELS: f32 = 2_000_000.0;
+
+/// 把可用宽度量化到 [`MERMAID_WIDTH_BUCKET`] 的整数倍（向上取整，宁大勿小）。
+///
+/// 输入: width_px — 可用宽度（逻辑 px，可为非正/非有限值）；
+/// 输出: 量化后的宽度（非法输入返回 0，由渲染层判 TooWide 回退）
+fn quantize_mermaid_width(width_px: f32) -> f32 {
+    if !(width_px.is_finite() && width_px > 0.0) {
+        return 0.0;
+    }
+    (width_px / MERMAID_WIDTH_BUCKET).ceil() * MERMAID_WIDTH_BUCKET
+}
+
+/// 计算栅格化缩放系数（喂给 `SvgRenderer::render_single_frame`）。
+///
+/// 输入: art_w / art_h — SVG 视框尺寸（px）；width_px — 目标显示逻辑宽
+///       （已取 min(容器宽, 视框自然宽)）；dpi — 设备像素比；
+/// 输出: scale_factor——使纹理宽 ≈ `width_px × dpi`（gpui 内部还会乘
+///       `SMOOTH_SVG_SCALE_FACTOR` 超采样，故这里先除回去），再按边长/总像素
+///       上限等比缩小；非法视框尺寸返回 1.0
+fn mermaid_raster_scale(art_w: f32, art_h: f32, width_px: f32, dpi: f32) -> f32 {
+    if !(art_w > 0.0 && art_h > 0.0) {
+        return 1.0;
+    }
+    let smooth = gpui_kit::SMOOTH_SVG_SCALE_FACTOR;
+    let mut scale = (width_px.max(1.0) * dpi.max(1.0)) / (smooth * art_w);
+    let mut tex_w = art_w * scale * smooth;
+    let mut tex_h = art_h * scale * smooth;
+    let pixels = tex_w * tex_h;
+    if pixels > MERMAID_MAX_RASTER_PIXELS {
+        let k = (MERMAID_MAX_RASTER_PIXELS / pixels).sqrt();
+        scale *= k;
+        tex_w *= k;
+        tex_h *= k;
+    }
+    let side = tex_w.max(tex_h);
+    if side > MERMAID_MAX_RASTER_SIDE {
+        scale *= MERMAID_MAX_RASTER_SIDE / side;
+    }
+    scale.clamp(0.01, 8.0)
+}
+
+/// 栅格缓存键：(源码, 宽度 px, 主题, dpi 千分位)。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MermaidImageKey {
+    /// 围栏内 mermaid 源码。
+    src: String,
+    /// 可用宽度（逻辑 px，四舍五入）。
+    width_px: u32,
+    /// 主题二值（切主题即失效重算）。
+    theme: MermaidTheme,
+    /// 设备像素比 × 1000（整数化作键，避浮点抖动）。
+    dpi_milli: u32,
+}
+
+/// 栅格化产物：gpui 图像 + 视框宽高比（w/h，供 `aspect_ratio` 定高）。
+#[derive(Clone)]
+struct MermaidRaster {
+    /// 全彩栅格图（`img()` 源）。
+    image: Arc<RenderImage>,
+    /// 视框宽高比（w/h；> 0）。
+    aspect: f32,
+    /// 视框自然宽（px）：显示宽度不超过它（等价于 SVG 的 `max-width: …px`，
+    /// 小图不被拉满容器，大图才按容器宽缩放）。
+    natural_width: f32,
+}
+
+/// mermaid 渲染缓存状态（主线程 `thread_local`：renderer 闭包是 `Fn` 且需
+/// `Send + Sync`，不能捕获 `&mut`；也不放组件字段——行回调里只能拿到只读实体）。
+#[derive(Default)]
+struct MermaidRenderState {
+    /// SVG 级缓存（键 = 源码 + 宽度 + 主题，见 `mermaid::MermaidCache`）。
+    svg: MermaidCache,
+    /// 栅格级缓存（同一键 + dpi → 图像或回退；失败也缓存，避免每帧重算）。
+    images: std::collections::HashMap<MermaidImageKey, Result<MermaidRaster, Fallback>>,
+    /// 上次对账时的条目指纹（条目数, 尾块数, 文本总字节）——未变则跳过对账。
+    live_fingerprint: Option<(usize, usize, usize)>,
+    /// 栅格化未命中且成功的次数（测试观测：流式多帧不重复渲染）。
+    rendered: u64,
+    /// 栅格化未命中且回退的次数（测试观测：回退路径确实被走到）。
+    fallbacks: u64,
+}
+
+// `RenderImage` 非 Sync（图像帧缓冲），故走线程本地而非 gpui Global。
+thread_local! {
+    /// 主线程（渲染线程）的 mermaid 渲染缓存。
+    static MERMAID_RENDER: std::cell::RefCell<MermaidRenderState> =
+        std::cell::RefCell::new(MermaidRenderState::default());
+}
+
+/// 带 mermaid 扩展的 markdown 视图（用户/助手文本共用）。
+///
+/// 输入: id — 元素 id；text — markdown 源文本；
+/// 输出: 挂上顶层 mermaid 围栏 parser 与 renderer 的 `TextView`：
+///       已闭合的 ```mermaid 围栏变矢量图，其余 markdown 渲染不变
+fn mermaid_markdown(id: impl Into<ElementId>, text: String) -> TextView {
+    TextView::markdown(id, text)
+        .markdown_block_parser(|node, cx| {
+            let block = crate::gpui_agent::mermaid::parse_fence(node, cx.source())?;
+            Some(
+                MarkdownNode::new(MERMAID_BLOCK_NAME, block.clone())
+                    .text(block.fenced.clone())
+                    .markdown(block.fenced)
+                    .accessibility_label("mermaid diagram"),
+            )
+        })
+        .markdown_block_renderer(MERMAID_BLOCK_NAME, render_mermaid_block)
+}
+
+/// 由围栏原文算稳定的元素 id（出图与回退共用，内容变 id 才变）。
+///
+/// 输入: fenced — 围栏原文（含 ```mermaid 围栏行）；
+/// 输出: 形如 `mermaid-<hash>` 的 ElementId 名
+fn mermaid_element_id(fenced: &str) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(fenced, &mut hasher);
+    format!("mermaid-{:x}", std::hash::Hasher::finish(&hasher))
+}
+
+/// mermaid 自定义 block 渲染器（`markdown_block_renderer` 回调）。
+///
+/// 输入: node — parser 产出的自定义节点（data = `MermaidBlock`）；
+///       window — 取视口宽与 dpi；cx — 取当前主题与 gpui 的 `SvgRenderer`；
+/// 输出: 出图成功 → `w_full` + `aspect_ratio` 的图像元素（过宽整体缩放不截断）；
+///       回退（无图/畸形/超宽/超限）→ 原生代码块（围栏原文交给无扩展 TextView）
+fn render_mermaid_block(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement {
+    let Some(block) = node.data::<MermaidBlock>() else {
+        return div().into_any_element();
+    };
+    let theme = MermaidTheme::from_dark(
+        gpui_kit::component::theme::Theme::global(cx).mode.is_dark(),
+    );
+    let width_px = (f32::from(window.viewport_size().width) - MERMAID_H_PADDING).max(0.0);
+    let dpi = window.scale_factor();
+    match mermaid_raster(cx, &block.src, width_px, theme, dpi) {
+        Ok(raster) => div()
+            .id(mermaid_element_id(&block.fenced))
+            .w_full()
+            // 与浏览器里的 SVG 同语义：width:100% + max-width:视框自然宽 ——
+            // 小图保持原大（不被拉满容器），大图按容器宽等比缩小。
+            .max_w(px(raster.natural_width))
+            .aspect_ratio(raster.aspect)
+            .child(img(raster.image).size_full())
+            .into_any_element(),
+        Err(_) => {
+            // 回退：原生代码块。无 mermaid 扩展的 TextView 会把围栏渲成带语言标签的代码块。
+            let id = mermaid_element_id(&block.fenced);
+            div()
+                .w_full()
+                .child(TextView::markdown(id, block.fenced.clone()))
+                .into_any_element()
+        }
+    }
+}
+
+/// 取（或渲染）一条 mermaid 源码的栅格图（SVG 级 + 栅格级双层缓存）。
+///
+/// 输入: cx — App（取 gpui 的 `SvgRenderer`）；src — 围栏内源码；
+///       width_px — 可用宽度（逻辑 px）；theme — 主题二值；dpi — 设备像素比；
+/// 输出: `Ok(MermaidRaster)`；`Err(Fallback)` 回退类别（失败同样缓存）
+fn mermaid_raster(
+    cx: &mut App,
+    src: &str,
+    width_px: f32,
+    theme: MermaidTheme,
+    dpi: f32,
+) -> Result<MermaidRaster, Fallback> {
+    let width_px = quantize_mermaid_width(width_px);
+    let key = MermaidImageKey {
+        src: src.to_string(),
+        width_px: width_px.round() as u32,
+        theme,
+        dpi_milli: (dpi.max(0.0) * 1000.0).round() as u32,
+    };
+    if let Some(hit) = MERMAID_RENDER.with(|cell| cell.borrow().images.get(&key).cloned()) {
+        return hit;
+    }
+    let svg = MERMAID_RENDER.with(|cell| cell.borrow_mut().svg.get_or_render(src, width_px, theme));
+    let result = match svg {
+        Ok(art) => {
+            // 显示宽 = min(容器宽, 视框自然宽)——小图不放大，纹理也不必按容器宽栅格。
+            let display_w = width_px.min(art.width);
+            let scale = mermaid_raster_scale(art.width, art.height, display_w, dpi);
+            cx.svg_renderer()
+                .render_single_frame(art.svg.as_bytes(), scale)
+                .map(|image| MermaidRaster {
+                    image,
+                    aspect: art.width / art.height,
+                    natural_width: art.width,
+                })
+                .map_err(|_| Fallback::Other)
+        }
+        Err(f) => Err(f),
+    };
+    MERMAID_RENDER.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if result.is_ok() {
+            state.rendered += 1;
+        } else {
+            state.fallbacks += 1;
+        }
+        state.images.insert(key, result.clone());
+    });
+    result
+}
+
+/// 按当前会话条目对账释放 mermaid 缓存（条目删除/切换会话后回收）。
+///
+/// 输入: texts — 条目 / 尾块的正文迭代器（用户消息 + 助手文本块）；
+///       in_flight — 流式尾块数（进指纹，尾块变化也触发对账）；
+/// 输出: 无返回；条目数与总字节未变则跳过，变了则用源码集合裁剪 SVG 与栅格缓存
+fn prune_mermaid_cache<'a>(texts: impl Iterator<Item = &'a str>, in_flight: usize) {
+    let texts: Vec<&str> = texts.collect();
+    let total_len: usize = texts.iter().map(|t| t.len()).sum();
+    let fingerprint = (texts.len(), in_flight, total_len);
+    let unchanged = MERMAID_RENDER.with(|cell| cell.borrow().live_fingerprint == Some(fingerprint));
+    if unchanged {
+        return;
+    }
+    let mut live: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for text in &texts {
+        for src in mermaid_sources_in(text) {
+            live.insert(src);
+        }
+    }
+    MERMAID_RENDER.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.svg.retain_live(&live);
+        state.images.retain(|k, _| live.contains(&k.src));
+        state.live_fingerprint = Some(fingerprint);
+    });
+}
+
+/// 取一个条目里会走 markdown 渲染的正文（用户消息正文 + 助手文本块）。
+///
+/// 输入: entry — 会话条目；
+/// 输出: 正文切片迭代器（仅 md 渲染面；工具卡/通知/bash 不入）
+fn entry_mermaid_texts(entry: &Entry) -> std::vec::IntoIter<&str> {
+    let mut out = Vec::new();
+    match entry {
+        Entry::User { text } => out.push(text.as_str()),
+        Entry::Assistant { blocks, .. } => {
+            for block in blocks {
+                if let Block::Text { text } = block {
+                    out.push(text.as_str());
+                }
+            }
+        }
+        _ => {}
+    }
+    out.into_iter()
+}
+
+/// 轻量扫出一段 markdown 里的已闭合 mermaid 围栏源码（只用于缓存对账）。
+///
+/// 输入: text — markdown 源文本；
+/// 输出: 已闭合的 ```mermaid 围栏内源码（与 `mermaid::parse_fence` 同判别口径，
+///       但只做行扫描、不建 mdast；误判仅影响缓存回收时机，不影响渲染）
+fn mermaid_sources_in(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut iter = text.lines();
+    while let Some(line) = iter.next() {
+        let trimmed = line.trim_start();
+        if line.len() - trimmed.len() > 3 {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("```") else {
+            continue;
+        };
+        let info = rest.trim_start_matches('`');
+        let lang = info.split_whitespace().next().unwrap_or("");
+        if !lang.eq_ignore_ascii_case("mermaid") {
+            continue;
+        }
+        let open_len = trimmed.chars().take_while(|c| *c == '`').count();
+        let mut body = String::new();
+        let mut closed = false;
+        for inner in iter.by_ref() {
+            let t = inner.trim();
+            if !t.is_empty() && t.chars().count() >= open_len && t.chars().all(|c| c == '`') {
+                closed = true;
+                break;
+            }
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            body.push_str(inner);
+        }
+        if closed {
+            out.push(body);
+        }
+    }
+    out
 }
 
 /// 工具卡面板底三态 → 按 mode 取表（task1.3 纯逻辑，无 TTY 可测）。
@@ -3269,9 +3594,11 @@ mod tests {
     //! 显式导入、不用 glob —— 避免 `gpui_kit::*` 把 `#[test]` 宏遮蔽掉
     //! （宿主仓 terminal/mod.rs 同款教训：遮蔽后宏生成的 `#[test]` 递归展开）。
     use super::{
-        Color, Event, GPUIAgentTerminal, INPUT_WAIT_PLACEHOLDER, Keystroke, Modifiers, Route,
-        ScrollDelta, SinkMode, TerminalState, UiEvent, drain_pending, grid_metrics, grid_size, point,
-        route_keystroke, wait_box_from_recovered,
+        Color, Event, GPUIAgentTerminal, INPUT_WAIT_PLACEHOLDER, Keystroke, MERMAID_MAX_RASTER_PIXELS,
+        MERMAID_MAX_RASTER_SIDE, MERMAID_RENDER, MermaidTheme, Modifiers, Route, ScrollDelta, SinkMode,
+        TerminalState, UiEvent, drain_pending, grid_metrics, grid_size, mermaid_raster,
+        mermaid_raster_scale, point, quantize_mermaid_width, route_keystroke,
+        wait_box_from_recovered,
     };
     use crate::gpui_agent::actor::RpcSession;
     use crate::rpc::ClientEvent;
@@ -11293,5 +11620,313 @@ mod tests {
         cx.run_until_parked();
         let clip2 = drag_three(cx);
         assert_three(&clip2, "重挂载");
+    }
+
+    /// 读 mermaid 栅格统计：(渲染成功次数, 回退次数)。
+    ///
+    /// 输入: 无（读主线程 thread_local 缓存态）；
+    /// 输出: (rendered, fallbacks) 计数
+    fn mermaid_stats() -> (u64, u64) {
+        MERMAID_RENDER.with(|cell| {
+            let state = cell.borrow();
+            (state.rendered, state.fallbacks)
+        })
+    }
+
+    /// 清零 mermaid 统计（用例开头调用，避免用例间共享 thread_local 计数）。
+    ///
+    /// 输入: 无；
+    /// 输出: 无返回；rendered/fallbacks 归零
+    fn reset_mermaid_stats() {
+        MERMAID_RENDER.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.rendered = 0;
+            state.fallbacks = 0;
+        });
+    }
+
+    /// 固定渲染一帧（并落地异步）。
+    ///
+    /// 输入: cx — 测试上下文；handle — 窗口句柄；
+    /// 输出: 无返回；窗口渲染一帧 + 跑完 parked 任务
+    fn render_frame(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle) {
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .expect("render");
+        cx.run_until_parked();
+    }
+
+    /// mermaid 围栏接线（change add-gpui-mermaid-rendering 4.2/4.3）：已闭合围栏
+    /// 走矢量图（不进回退）、多帧渲染只渲染一次缓存命中、切主题后重渲染。
+    ///
+    /// 功能: 注入含 mermaid 围栏的助手消息 → 逐帧渲染 → 断言栅格统计；
+    /// 输入: 空会话窗口（open_from_parts）；
+    /// 输出: 断言通过（测试结束实体 Drop 回收 fake pi）。
+    #[gpui_kit::test]
+    fn mermaid_fence_renders_image_and_reuses_cache(cx: &mut TestAppContext) {
+        let path = write_stub("mermaid-render");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (handle, term) = open_from_parts(cx, &session);
+        reset_mermaid_stats();
+        let data = serde_json::json!({"messages": [{
+            "role": "assistant",
+            "content": [{"type": "text", "text": "```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```"}]
+        }]});
+        cx.update(|cx| term.update(cx, |term, cx| term.restore_messages(&data, cx)));
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        let (rendered, fallbacks) = mermaid_stats();
+        assert_eq!(rendered, 1, "已闭合围栏应走矢量图路径");
+        assert_eq!(fallbacks, 0, "不该进回退");
+
+        // 多帧（流式推进/重绘）不重复渲染：命中缓存。
+        render_frame(cx, handle);
+        render_frame(cx, handle);
+        assert_eq!(mermaid_stats().0, 1, "同键应命中缓存不重渲染");
+
+        // 切主题 → 缓存键含主题 → 重渲染一次（不漏旧配色结果）。
+        cx.update(|cx| {
+            gpui_kit::component::theme::Theme::change(
+                gpui_kit::component::theme::ThemeMode::Dark,
+                None,
+                cx,
+            );
+        });
+        render_frame(cx, handle);
+        assert_eq!(mermaid_stats().0, 2, "切主题应重渲染（键含主题）");
+    }
+
+    /// mermaid 围栏回退（4.2）：畸形源码走回退，原生代码块仍显示源码。
+    ///
+    /// 功能: 注入畸形 mermaid 围栏 → 渲染 → 断言回退计数 1 且源码文本在场；
+    /// 输入: 空会话窗口（open_from_parts）；
+    /// 输出: 断言通过（测试结束实体 Drop 回收 fake pi）。
+    #[gpui_kit::test]
+    fn mermaid_malformed_source_falls_back_to_code_block(cx: &mut TestAppContext) {
+        let path = write_stub("mermaid-fallback");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (handle, term) = open_from_parts(cx, &session);
+        reset_mermaid_stats();
+        let data = serde_json::json!({"messages": [{
+            "role": "assistant",
+            "content": [{"type": "text", "text": "```mermaid\ngitGraph\n  commit\n```"}]
+        }]});
+        cx.update(|cx| term.update(cx, |term, cx| term.restore_messages(&data, cx)));
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        let (rendered, fallbacks) = mermaid_stats();
+        assert_eq!(rendered, 0, "未编入图种不应出图");
+        assert_eq!(fallbacks, 1, "应进回退路径");
+        let texts = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+            })
+            .expect("texts");
+        let joined = texts.iter().map(|t| t.text()).collect::<String>();
+        assert!(joined.contains("gitGraph"), "回退后源码应仍在场: {joined:?}");
+    }
+
+
+
+    /// mermaid 选区保真（change add-gpui-mermaid-rendering 4.4；spec「选区与复制保真」）：
+    /// 出图后全选复制，剪贴板里仍是围栏源码原文（可粘贴回去再渲染）。
+    ///
+    /// 功能: 注入含 mermaid 围栏的助手消息 → 渲染出图 → cmd-a 全选 →
+    ///       读选区文本与剪贴板，断言含 ```mermaid 与围栏内源码；
+    /// 输入: 空会话窗口（open_from_parts）；
+    /// 输出: 断言通过（测试结束实体 Drop 回收 fake pi）。
+    #[gpui_kit::test]
+    fn mermaid_fence_copy_keeps_fenced_source(cx: &mut TestAppContext) {
+        let path = write_stub("mermaid-copy");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (handle, term) = open_from_parts(cx, &session);
+        let data = serde_json::json!({"messages": [{
+            "role": "assistant",
+            "content": [{"type": "text", "text": "前言\n\n```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```\n\n后记"}]
+        }]});
+        cx.update(|cx| term.update(cx, |term, cx| term.restore_messages(&data, cx)));
+        cx.run_until_parked();
+        render_frame(cx, handle);
+
+        // 鼠标拖选：从「前言」行首拖到「后记」行尾（输入框持焦点，cmd-a 选的是输入框）。
+        let (pre, post) = cx
+            .update_window(handle, |_, window, _| {
+                let texts = gpui_kit::base::test_support::texts(window);
+                let pre = texts
+                    .iter()
+                    .find(|t| t.text().trim() == "前言")
+                    .map(|t| t.bounds());
+                let post = texts
+                    .iter()
+                    .find(|t| t.text().trim() == "后记")
+                    .map(|t| t.bounds());
+                (pre, post)
+            })
+            .expect("texts");
+        let pre = pre.expect("前言行应在场");
+        let post = post.expect("后记行应在场");
+        drag_select(
+            handle,
+            point(pre.origin.x + px(1.), pre.origin.y + pre.size.height * 0.5),
+            point(
+                post.origin.x + post.size.width - px(1.),
+                post.origin.y + post.size.height * 0.5,
+            ),
+            cx,
+        );
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        cx.update_window(handle, |_, window, cx| window.press("cmd-c", cx))
+            .expect("cmd-c");
+        cx.run_until_parked();
+        let sel = clipboard_text(cx).expect("剪贴板应有复制内容");
+        assert!(
+            sel.contains("```mermaid"),
+            "复制文本应保留围栏标记: {sel:?}"
+        );
+        assert!(
+            sel.contains("flowchart LR") && sel.contains("A[Start] --> B[End]"),
+            "复制文本应是围栏内源码原文: {sel:?}"
+        );
+    }
+
+    /// mermaid 宽度量化：按 32px 桶向上取整，非法输入归零。
+    ///
+    /// 功能: 纯函数边界值断言；
+    /// 输入: 无；输出: 断言通过即 Ok。
+    #[test]
+    fn mermaid_width_quantization_buckets() {
+        assert_eq!(quantize_mermaid_width(700.0), 704.0);
+        assert_eq!(quantize_mermaid_width(704.0), 704.0);
+        assert_eq!(quantize_mermaid_width(1.0), 32.0);
+        assert_eq!(quantize_mermaid_width(0.0), 0.0);
+        assert_eq!(quantize_mermaid_width(f32::NAN), 0.0);
+    }
+
+    /// mermaid 栅格缩放：纹理宽 ≈ 逻辑宽 × dpi（不因 gpui 超采样系数翻倍），
+    /// 超大图按总像素预算与边长上限等比缩小。
+    ///
+    /// 功能: 纯函数断言（尺寸/预算/边长三组）；
+    /// 输入: 无；输出: 断言通过即 Ok。
+    #[test]
+    fn mermaid_raster_scale_respects_target_and_budget() {
+        let smooth = gpui_kit::SMOOTH_SVG_SCALE_FACTOR;
+        // 普通流程图：纹理宽 == 逻辑宽 × dpi（700 × 2 = 1400）
+        let scale = mermaid_raster_scale(855.0, 219.0, 700.0, 2.0);
+        assert!((855.0 * scale * smooth - 1400.0).abs() < 1.0, "scale={scale}");
+        // 细长图（136x297 拉到 700 宽）：比例算下 3059 高，仍在预算内
+        let scale = mermaid_raster_scale(136.0, 297.0, 700.0, 2.0);
+        let px = 136.0 * scale * smooth * 297.0 * scale * smooth;
+        assert!(px <= MERMAID_MAX_RASTER_PIXELS + 1.0, "像素 {px} 超预算");
+        // 极端细长图（10x100）：高度会爆边长，必须被压到上限内
+        let scale = mermaid_raster_scale(10.0, 100.0, 1400.0, 2.0);
+        let h = 100.0 * scale * smooth;
+        assert!(h <= MERMAID_MAX_RASTER_SIDE + 1.0, "高 {h} 超边");
+        // 非法视框尺寸回落 1.0
+        assert_eq!(mermaid_raster_scale(0.0, 10.0, 700.0, 2.0), 1.0);
+    }
+
+    /// mermaid 栅格结果受像素预算/边长约束（端到端走 gpui 的 SvgRenderer）。
+    ///
+    /// 功能: 用真实渲染器出 3 张图，断言纹理尺寸不超预算（防再一次
+    ///       2800x6119 这种巨型纹理拖死 GPU 上传）；
+    /// 输入: 无（headless 测试上下文）；
+    /// 输出: 断言通过即 Ok。
+    #[gpui_kit::test]
+    fn mermaid_raster_texture_within_budget(cx: &mut TestAppContext) {
+        let path = write_stub("mermaid-texture");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (_handle, _term) = open_from_parts(cx, &session);
+        let srcs = [
+            "flowchart LR\n  A[Start] --> B{Decision}\n  B -->|yes| C[OK]\n  C --> E[End]\n  D --> B\n  B -->|no| D[Retry]\n",
+            "classDiagram\n  class Animal {\n    +String name\n    +eat()\n  }\n  class Dog\n  Animal <|-- Dog\n  Dog : +bark()\n",
+            "sequenceDiagram\n  Alice->>Bob: Hello Bob\n  Bob-->>Alice: Hi Alice\n  Alice->>Bob: How are you?\n  Note over Alice,Bob: note\n",
+        ];
+        cx.update(|cx| {
+            for src in srcs {
+                let raster = mermaid_raster(cx, src, 700.0, MermaidTheme::Light, 2.0)
+                    .expect("应能出图");
+                let size = raster.image.size(0);
+                let (w, h) = (size.width.0 as f32, size.height.0 as f32);
+                assert!(
+                    w * h <= MERMAID_MAX_RASTER_PIXELS + 1024.0,
+                    "纹理 {w}x{h} 超像素预算"
+                );
+                assert!(
+                    w.max(h) <= MERMAID_MAX_RASTER_SIDE + 1.0,
+                    "纹理 {w}x{h} 超边长上限"
+                );
+                // 纹理宽 ≈ min(容器宽, 视框自然宽) × dpi（小图不被拉满容器栅格化）
+                let want = raster.natural_width.min(700.0) * 2.0;
+                assert!(
+                    (w - want).abs() <= 64.0 || w * h >= MERMAID_MAX_RASTER_PIXELS - 1024.0,
+                    "纹理宽 {w} 应贴近 {want}（视框宽 {}）",
+                    raster.natural_width
+                );
+            }
+        });
+    }
+
+    /// mermaid 出图尺寸对齐：小图不放大（最大 = 视框自然宽）、大图按容器宽缩放，
+    /// 高度严格随视框宽高比（等价于浏览器里 SVG 的 `width:100%; max-width:Npx`）。
+    ///
+    /// 功能: 注入含小图（classDiagram 窄高）与大图（flowchart）的两条消息 → 渲染 →
+    ///       用"图前/图后"两段文本的纵向间距反推图高，断言宽高比与容器宽/自然宽一致；
+    /// 输入: 空会话窗口（open_from_parts）；
+    /// 输出: 断言通过（测试结束实体 Drop 回收 fake pi）。
+    #[gpui_kit::test]
+    fn mermaid_diagram_layout_respects_natural_size(cx: &mut TestAppContext) {
+        let path = write_stub("mermaid-layout");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (handle, term) = open_from_parts(cx, &session);
+        let small = "前小\n\n```mermaid\nclassDiagram\n  class Animal {\n    +String name\n    +eat()\n  }\n  class Dog\n  Animal <|-- Dog\n  Dog : +bark()\n```\n\n后小";
+        let wide = "前大\n\n```mermaid\nflowchart LR\n  A[Start] --> B{Decision}\n  B -->|yes| C[OK]\n  C --> E[End]\n  D --> B\n  B -->|no| D[Retry]\n```\n\n后大";
+        let data = serde_json::json!({"messages": [
+            {"role": "assistant", "content": [{"type": "text", "text": small}]},
+            {"role": "assistant", "content": [{"type": "text", "text": wide}]},
+        ]});
+        cx.update(|cx| term.update(cx, |term, cx| term.restore_messages(&data, cx)));
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        render_frame(cx, handle);
+
+        let (small_pair, wide_pair, container_w) = cx
+            .update_window(handle, |_, window, _| {
+                let texts = gpui_kit::base::test_support::texts(window);
+                let bounds_of = |needle: &str| {
+                    texts
+                        .iter()
+                        .find(|t| t.text().trim() == needle)
+                        .map(|t| t.bounds())
+                };
+                let pair = |a: &str, b: &str| {
+                    let a = bounds_of(a).expect("图前文本应在场");
+                    let b = bounds_of(b).expect("图后文本应在场");
+                    (f32::from(a.origin.y), f32::from(b.origin.y), f32::from(a.size.width))
+                };
+                (
+                    pair("前小", "后小"),
+                    pair("前大", "后大"),
+                    f32::from(window.viewport_size().width),
+                )
+            })
+            .expect("texts");
+        let (_, _, text_w) = wide_pair;
+        let _ = container_w;
+
+        // 小图（视框 136x297）：显示宽 = min(容器, 136) = 136 → 高 ≈ 297。
+        // 修复前会按容器宽拉满 → 高 1500+（这里卡 < 450）。
+        let small_h = small_pair.1 - small_pair.0;
+        assert!(
+            (150.0..450.0).contains(&small_h),
+            "小图高度应≈297（不被拉满容器），实测间距 {small_h}"
+        );
+
+        // 大图（视框宽 855 > 容器文本宽）：按容器宽等比缩小 → 高 ≈ 宽 × 219/855。
+        let wide_h = wide_pair.1 - wide_pair.0;
+        let expect_wide_h = text_w * 219.0 / 855.0;
+        assert!(
+            (wide_h - expect_wide_h).abs() < 60.0,
+            "大图高应≈容器宽×比例({expect_wide_h:.0})，实测 {wide_h}（文本宽 {text_w}）"
+        );
     }
 }

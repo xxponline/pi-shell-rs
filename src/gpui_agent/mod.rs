@@ -11,6 +11,7 @@
 pub mod actor;
 pub mod debug; // 调试子系统与调试视图（add-host-session-api D8，外围）
 pub mod input;
+pub mod mermaid;
 pub mod message_box;
 pub mod overlay;
 pub mod scroll;

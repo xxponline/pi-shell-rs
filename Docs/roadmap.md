@@ -84,7 +84,7 @@ extension_ui_* 等）。键盘与渲染全部在客户端，pi 核心零改动�
 ### 第三档：可后置或定制时砍掉
 
 - 图片渲染（kitty / sixel）
-- mermaid / latex
+- mermaid（**gpui 侧已解锁**，change `add-gpui-mermaid-rendering`：顶层围栏→矢量图，画不了回退源码）/ latex
 - easter-egg 3D 等彩蛋
 - first-time-setup 向导、oauth/provider 登录选择器
 - 主题选择器
@@ -205,7 +205,7 @@ follow_up 队列 / auto-retry 提示。
 ### 阶段 4+：选择器与会话管理 / extension UI 弹窗 / compact / 其余工具卡片
 
 model/session/tree/thinking 选择器，extension_ui 9 种 method，write/grep/find/ls
-卡片，新建/重命名/删除会话。图片、主题、mermaid 等按需后置。
+卡片，新建/重命名/删除会话。图片、主题等按需后置（mermaid 的 gpui 侧已解锁）。
 
 拆分进度（方案 A）：
 - **4a add-overlay-dialogs ✅**：overlay 框架 + model/thinking 选择器与模型循环 +

@@ -18,13 +18,37 @@ unicode-width = "0.2.3"
 # unicode-properties/taffy 解析冲突，宿主 0.9.0 配对（fast 0.1.13 + pre 0.3.11）已验证可解。
 gpui-kit = { version = "=0.9.0", features = ["syntect", "test-support"], optional = true }
 kameo = { version = "0.22.2", optional = true }
+# mermaid → SVG（change add-gpui-mermaid-rendering，design D2/D4）：merman 是纯 Rust mermaid
+# 后端（Zed 同款），只随 gpui-support 启用。钉死 =0.12.5（0.x 高频迭代期）。
+# 精简配方：不取 all-diagrams 默认全开；flowchart-v2 硬性要求 layout-elk 能力（实测），
+# ResvgSafe 管线（D1）由调用点显式传入，feature 无需额外开关。
+merman = { version = "=0.12.5", optional = true, default-features = false, features = [
+    "svg",
+    "diagram-flowchart",
+    "diagram-sequence",
+    "diagram-state",
+    "diagram-class",
+    "diagram-er",
+    "diagram-gantt",
+    "diagram-pie",
+    "diagram-mindmap",
+    "layout-elk",
+    "layout-shoal",
+] }
 # tokio 仅随 gpui-support 启用：kameo actor 运行时 + #[tokio::test] 测试基座
 # （kameo 0.22 本身就构建在 tokio 上，非新增传输面）
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"], optional = true }
 
 [features]
 # 默认关闭：不开此特性时不编译 gpui_agent 模块树、不链接 gpui-kit/kameo/tokio
-gpui-support = ["dep:gpui-kit", "dep:tokio", "dep:kameo"]
+gpui-support = ["dep:gpui-kit", "dep:tokio", "dep:kameo", "dep:merman"]
+
+[dev-dependencies]
+# 仅测试用：围栏解析用例自己把 markdown 源文本解析成 mdast 节点
+# （change add-gpui-mermaid-rendering task 4.1）。gpui-base 只重导出了
+# `markdown_ast` 类型没导出 `to_mdast`；此 crate 已在 gpui-support 依赖树里
+# （同版本 1.0.0），不引入新包，也不进产物。
+markdown = "1"
 
 [[bin]]
 name = "probe"
@@ -41,3 +65,9 @@ test = false
 name = "pi-shell-gpui"
 path = "src/bin/gpui_window.rs"
 required-features = ["gpui-support"]
+
+# 依赖在 dev 构建也开优化（change add-gpui-mermaid-rendering，性能修复）：
+# 未优化时 resvg/usvg/merman 栅格化一张 2800x717 的图要 ~1s（实测，2800x2264 要 4.6s），
+# 优化后同尺寸降到几十毫秒。只优化依赖，本仓代码保持未优化以不拖慢增量编译。
+[profile.dev.package."*"]
+opt-level = 2
