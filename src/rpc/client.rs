@@ -6,7 +6,7 @@
 //! - fan every id-less top-level message out on the events receiver
 //!
 //! A single background pump thread owns the transport and multiplexes queued
-//! commands, the stdout event stream, and per-command deadlines.
+//! commands, the stdout event stream, and optional per-command deadlines.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -155,10 +155,16 @@ pub enum QuitOutcome {
 /// （force 路径忽略调用方 `timeout`，但仍不得无限期悬挂）。
 const FORCE_KILL_WAIT: Duration = Duration::from_secs(5);
 
+/// 一条已发出（或待发出）命令的等待项。
 struct Waiter {
+    /// 待发送的命令 JSON 对象（泵补 id 后写出）。
     value: Value,
-    deadline: Instant,
+    /// 响应期限；`None` = 无期限，只在响应到达或传输收束时结束
+    /// （不因任何计时到期被判超时）。
+    deadline: Option<Instant>,
+    /// 响应校验策略（决定 `success:false` 是报错还是原样返回）。
     policy: ResponsePolicy,
+    /// 向调用方回传结果的通道。
     reply: Sender<Result<Value, ClientError>>,
 }
 
@@ -333,7 +339,35 @@ impl RpcClient {
         let (reply_tx, reply_rx) = mpsc::channel();
         let waiter = Waiter {
             value,
-            deadline: Instant::now() + timeout,
+            deadline: Some(Instant::now() + timeout),
+            policy,
+            reply: reply_tx,
+        };
+        self.to_pump
+            .send(PumpMessage::Command(waiter))
+            .map_err(|_| ClientError::Transport("client pump gone".into()))?;
+        reply_rx
+            .recv()
+            .unwrap_or(Err(ClientError::Transport("no reply".into())))
+    }
+
+    /// 发送命令并等待响应，**不设响应期限**。
+    ///
+    /// 输入: value — 待发送的命令 JSON 对象（无需自带 id）；policy — 响应
+    ///       校验策略
+    /// 输出: Ok(data) 为响应数据（或 AcceptError 下的完整响应）；失败为
+    ///       `Err(Response)`（RequireSuccess 且 success:false）或
+    ///       `Err(Transport)`（发送失败 / 泵退出 / stdout 关闭 / 通道断开）。
+    ///       不会返回 `Err(Timeout)`：无期限等待只由响应到达或传输收束结束
+    pub fn send_command_untimed(
+        &self,
+        value: Value,
+        policy: ResponsePolicy,
+    ) -> Result<Value, ClientError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let waiter = Waiter {
+            value,
+            deadline: None,
             policy,
             reply: reply_tx,
         };
@@ -393,7 +427,7 @@ impl CommandSender {
         let (reply_tx, reply_rx) = mpsc::channel();
         let waiter = Waiter {
             value,
-            deadline: Instant::now() + timeout,
+            deadline: Some(Instant::now() + timeout),
             policy,
             reply: reply_tx,
         };
@@ -404,6 +438,50 @@ impl CommandSender {
             .recv()
             .unwrap_or(Err(ClientError::Transport("no reply".into())))
     }
+
+    /// 发送命令并等待响应，**不设响应期限**。镜像
+    /// [`RpcClient::send_command_untimed`]。
+    ///
+    /// 输入: value — 待发送的命令 JSON 对象；policy — 响应校验策略
+    /// 输出: Ok(data) 或 `Err(Response)` / `Err(Transport)`；不会返回
+    ///       `Err(Timeout)`（无期限等待只由响应到达或传输收束结束）
+    pub fn send_command_untimed(
+        &self,
+        value: Value,
+        policy: ResponsePolicy,
+    ) -> Result<Value, ClientError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let waiter = Waiter {
+            value,
+            deadline: None,
+            policy,
+            reply: reply_tx,
+        };
+        self.to_pump
+            .send(PumpMessage::Command(waiter))
+            .map_err(|_| ClientError::Transport("client pump gone".into()))?;
+        reply_rx
+            .recv()
+            .unwrap_or(Err(ClientError::Transport("no reply".into())))
+    }
+}
+
+/// 到期的 waiter 判定：把已过期限的 waiter 移出表并回 `Err(Timeout)`。
+///
+/// 功能: 单点实现「什么算超时」——只有带期限且 `deadline <= now` 的 waiter
+///       才判超时；`deadline: None`（无期限）永不因计时到期被移除；
+/// 输入: waiters — 按命令 id 索引的等待表（原地修改）；now — 判定时刻
+/// 输出: 无返回值；副作用为移出到期 waiter 并向其 reply 通道发送
+///       `Err(ClientError::Timeout)`（接收端已丢弃则忽略）
+fn expire_waiters(waiters: &mut HashMap<String, Waiter>, now: Instant) {
+    waiters.retain(|_, w| {
+        if w.deadline.is_some_and(|d| d <= now) {
+            let _ = w.reply.send(Err(ClientError::Timeout));
+            false
+        } else {
+            true
+        }
+    });
 }
 
 fn pump(
@@ -456,16 +534,8 @@ fn pump(
             }
         }
 
-        // 2. Expire waiters whose deadline passed.
-        let now = Instant::now();
-        waiters.retain(|_, w| {
-            if w.deadline <= now {
-                let _ = w.reply.send(Err(ClientError::Timeout));
-                false
-            } else {
-                true
-            }
-        });
+        // 2. Expire waiters whose (optional) deadline passed.
+        expire_waiters(&mut waiters, Instant::now());
 
         // 3. Read the next stdout event (short bounded wait).
         match transport.events.recv_timeout(Duration::from_millis(20)) {
@@ -612,6 +682,48 @@ mod tests {
         assert!(saw_agent, "agent_start should be an event, not a response");
         assert!(saw_unmatched, "unmatched id response should be an event");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn untimed_waiter_never_expires() {
+        // 合成两个 waiter：一个无期限（None），一个已过期（now - 1s）。
+        let mut waiters: HashMap<String, Waiter> = HashMap::new();
+        let (untimed_tx, untimed_rx) = mpsc::channel();
+        let (expired_tx, expired_rx) = mpsc::channel();
+        let now = Instant::now();
+        waiters.insert(
+            "untimed".to_string(),
+            Waiter {
+                value: Value::Null,
+                deadline: None,
+                policy: ResponsePolicy::RequireSuccess,
+                reply: untimed_tx,
+            },
+        );
+        waiters.insert(
+            "expired".to_string(),
+            Waiter {
+                value: Value::Null,
+                deadline: Some(now - Duration::from_secs(1)),
+                policy: ResponsePolicy::RequireSuccess,
+                reply: expired_tx,
+            },
+        );
+
+        expire_waiters(&mut waiters, now);
+
+        // 无期限 waiter 仍在表里，且 reply 通道无消息。
+        assert!(waiters.contains_key("untimed"), "无期限 waiter 不应被移除");
+        assert!(
+            matches!(untimed_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "无期限 waiter 不应收到任何回执"
+        );
+        // 已过期 waiter 被移除并收到 Err(Timeout)。
+        assert!(!waiters.contains_key("expired"), "过期 waiter 应被移除");
+        assert!(
+            matches!(expired_rx.try_recv(), Ok(Err(ClientError::Timeout))),
+            "过期 waiter 应收到 Timeout"
+        );
     }
 
     #[test]

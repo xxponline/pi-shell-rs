@@ -44,8 +44,14 @@ pub enum UiEvent {
     /// 左键抬起——`Up(Left)` 转发，滚动条拖拽结束（design D4；坐标不需，
     /// 与 pi release 同）。
     PointerUp,
-    /// A detached command send reported failure.
-    SendFailed(String),
+    /// 异步命令发送/等待失败（含响应错误与传输收束）。
+    SendFailed {
+        /// 失败文案（`ClientError` 的 Display 输出）。
+        err: String,
+        /// 失败来源的异步命令类别；`Some(AsyncKind::BashDone)` 表示 bash
+        /// 提交自身失败（唯一需复位 bash 运行态的类别），其余路径为 `None`。
+        kind: Option<AsyncKind>,
+    },
     /// `clear_queue` 的返回数据（alt+up 取回排队消息，主线程回填输入框）。
     RestoreQueued(serde_json::Value),
     /// `/settings` Theme 行循环请求（GPUI 专属行经共享 apply_settings 回流；
@@ -115,6 +121,22 @@ impl EventSink {
     pub fn send(&self, ev: UiEvent) {
         if let Self::Channel(tx) = self {
             let _ = tx.send(ev);
+        }
+    }
+}
+
+impl UiEvent {
+    /// 构造一条非 bash 归约通道的失败事件（`kind: None`）。
+    ///
+    /// 功能: 统一既有 `SendFailed` 构造口径（斜杠/控制面等不经 `spawn_async`
+    ///       的失败路径）；只有 `spawn_async` 的 bash 提交失败才显式携带
+    ///       `Some(AsyncKind::BashDone)`（见 design D3）；
+    /// 输入: err — 失败文案（`String` 或 `&str`）
+    /// 输出: `UiEvent::SendFailed { err, kind: None }`
+    pub fn send_failed(err: impl Into<String>) -> Self {
+        UiEvent::SendFailed {
+            err: err.into(),
+            kind: None,
         }
     }
 }

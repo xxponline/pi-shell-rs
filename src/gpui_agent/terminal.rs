@@ -1588,7 +1588,9 @@ impl GPUIAgentTerminal {
 
     /// 应用一条回报事件（回报泵的任务体入口，task 6.2）。
     ///
-    /// 功能: Info/SendFailed → notice（绿/红，同 ratatui），AsyncData/
+    /// 功能: Info/SendFailed → notice（绿/红，同 ratatui；SendFailed 走共享
+    ///       `App::handle_send_failed` 单点收口，含 bash 运行态复位），
+    ///       AsyncData/
     ///       CommandsFetched → 缓存回填 + 补全重算，RestoreQueued → 回填
     ///       输入框，OpenModelSelect → 选择器不可用提示（P0 无浮层），
     ///       ThemeCycle → 循环三态并应用（task3.1）；
@@ -1600,8 +1602,9 @@ impl GPUIAgentTerminal {
             UiEvent::Info(text) => {
                 self.state.app.notice = Some((text.clone(), Color::Green));
             }
-            UiEvent::SendFailed(err) => {
-                self.state.app.notice = Some((err.clone(), Color::Red));
+            UiEvent::SendFailed { err, kind } => {
+                // 与终端 TUI 同一收口（design D3/D4）：仅 bash 来源失败复位运行态。
+                self.state.app.handle_send_failed(err, *kind);
             }
             UiEvent::AsyncData { kind, seq, data } => {
                 // 与终端 TUI 同一入口（归约 + 补全重算 + 换模型 stats 边沿）。
@@ -7522,6 +7525,173 @@ mod tests {
                 drop(tx);
                 term.ui_rx = Some(rx);
                 term.advance_ui_events(cx);
+            });
+        });
+    }
+
+    /// GPUI：bash 运行中收到 bash 来源 `SendFailed` → 复位运行态并解除门控。
+    ///
+    /// 功能: 验证与 TUI 同语义的失败收口（spec: !bash 与 TUI 同语义）——
+    ///       `bash_running`/命令行/输出清空、notice 含「bash 执行失败」、
+    ///       复位后再提交 `!cmd` 不命中单命令门控且结果能落条目；
+    /// 输入: 测试上下文（fake pi 默认应答 success）；
+    /// 输出: 断言通过（实体 Drop 回收 fake pi）。
+    #[gpui_kit::test]
+    fn bash_send_failed_resets_running_state_and_unblocks_resubmit(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::app::AsyncKind;
+        use crate::session::Entry as SessionEntry;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let path = write_stub("bash-send-failed");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        cx.update(gpui_kit::init);
+        let (_handle, term) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(800.), px(600.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        GPUIAgentTerminal::new_with_sink(
+                            session,
+                            SinkMode::Manual,
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            )
+            .expect("open test window")
+        });
+        cx.update(|cx| {
+            term.update(cx, |term, cx| {
+                let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+                // 提交 !sleep 100 → 进入运行态
+                term.state.app.editor.replace("!sleep 100");
+                term.state.app.handle_key(enter, &term.commander, &term.ui_tx);
+                assert!(term.state.app.state.bash_running, "提交后应进入运行态");
+                assert_eq!(term.state.app.state.bash_command, "sleep 100");
+                // 运行中有输出分片
+                term.state.app.state.handle(&serde_json::json!({
+                    "type": "bash_execution_update",
+                    "delta": "partial\n"
+                }));
+                assert!(!term.state.app.state.bash_output.is_empty());
+
+                // bash 来源的 SendFailed → 与 TUI 同规则复位
+                term.ui_tx
+                    .send(UiEvent::SendFailed {
+                        err: "timeout waiting for response".into(),
+                        kind: Some(AsyncKind::BashDone),
+                    })
+                    .expect("入队失败事件");
+                term.advance_ui_events(cx);
+                assert!(!term.state.app.state.bash_running, "必须复位运行态");
+                assert!(term.state.app.state.bash_command.is_empty(), "命令行清空");
+                assert!(term.state.app.state.bash_output.is_empty(), "输出清空");
+                let notice = term
+                    .state
+                    .app
+                    .notice
+                    .clone()
+                    .expect("应有红色失败提示");
+                assert!(notice.0.contains("bash 执行失败"), "{}", notice.0);
+                assert_eq!(notice.1, Color::Red);
+
+                // 门控解除：再提交 !echo hi 不再命中「already running」
+                term.state.app.editor.replace("!echo hi");
+                term.state.app.handle_key(enter, &term.commander, &term.ui_tx);
+                assert!(term.state.app.state.bash_running, "应重新进入运行态");
+                assert_eq!(term.state.app.state.bash_command, "echo hi");
+                assert!(
+                    !term
+                        .state
+                        .app
+                        .notice
+                        .as_ref()
+                        .is_some_and(|(t, _)| t.contains("already running")),
+                    "不得命中旧门控提示"
+                );
+
+                // 等 fake pi 应答落条目并复位
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while term.state.app.state.bash_running && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                    term.advance_ui_events(cx);
+                }
+                assert!(!term.state.app.state.bash_running, "结果到达后应复位");
+                assert!(
+                    matches!(
+                        term.state.app.state.transcript.last(),
+                        Some(SessionEntry::Bash { command, .. }) if command == "echo hi"
+                    ),
+                    "结果应落 Bash 条目: {:?}",
+                    term.state.app.state.transcript.last()
+                );
+            });
+        });
+    }
+
+    /// GPUI：非 bash 来源 `SendFailed` 不复位 bash 运行态（反向守卫）。
+    ///
+    /// 功能: 验证 design D3 的归属判定——`kind: None` 的失败只写原文案红条，
+    ///       bash 运行态与尾槽保持；
+    /// 输入: 测试上下文（fake pi 默认应答 success）；
+    /// 输出: 断言通过（实体 Drop 回收 fake pi）。
+    #[gpui_kit::test]
+    fn non_bash_send_failed_keeps_bash_running(cx: &mut TestAppContext) {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let path = write_stub("bash-other-failed");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        cx.update(gpui_kit::init);
+        let (_handle, term) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(800.), px(600.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        GPUIAgentTerminal::new_with_sink(
+                            session,
+                            SinkMode::Manual,
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            )
+            .expect("open test window")
+        });
+        cx.update(|cx| {
+            term.update(cx, |term, cx| {
+                let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+                term.state.app.editor.replace("!sleep 100");
+                term.state.app.handle_key(enter, &term.commander, &term.ui_tx);
+                assert!(term.state.app.state.bash_running);
+
+                term.ui_tx
+                    .send(UiEvent::SendFailed {
+                        err: "command error: boom".into(),
+                        kind: None,
+                    })
+                    .expect("入队失败事件");
+                term.advance_ui_events(cx);
+                assert!(term.state.app.state.bash_running, "非 bash 失败不得复位");
+                assert_eq!(term.state.app.state.bash_command, "sleep 100");
+                let notice = term.state.app.notice.clone().expect("应有红色失败提示");
+                assert_eq!(notice.0, "command error: boom");
+                assert_eq!(notice.1, Color::Red);
             });
         });
     }

@@ -44,10 +44,9 @@ use ratatui::text::Line;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::app::editor::EditorBuffer;
-use crate::app::event::AsyncKind;
 use crate::wait::{WaitState, read_wait};
 /// 核心事件回报通道载荷（GPUI 前端接 `handle_key` 回报，additive 导出）。
-pub use crate::app::event::{EventSink, UiEvent};
+pub use crate::app::event::{AsyncKind, EventSink, UiEvent};
 /// 中性 cell 布局行/段（wrap 抽核产物，GPUI 渲染面直绘用，additive 导出）。
 pub use crate::app::wrap::{GridLine, GridSeg};
 /// GPUI 条目渲染的偏好类型（additive 导出；chat 模块本身保持私有）。
@@ -1007,15 +1006,8 @@ impl App {
                         self.notice = Some(("pi 连接已关闭".to_string(), Color::Red));
                         self.should_quit = true;
                     }
-                    Ok(UiEvent::SendFailed(err)) => {
-                        self.log_event("send_failed", &err);
-                        // bash 传输级失败：复位运行态（单命令门控下归属明确）
-                        if self.state.bash_running {
-                            self.state.abort_bash_state();
-                            self.notice = Some((format!("bash 执行失败: {err}"), Color::Red));
-                        } else {
-                            self.notice = Some((err, Color::Red));
-                        }
+                    Ok(UiEvent::SendFailed { err, kind }) => {
+                        self.handle_send_failed(&err, kind);
                         need_draw = true;
                     }
                     Ok(UiEvent::OpenExternalEditor) => {
@@ -2194,7 +2186,7 @@ impl App {
             ) {
                 Ok(r) => r,
                 Err(e) => {
-                    let _ = report.send(UiEvent::SendFailed(e.to_string()));
+                    let _ = report.send(UiEvent::send_failed(e.to_string()));
                     return;
                 }
             };
@@ -2239,7 +2231,7 @@ impl App {
                     }
                 }
                 Err(e) => {
-                    let _ = report.send(UiEvent::SendFailed(e.to_string()));
+                    let _ = report.send(UiEvent::send_failed(e.to_string()));
                 }
             }
             // 切会话回落快照（spec「切会话链」边沿）：必须在 get_messages
@@ -2302,7 +2294,7 @@ impl App {
                     let _ = report.send(UiEvent::Info("✓ 会话已删除".to_string()));
                 }
                 Err(e) => {
-                    let _ = report.send(UiEvent::SendFailed(format!("删除失败: {e}")));
+                    let _ = report.send(UiEvent::send_failed(format!("删除失败: {e}")));
                 }
             }
         });
@@ -3972,7 +3964,7 @@ impl App {
             let data = match list {
                 Ok(d) => d,
                 Err(e) => {
-                    let _ = report.send(UiEvent::SendFailed(e.to_string()));
+                    let _ = report.send(UiEvent::send_failed(e.to_string()));
                     return;
                 }
             };
@@ -4011,7 +4003,7 @@ impl App {
                             let _ = report.send(UiEvent::Info(format!("Model: {provider}/{id}")));
                         }
                         Err(e) => {
-                            let _ = report.send(UiEvent::SendFailed(e.to_string()));
+                            let _ = report.send(UiEvent::send_failed(e.to_string()));
                         }
                     }
                 }
@@ -4048,7 +4040,7 @@ impl App {
             let data = match list {
                 Ok(d) => d,
                 Err(e) => {
-                    let _ = report.send(UiEvent::SendFailed(e.to_string()));
+                    let _ = report.send(UiEvent::send_failed(e.to_string()));
                     return;
                 }
             };
@@ -4080,12 +4072,12 @@ impl App {
                             let _ = report.send(UiEvent::Info(format!("thinking: {level}")));
                         }
                         Err(e) => {
-                            let _ = report.send(UiEvent::SendFailed(e.to_string()));
+                            let _ = report.send(UiEvent::send_failed(e.to_string()));
                         }
                     }
                 }
                 None => {
-                    let _ = report.send(UiEvent::SendFailed(format!(
+                    let _ = report.send(UiEvent::send_failed(format!(
                         "Unknown thinking level \"{want}\". Available levels: {}",
                         levels.join(", ")
                     )));
@@ -4151,7 +4143,7 @@ impl App {
             let models = match list {
                 Ok(v) => v,
                 Err(e) => {
-                    let _ = report.send(UiEvent::SendFailed(e.to_string()));
+                    let _ = report.send(UiEvent::send_failed(e.to_string()));
                     return;
                 }
             };
@@ -4200,7 +4192,7 @@ impl App {
                     });
                 }
                 Err(e) => {
-                    let _ = report.send(UiEvent::SendFailed(e.to_string()));
+                    let _ = report.send(UiEvent::send_failed(e.to_string()));
                 }
             }
         });
@@ -4560,7 +4552,7 @@ impl App {
                     let _ = report.send(UiEvent::RestoreQueued(data));
                 }
                 Err(e) => {
-                    let _ = report.send(UiEvent::SendFailed(e.to_string()));
+                    let _ = report.send(UiEvent::send_failed(e.to_string()));
                 }
             }
         });
@@ -4588,7 +4580,7 @@ impl App {
                     let _ = report.send(UiEvent::RestoreQueued(data));
                 }
                 Err(e) => {
-                    let _ = report.send(UiEvent::SendFailed(e.to_string()));
+                    let _ = report.send(UiEvent::send_failed(e.to_string()));
                 }
             }
         });
@@ -4611,7 +4603,7 @@ impl App {
                 ResponsePolicy::AcceptError
             };
             if let Err(e) = cmd.send_command(value, Duration::from_secs(60), policy) {
-                let _ = report.send(UiEvent::SendFailed(e.to_string()));
+                let _ = report.send(UiEvent::send_failed(e.to_string()));
             }
         });
     }
@@ -4889,6 +4881,41 @@ impl App {
         }
     }
 
+    /// 异步命令的等待期限；`None` = 不设期限（响应/传输收束即结束）。
+    ///
+    /// 功能: 按异步数据类别决定客户端响应期限（design D2 单点决定）；
+    /// 输入: kind — 异步命令类别
+    /// 输出: `Some(60s)` = 通用响应期限；`Some(60s)` 以外的 `None` 仅
+    ///       `AsyncKind::BashDone`（`!bash` 构建/长任务无合法时间上界，中止走
+    ///       `abort_bash`，pi 退出由 `StdoutClosed` 兑底成 transport 错误）
+    fn async_timeout(kind: AsyncKind) -> Option<Duration> {
+        match kind {
+            // `!bash`：构建/长任务没有合法时间上界；中止走 abort_bash，
+            // pi 退出由 StdoutClosed 兑底成 transport 错误。
+            AsyncKind::BashDone => None,
+            _ => Some(Duration::from_secs(60)),
+        }
+    }
+
+    /// 异步命令失败的唯一收口（TUI 主循环与 GPUI 组件共用，防语义漂移）。
+    ///
+    /// 功能: 记日志并按失败来源决定是否复位 bash 运行态（design D3/D4）——
+    ///       仅当来源为 `AsyncKind::BashDone` 且 bash 运行中时复位运行态并给
+    ///       「bash 执行失败: …」红条；其余失败（含非 bash 来源的命令失败）
+    ///       只写原文案红条；
+    /// 输入: err — 失败文案；kind — 失败来源的异步命令类别（`Some(BashDone)`
+    ///       为 bash 提交自身失败，其余路径 `None`）
+    /// 输出: 无返回值；副作用为日志、notice 与（必要时）bash 运行态复位
+    pub(crate) fn handle_send_failed(&mut self, err: &str, kind: Option<AsyncKind>) {
+        self.log_event("send_failed", err);
+        if kind == Some(AsyncKind::BashDone) && self.state.bash_running {
+            self.state.abort_bash_state();
+            self.notice = Some((format!("bash 执行失败: {err}"), Color::Red));
+        } else {
+            self.notice = Some((err.to_string(), Color::Red));
+        }
+    }
+
     /// 一次性线程执行命令，结果经 AsyncData / SendFailed 回到主循环。
     ///
     /// 输入: commander — 命令句柄；report_tx — 回报通道；command — 命令对象；
@@ -4905,9 +4932,15 @@ impl App {
     ) {
         let report = report_tx.clone();
         let cmd = commander.clone();
+        let timeout = Self::async_timeout(kind);
         crate::thread_budget::spawn(crate::thread_budget::ThreadKind::Transient, move || {
-            match cmd.send_command(command, Duration::from_secs(60), ResponsePolicy::RequireSuccess)
-            {
+            let result = match timeout {
+                Some(t) => cmd.send_command(command, t, ResponsePolicy::RequireSuccess),
+                None => {
+                    cmd.send_command_untimed(command, ResponsePolicy::RequireSuccess)
+                }
+            };
+            match result {
                 Ok(data) => {
                     let data = match attach {
                         Some(extra) => serde_json::Value::String(extra),
@@ -4917,9 +4950,12 @@ impl App {
                 }
                 Err(e) => {
                     // 状态行快照刷新失败静默（spec：保留旧值、不告警）；
-                    // 其余类别仍走红色通知通道。
+                    // 其余类别仍走红色通知通道（携带来源 kind 供失败收口判定）。
                     if kind != AsyncKind::StatsSnapshot {
-                        let _ = report.send(UiEvent::SendFailed(e.to_string()));
+                        let _ = report.send(UiEvent::SendFailed {
+                            err: e.to_string(),
+                            kind: Some(kind),
+                        });
                     }
                 }
             }
@@ -4938,7 +4974,7 @@ impl App {
         report_tx: &Sender<UiEvent>,
     ) {
         if let Err(e) = commander.send_raw(reply) {
-            let _ = report_tx.send(UiEvent::SendFailed(e.to_string()));
+            let _ = report_tx.send(UiEvent::send_failed(e.to_string()));
         }
     }
 
@@ -7890,7 +7926,7 @@ mod input_tests {
         let mut rejected = false;
         while std::time::Instant::now() < deadline && !rejected {
             match rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                Ok(UiEvent::SendFailed(msg)) => {
+                Ok(UiEvent::SendFailed { err: msg, .. }) => {
                     assert!(msg.contains("会话目录"), "应为目录越界拒绝: {msg}");
                     rejected = true;
                 }
@@ -8211,7 +8247,7 @@ mod input_tests {
         app.request_stats_snapshot(&commander2, &tx2, true);
         let err = rx2.recv_timeout(std::time::Duration::from_secs(3));
         assert!(
-            !matches!(err, Ok(UiEvent::SendFailed(_))),
+            !matches!(err, Ok(UiEvent::SendFailed { .. })),
             "快照刷新失败不得弹红条: {err:?}"
         );
         assert_eq!(
@@ -8381,7 +8417,7 @@ mod input_tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let mut saw_fail = false;
         while std::time::Instant::now() < deadline && !saw_fail {
-            if let Ok(UiEvent::SendFailed(msg)) =
+            if let Ok(UiEvent::SendFailed { err: msg, .. }) =
                 _rx.recv_timeout(std::time::Duration::from_millis(200))
             {
                 saw_fail = msg.contains("删除失败");
@@ -9524,7 +9560,7 @@ mod input_tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let mut err = None;
         while std::time::Instant::now() < deadline && err.is_none() {
-            if let Ok(UiEvent::SendFailed(msg)) = rx.recv_timeout(std::time::Duration::from_millis(300)) {
+            if let Ok(UiEvent::SendFailed { err: msg, .. }) = rx.recv_timeout(std::time::Duration::from_millis(300)) {
                 err = Some(msg);
             }
         }
@@ -10665,6 +10701,95 @@ mod input_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `async_timeout` 只对 `BashDone` 返回 `None`（无期限），其余类别保持 60s。
+    ///
+    /// 功能: 守卫 design D2 的期限分流——防「顺手给其它命令也去期限」或
+    ///       「bash 被重新配上固定期限」；
+    /// 输入: 无
+    /// 输出: 断言通过（无副作用）
+    #[test]
+    fn async_timeout_is_none_only_for_bash() {
+        assert_eq!(
+            App::async_timeout(AsyncKind::BashDone),
+            None,
+            "bash 必须无期限"
+        );
+        for kind in [
+            AsyncKind::CommandDone,
+            AsyncKind::StateApplied,
+            AsyncKind::StatsSnapshot,
+        ] {
+            assert_eq!(
+                App::async_timeout(kind),
+                Some(Duration::from_secs(60)),
+                "{kind:?} 仍保持 60s"
+            );
+        }
+    }
+
+    /// 失败收口：仅 bash 来源失败复位运行态，非 bash 来源失败不复位。
+    ///
+    /// 功能: 验证 `handle_send_failed` 的归属判定（design D3/D4）——bash 来源
+    ///       清空运行态并给「bash 执行失败」红条；非 bash 来源只写红条；
+    /// 输入: 无
+    /// 输出: 断言通过（无副作用）
+    #[test]
+    fn handle_send_failed_resets_bash_only_for_bash_kind() {
+        // bash 来源失败 → 复位运行态 + 专属提示
+        let mut app = App::new();
+        app.state.start_bash("sleep 100", false);
+        app.state.handle(&serde_json::json!({"type":"bash_execution_update","delta":"oops\n"}));
+        app.handle_send_failed("transport: stdout closed", Some(AsyncKind::BashDone));
+        assert!(!app.state.bash_running, "bash 来源失败必须复位运行态");
+        assert!(app.state.bash_command.is_empty(), "命令行清空");
+        assert!(app.state.bash_output.is_empty(), "输出清空");
+        let (text, color) = app.notice.clone().expect("应有红条");
+        assert!(text.contains("bash 执行失败"), "{text}");
+        assert_eq!(color, Color::Red);
+
+        // 非 bash 来源失败 → 运行态保持，仅原文案红条
+        let mut app = App::new();
+        app.state.start_bash("sleep 100", false);
+        app.handle_send_failed("command error: boom", None);
+        assert!(app.state.bash_running, "非 bash 来源失败不得复位");
+        assert_eq!(app.state.bash_command, "sleep 100");
+        let (text, color) = app.notice.clone().expect("应有红条");
+        assert_eq!(text, "command error: boom");
+        assert_eq!(color, Color::Red);
+    }
+
+    /// 失败复位后门控解除：可再次提交 `!cmd`。
+    ///
+    /// 功能: 验证 spec「运行中传输中断复位运行态」的后半句——复位后不再命中
+    ///       「A bash command is already running」门控，第二条 bash 正常发出；
+    /// 输入: 无（伪 pi `recording_commander`）
+    /// 输出: 断言通过（临时目录已清理）
+    #[test]
+    fn bash_can_be_resubmitted_after_send_failed_reset() {
+        let (client, dir, log) = recording_commander("breset", r#"{"steering":[],"followUp":[]}"#);
+        let commander = client.command_sender();
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        let mut app = App::new();
+
+        app.editor.replace("!sleep 100");
+        app.submit_as(&commander, &tx, "prompt");
+        read_log_until(&log, "sleep 100", 2000).expect("首条 bash");
+        assert!(app.state.bash_running);
+
+        // 模拟传输级失败 → 复位
+        app.handle_send_failed("timeout waiting for response", Some(AsyncKind::BashDone));
+        assert!(!app.state.bash_running);
+
+        // 再提交 !echo hi → 不再命中门控
+        app.editor.replace("!echo hi");
+        app.submit_as(&commander, &tx, "prompt");
+        assert!(app.state.bash_running, "复位后应可重新进入运行态");
+        assert_eq!(app.state.bash_command, "echo hi");
+        let content = read_log_until(&log, "echo hi", 2000).expect("应发出第二条 bash");
+        assert!(content.contains("echo hi"), "{content}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn esc_aborts_running_bash_and_skips_double_escape() {
         let (client, dir, log) = recording_commander("babort", r#"{"steering":[],"followUp":[]}"#);
@@ -10742,7 +10867,7 @@ mod input_tests {
         std::thread::sleep(std::time::Duration::from_millis(600));
         let events: Vec<UiEvent> = drx.try_iter().collect();
         assert!(
-            !events.iter().any(|e| matches!(e, UiEvent::SendFailed(_))),
+            !events.iter().any(|e| matches!(e, UiEvent::SendFailed { .. })),
             "静默拉取不产生失败通知: {events:?}"
         );
         assert!(!app.notice.is_some_and(|(t, _)| t.contains("失败")), "无红条");
