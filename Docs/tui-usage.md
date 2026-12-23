@@ -58,10 +58,20 @@ cargo run                       # 默认运行 TUI（default-run）
   命令不存在/非零退出 → 黄条提示且输入不变
 - **Ctrl+V** 平台后端（零第三方依赖）：macOS 图片 `osascript` JXA / 文本
   `pbpaste`；Linux `wl-paste`→`xclip`；Windows PowerShell。后端缺失/超时
-  静默降级到下一环，均失败则无操作（不弹红条）。图片写入 `pi-clip-*.{ext}`
-  临时文件后插入其路径
+  静默降级到下一环，均失败则无操作（不弹红条）。因图片直接作为**附件**加入附件条
+  （不写临时文件、不插路径文本），提交时随 `prompt`/`steer`/`follow_up` 的
+  `images[]` 发送；无图片时文本插入光标处；剪贴板为空则无操作。
+- **附件条**（输入框上方，无附件时不占行）：每张一项 `[i] <ext> <WxH|-> <size> ✕`，
+  最多 2 行（超出末行 `… N more`）；点 `✕` 删对应张（剩余序号重排连续），点条目本体
+  无操作（不开浮层、不开始选区）；空输入按 Backspace 删最后一张；`ctrl+c` 清空输入
+  连带清全部附件。上限默认为 4（代码常量，夹取 1..=16），超限粘贴给黄条且不改状态；
+  上限**不写** `~/.pi/agent/settings.json`、`/settings` 无对应行（嵌入方经 `EmbedConfig.
+  attachments_max` / setter 覆盖，见 `Docs/embedding-usage.md`）。
+- 连带语义：压缩期本地排队项带附件（队列行 `[queued] <text> [+N img]`，补发 payload
+  带 `images`）；斜杠命令与 `!` bash 执行时丢弃当前附件；`↑` 历史只存文本；
+  `alt+up` / 流式 `esc` 取回**只恢复文本**（pi `clear_queue` 只回文本的限制，附件不回填）。
 - 差异（对齐 pi 时省略）：无"复制选区"分支（本 TUI 无选区）、无剪贴板
-  **文件列表**粘贴（链为 图片→文本）
+  **文件列表**粘贴（链为 图片→文本）。
 
 ### 补全菜单
 
@@ -211,7 +221,7 @@ pi 把 `/skill:<name> args` 展开成 `<skill name="..." location="...">…</ski
 | Esc（bash 运行中） | 中止当前 bash 命令（优先于双击开树；输入非空也生效） |
 | Ctrl+G | **外部编辑器**：挂起 TUI 打开编辑器（`settings.json externalEditor` → `$VISUAL`/`$EDITOR` → nano），保存退出回填输入；失败黄条且输入不变 |
 | Ctrl+X | 复制最后一条回复到终端剪贴板（OSC52，同 `/copy`） |
-| Ctrl+V | 粘贴剪贴板：图片→临时文件路径插入，否则文本→光标处插入；空则无操作 |
+| Ctrl+V | 粘贴剪贴板：图片→加入输入框上方附件条（不写临时文件/不插路径），否则文本→光标处插入；空则无操作；超限给黄条 |
 | ↑ / ↓ | **输入历史浏览**（`add-input-history`，与 pi 同源）：输入区首行且（空 / 浏览中 / 行首）按 ↑ 进入或上翻历史（行中先回行首、再按才进）；末行浏览中 ↓ 下翻、翻过最新完整还原草稿（含光标）；内容变更（打字/粘贴/删除）与提交退出浏览（草稿丢弃、浏览文本就地留驻）；历史 = 本会话 user 消息（启动/切会话/树导航幂等重建、提交入栈、上限 100）；补全菜单打开时仍为菜单导航 |
 | Ctrl+D | **仅输入为空时退出**（非空 = 光标处向后删字符） |
 | Esc（流式中） | 发送 abort **并恢复排队消息到输入框**，回到空闲 |
@@ -338,6 +348,13 @@ App（解成三态）  Some(false) → 状态格写 `project untrusted (/trust)`
   ```` ```mermaid ```` 围栏渲染成矢量图（change `add-gpui-mermaid-rendering`）——
   图种未编入 / 语法错 / 过窄放不下时仍回落原生代码块；终端 TUI 保持不渲染；
   图的配色只跟 gpui 暗/亮二值，不与 pi-shell palette 逐色对齐。
+- **工具结果图片块**（change `add-image-placeholder-and-gpui-rendering`）：
+  工具结果 `content[]` 的 `image` 块不再被静默丢弃。终端 TUI 按 pi 的回落格式
+  在卡片正文之后显示占位行 `[Image: <mime> <W>x<H>]`（尺寸解析不出时为
+  `[Image: <mime>]`），随正文同规则折叠；GPUI 窗口则真正解码渲染图片
+  （宽 ≤ `min(容器宽, 480px)` 等比、4096px/2M 像素预算、按内容指纹缓存并随
+  live 集合回收、单张解码失败回退占位行）。终端内联图片（Kitty/iTerm2 协议）
+  仍不做（见 `Docs/roadmap.md` 第三档挂账）。
 - **skill 调用块的视觉差异**：语义已对齐 pi（折叠单行 `[skill] <name>
   (ctrl+o to expand)`、展开标签+markdown 正文、尾部用户文本独立、Ctrl+O 全局
   与左键单块切换），但**不复刻** pi 的 `customMessageBg` 整块背景、`paddingY=1`
@@ -453,9 +470,12 @@ PI_GPUI_RENDER_PROBE=1 cargo run --bin pi-shell-gpui --features gpui-support
   文本粘贴（内建编辑器 Paste 行为，光标处插入）；补全菜单打开时这些键
   保持菜单语义、`ctrl+↑/↓` 照常跳消息区。
 - GPUI 对 TUI 的键位差异：`ctrl+j` 内建无换行绑定（实测记录，**不桥接**
-  `App.editor`——文本所有权留内建编辑器）；`ctrl+v` **图片粘贴链不做**
-  （文本粘贴正常）；外部编辑器 `ctrl+g` 未接（窗口形态单拎）、`ctrl+d`
-  退出语义不映射（窗口走关闭键）。
+  `App.editor`——文本所有权留内建编辑器）；外部编辑器 `ctrl+g` 未接
+  （窗口形态单拎）、`ctrl+d` 退出语义不映射（窗口走关闭键）。
+  `ctrl+v` / 平台粘贴（Cmd+V、Paste 动作）已与 TUI 同源（change
+  `add-image-attachments-and-preview`）：图片→附件条、文本→光标处插入；
+  GPUI 附件条为缩略图（高 48px、按宽高比定宽、右上角 `✕`），点缩略图打开
+  预览覆盖层（居中 90% 等比、再点任意处或 Esc 关闭、附件删/清空自动关闭）。
 - 消息区滚动（`align-gpui-input-scroll`；滚动真相 = 内建虚拟滚动状态，
   不经共享 `App.scroll`、不碰输入区）：`PageUp`/`PageDown` 整页回看、
   `shift+PageUp/Down` 半页、`ctrl+home`/`ctrl+end` 绝对顶 / 底（底 = 恢复

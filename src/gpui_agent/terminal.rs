@@ -485,6 +485,12 @@ pub struct GPUIAgentTerminal {
     host: HostApi,
     /// 调试视图的会话标识输入框（单行；与主输入同一套 `TextareaState`）。
     debug_input: Entity<TextareaState>,
+    /// 附件预览覆盖层状态（add-image-attachments-and-preview D9）：`Some(id)` =
+    /// 正在预览的附件标识（组件本地，不进共享 `Overlay`——TUI 不能画图）。
+    attachment_preview: Option<u64>,
+    /// 测试注入：下一次粘贴读到的剪贴板图片（仅测试构建；生产走共享后端）。
+    #[cfg(test)]
+    test_clipboard_image: Option<crate::app::clipboard::ClipboardImage>,
 }
 
 /// 组件侧归约状态：`App`（内含唯一 `SessionState`）+ 连接标志（与渲染解耦，可离线回放测试）。
@@ -826,6 +832,16 @@ impl GPUIAgentTerminal {
             }
             if let Some(entity) = intercept_entity.upgrade() {
                 entity.update(cx, |term, cx| {
+                    // 附件预览覆盖层（D9）：最优先——Esc 关闭，其余键全部
+                    // 吞掉（先于消息框/共享浮层/补全菜单）。
+                    if term.attachment_preview.is_some() {
+                        if keystroke.key == "escape" {
+                            term.attachment_preview = None;
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
                     // 测试消息框（tool-bridge `test_msgbox`）：模态，先于一切
                     // 路由——Enter/Esc 关闭并放行阻塞中的 executor，其余键丢弃。
                     if term.message_box.is_some() {
@@ -851,7 +867,24 @@ impl GPUIAgentTerminal {
                         route
                     };
                     match route {
-                        Route::ToEditor => return, // 编辑键交内建编辑器
+                        Route::ToEditor => {
+                            // 空输入 + 无修饰 Backspace + 有附件 → 删最后一张并
+                            // 吞键（D6/4.4）；非空或其它修饰键照常交内建编辑器。
+                            if keystroke.key == "backspace"
+                                && !keystroke.modifiers.control
+                                && !keystroke.modifiers.alt
+                                && !keystroke.modifiers.shift
+                                && !keystroke.modifiers.platform
+                                && term.textarea.read(cx).value().is_empty()
+                                && !term.state.app.attachments().is_empty()
+                            {
+                                term.state.app.pop_last_attachment();
+                                term.ensure_preview_valid();
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            return; // 其余编辑键交内建编辑器
+                        }
                         Route::ToScroller => {
                             // 滚动键（task 3.1）：直达 scroller，不碰编辑器镜像
                             // （spec：滚动键 MUST NOT 改动输入编辑器内容）。
@@ -868,6 +901,15 @@ impl GPUIAgentTerminal {
                         }
                         Route::ToApp => {}
                     }
+                    // 粘贴键（ctrl+v / cmd+v）单独走粘贴链（读图片后端→附件；
+                    // 文本回退优先 GPUI 平台剪贴板），不交 handle_keystroke（cmd
+                    // 修饰不进 crossterm 语义域）。
+                    if is_paste_keystroke(&keystroke) {
+                        term.handle_paste(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     // 先同步镜像：Change 订阅投递可能延迟到 flush，语义键
                     //（提交/清空/回填）不能依赖它（task 4.3 桥接时序）。
                     term.sync_editor_from_textarea(cx);
@@ -878,6 +920,7 @@ impl GPUIAgentTerminal {
                     term.handle_keystroke(&keystroke);
                     // 语义动作后回写（命令清空/队列回填/补全应用 → 编辑器）。
                     term.push_editor_to_textarea(window, cx);
+                    term.ensure_preview_valid();
                     if term.state.app.should_quit && !was_quit {
                         if host_form {
                             // 宿主形态：窗口与会话归宿主 → 只回抛意图（帧末派发）。
@@ -994,6 +1037,9 @@ impl GPUIAgentTerminal {
             debug_open,
             host,
             debug_input,
+            attachment_preview: None,
+            #[cfg(test)]
+            test_clipboard_image: None,
         }
     }
 
@@ -1171,6 +1217,16 @@ impl GPUIAgentTerminal {
     /// 输出: 无返回值；不刷帧（调用发生在首帧之前）
     pub fn set_session_cwd(&mut self, cwd: Option<std::path::PathBuf>) {
         self.state.app.set_session_cwd(cwd);
+    }
+
+    /// 运行时设置附件数量上限（嵌入方覆盖入口，D10）。
+    ///
+    /// 功能: 直接改共享 App 的上限字段并通知重绘（不再走事件队列）；
+    /// 输入: n — 期望上限（统一夹取到 1..=16；下调不裁剪已有附件）；
+    /// 输出: 无返回值；副作用为上限变更与下一次渲染生效（notice 不置）
+    pub fn set_attachments_max(&mut self, n: usize, cx: &mut Context<Self>) {
+        self.state.app.set_attachments_max(n);
+        cx.notify();
     }
 
     /// 执行一次调试动作（`add-host-session-api` 6.3/6.4）。
@@ -1420,6 +1476,72 @@ impl GPUIAgentTerminal {
                 .app
                 .handle_key(key, &self.commander, &self.ui_tx);
         }
+    }
+
+    /// 附件预览有效性对账（D9）：id 已不在附件表里 → 自动关闭预览。
+    ///
+    /// 输入: 无（读自身 `attachment_preview` 与共享附件表）；
+    /// 输出: 无返回值；副作用为失效时置 `None`
+    fn ensure_preview_valid(&mut self) {
+        if let Some(id) = self.attachment_preview
+            && !self.state.app.attachments().iter().any(|a| a.id == id)
+        {
+            self.attachment_preview = None;
+        }
+    }
+
+    /// GPUI 粘贴链（D7）：图片→附件条；无图片→文本插入光标处（与 TUI 同源）。
+    ///
+    /// 功能: 先取剪贴板图片（生产走 `clipboard::read_image` 同步后端；测试走
+    ///       注入字段），命中则经共享 `paste_from` 加入附件（超限黄条同 TUI）；
+    ///       否则取文本（优先 GPUI 平台剪贴板，其次命令后端）写入共享 editor
+    ///       并回写 Textarea（光标处插入语义与内建编辑器一致）；
+    /// 输入: window — 回写 Textarea 需要；cx — 实体上下文（读剪贴板）；
+    /// 输出: 无返回值；副作用为附件/编辑器/notice 变更（调用方 notify）
+    fn handle_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 先同步镜像：共享 editor 光标位与 Textarea 一致，文本插在光标处。
+        self.sync_editor_from_textarea(cx);
+        let image = self.read_clipboard_image();
+        if image.is_some() {
+            self.state.app.paste_from(image, None);
+            self.push_editor_to_textarea(window, cx);
+            self.ensure_preview_valid();
+            return;
+        }
+        let text = self
+            .read_gpui_clipboard_text(cx)
+            .or_else(crate::app::clipboard::read_text);
+        if let Some(text) = text {
+            self.state.app.paste_from(None, Some(text));
+            self.push_editor_to_textarea(window, cx);
+        }
+    }
+
+    /// 取剪贴板图片（测试注入缝：测试构建只读注入字段，不碰系统剪贴板）。
+    ///
+    /// 输入: self — 测试构建读 `test_clipboard_image`；
+    /// 输出: `Some(ClipboardImage)` / `None`
+    fn read_clipboard_image(&mut self) -> Option<crate::app::clipboard::ClipboardImage> {
+        #[cfg(test)]
+        {
+            self.test_clipboard_image.take()
+        }
+        #[cfg(not(test))]
+        {
+            crate::app::clipboard::read_image()
+        }
+    }
+
+    /// 从 GPUI 平台剪贴板提取文本（首个字符串条目）。
+    ///
+    /// 输入: cx — gpui App（`read_from_clipboard`）；
+    /// 输出: `Some(文本)`（非空）；无字符串条目/剪贴板空为 `None`
+    fn read_gpui_clipboard_text(&self, cx: &App) -> Option<String> {
+        let item = cx.read_from_clipboard()?;
+        item.entries.into_iter().find_map(|e| match e {
+            gpui_kit::ClipboardEntry::String(s) if !s.text.is_empty() => Some(s.text),
+            _ => None,
+        })
     }
 
     /// Up/Down 是否走共享历史分派（task4.1；与 TUI `history_or_*` 同一
@@ -1765,6 +1887,16 @@ pub(crate) fn route_keystroke(
     }
 }
 
+/// 判断键击是否是粘贴（ctrl+v 或平台 cmd+v，无 shift）。
+///
+/// 输入: ks — gpui 键击；
+/// 输出: true = 应进共享粘贴链（不交内建编辑器）
+fn is_paste_keystroke(ks: &Keystroke) -> bool {
+    ks.key == "v"
+        && !ks.modifiers.shift
+        && (ks.modifiers.control || ks.modifiers.platform)
+}
+
 /// 三区路由的主体（不含等待维度，便于单测与阅读）。
 ///
 /// 输入: completion_open — 补全菜单是否打开；ks — gpui 键击
@@ -1790,6 +1922,9 @@ fn route_keystroke_inner(completion_open: bool, ks: &Keystroke) -> Route {
         "o" if ctrl => Route::ToApp,
         // —— 共享键臂（task 2.1，镜像 key_intent）——
         "x" if ctrl && !shift => Route::ToApp, // ctrl+x 复制最后回复
+        // 粘贴链（add-image-attachments-and-preview D7）：ctrl+v 与平台 cmd+v
+        // （macOS platform 修饰）都走共享粘贴链（图片→附件，文本→光标处）。
+        "v" if (ctrl || ks.modifiers.platform) && !shift => Route::ToApp,
         "p" if ctrl => Route::ToApp,          // ctrl+p / ctrl+shift+p 模型循环
         "up" if alt => Route::ToApp,          // alt+up 取回排队
         "tab" if shift => Route::ToApp,       // shift+tab thinking 循环（gpui: tab+shift）
@@ -1906,6 +2041,26 @@ impl Render for GPUIAgentTerminal {
             session.in_flight().len(),
         );
         let in_flight_seqs = thinking_seqs(session.in_flight(), cursor).0;
+        // 工具结果图片缓存对账（D6）：live = 所有条目 + 流式尾块的 tool 结果里
+        // image 块的指纹集合；集合未变则跳过（幂等），变了则裁剪释放。
+        prune_tool_image_cache(
+            entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::Assistant { blocks, .. } => Some(blocks.as_slice()),
+                    _ => None,
+                })
+                .flatten()
+                .chain(session.in_flight().iter())
+                .filter_map(|block| match block {
+                    Block::ToolCall { tool, .. } => crate::app::tools::effective_result(tool),
+                    _ => None,
+                })
+                .flat_map(crate::app::image::result_image_fingerprints),
+        );
+        // 附件缓存对账（D8）：live = 当前附件集合指纹；并校正预览有效性（D9）。
+        prune_attachment_cache(self.state.app.attachments().iter().map(|a| a.fingerprint()));
+        self.ensure_preview_valid();
         let this = cx.weak_entity();
         let scroller_el = MessageScroller::new(
             "gpui-msgs",
@@ -2064,6 +2219,12 @@ impl Render for GPUIAgentTerminal {
                 Some(panel)
             }
         };
+        let attachment_strip_el = attachment_strip(
+            self.state.app.attachments(),
+            pal,
+            viewport,
+            cx.weak_entity(),
+        );
         let root = div()
             .size_full()
             .relative() // 浮层绝对定位的锚（task 3.2）
@@ -2087,6 +2248,10 @@ impl Render for GPUIAgentTerminal {
             })
             .map(|b| match widget_el {
                 Some(panel) => b.child(panel),
+                None => b,
+            })
+            .map(|b| match attachment_strip_el {
+                Some(strip) => b.child(strip),
                 None => b,
             })
             .child(
@@ -2169,6 +2334,22 @@ impl Render for GPUIAgentTerminal {
                     })
                     .border_color(pal.input_border)
                     .test_support()
+                    // 平台粘贴动作（cmd+v / 菜单 Paste）在捕获阶段先于内建
+                    // Textarea 接管，汇入共享粘贴链（D7：图片→附件/文本插光标）。
+                    .capture_action::<gpui_kit::base::input::Paste>({
+                        let weak = cx.weak_entity();
+                        move |_: &gpui_kit::base::input::Paste,
+                              window: &mut Window,
+                              cx: &mut App| {
+                            cx.stop_propagation();
+                            if let Some(entity) = weak.upgrade() {
+                                entity.update(cx, |term, cx| {
+                                    term.handle_paste(window, cx);
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    })
                     .child(
                         Textarea::new(&self.textarea)
                             .appearance(false)
@@ -2234,6 +2415,30 @@ impl Render for GPUIAgentTerminal {
             ))
         } else {
             root
+        };
+        // 附件预览覆盖层（D9）：挂在根最后（盖住下层所有内容）；点击遮罩或
+        // 图片本体关闭，Esc 由拦截层处理。
+        let root = match self.attachment_preview {
+            Some(id) => {
+                let found = self
+                    .state
+                    .app
+                    .attachments()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, a)| a.id == id)
+                    .map(|(i, a)| (i + 1, a.clone()));
+                match found {
+                    Some((index, att)) => root.child(attachment_preview_layer(
+                        &att,
+                        index,
+                        viewport,
+                        cx.weak_entity(),
+                    )),
+                    None => root,
+                }
+            }
+            None => root,
         };
         if let Some(t0) = probe_t0 {
             static FRAME: AtomicU64 = AtomicU64::new(0);
@@ -3120,6 +3325,443 @@ fn mermaid_sources_in(text: &str) -> Vec<String> {
     out
 }
 
+// ———————— 工具结果图片渲染缓存（change add-image-placeholder-and-gpui-rendering D6）————————
+
+/// 工具结果图片缓存状态（主线程 `thread_local`：`RenderImage` 非 Sync，
+/// 与 mermaid 缓存同模式）。
+#[derive(Default)]
+struct ToolImageRenderState {
+    /// 键 = 内容指纹（[`crate::app::image::image_fingerprint`]）→ 解码产物；
+    /// 失败也缓存（`Err(Fallback)`），避免坏图每帧重试。
+    images: std::collections::HashMap<u64, Result<Arc<RenderImage>, Fallback>>,
+    /// 上次对账时的 live 指纹集合（未变则跳过 retain）。
+    live: std::collections::HashSet<u64>,
+    /// 未命中且解码成功的次数（测试观测：多帧只解码一次）。
+    rendered: u64,
+    /// 未命中且回退的次数（测试观测：坏图只失败一次）。
+    fallbacks: u64,
+}
+
+// `RenderImage` 非 Sync（图像帧缓冲），故走线程本地而非 gpui Global。
+thread_local! {
+    /// 主线程（渲染线程）的工具结果图片缓存。
+    static TOOL_IMAGE_RENDER: std::cell::RefCell<ToolImageRenderState> =
+        std::cell::RefCell::new(ToolImageRenderState::default());
+}
+
+/// 取（或解码）一张工具结果图片的缓存纹理。
+///
+/// 功能: 按内容指纹命中缓存直接返回（同一 `Arc`）；未命中则解码并按
+///       mime 走 `gpui_agent::image` 管线（含预算缩放与 BGRA 转换），
+///       结果（含失败）写回缓存；
+/// 输入: fingerprint — 内容指纹；data_b64 — 图片块 base64；mime — mime 类型；
+/// 输出: `Ok(Arc<RenderImage>)` / `Err(Fallback)`（调用方回退占位文本行）
+fn tool_image_render(
+    fingerprint: u64,
+    data_b64: &str,
+    mime: &str,
+) -> Result<Arc<RenderImage>, Fallback> {
+    if let Some(hit) = TOOL_IMAGE_RENDER.with(|cell| cell.borrow().images.get(&fingerprint).cloned()) {
+        return hit;
+    }
+    let decoded = crate::gpui_agent::image::decode_tool_image(data_b64, mime)
+        .map(|d| d.render)
+        .map_err(|f| match f {
+            crate::gpui_agent::image::Fallback::Unsupported => Fallback::Unsupported,
+            crate::gpui_agent::image::Fallback::Invalid => Fallback::Invalid,
+        });
+    TOOL_IMAGE_RENDER.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if decoded.is_ok() {
+            state.rendered += 1;
+        } else {
+            state.fallbacks += 1;
+        }
+        state.images.insert(fingerprint, decoded.clone());
+    });
+    decoded
+}
+
+/// 按 live 指纹集合对账释放工具图片缓存（条目删除/更新/切会话后回收）。
+///
+/// 输入: live — 当前会话所有工具结果 image 块的内容指纹迭代器；
+/// 输出: 无返回；live 集合与上次相同则跳过（幂等），变了则 retain 裁剪
+fn prune_tool_image_cache(live: impl Iterator<Item = u64>) {
+    let live: std::collections::HashSet<u64> = live.collect();
+    TOOL_IMAGE_RENDER.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if state.live == live {
+            return;
+        }
+        state.images.retain(|k, _| live.contains(k));
+        state.live = live;
+    });
+}
+
+/// 工具卡结果图片元素列（GPUI 侧：真正渲染图片，失败回退占位文本行）。
+///
+/// 功能: 按 `model.images` 同源的提取结果逐张取缓存纹理：成功则输出
+///       `img()` 元素（宽 ≤ `min(容器宽, 480px, 原宽)`、等比、按视口高
+///       自适应）；解码失败或 mime 不支持 → 输出同 TUI 的占位文本行；
+/// 输入: images — `result_images` 的提取结果（引用 tool 结果 JSON）；
+///       pal — 当前 mode 调色板；row_bg — 失败回退行的卡面板底色；
+///       id_prefix — 元素 id 前缀（条目/块序号拼装，跨帧稳定）；
+///       order_base — 首个回退行的文档序；
+/// 输出: 垂直列元素（每张图一个子元素，按出现序）
+fn tool_card_images(
+    images: &[crate::app::image::ResultImage<'_>],
+    pal: &'static palette::Palette,
+    row_bg: gpui_kit::Rgba,
+    id_prefix: &str,
+    order_base: u64,
+) -> Div {
+    let mut col = div().flex().flex_col();
+    for (i, image) in images.iter().enumerate() {
+        match tool_image_render(image.fingerprint, image.data, image.mime) {
+            Ok(render) => {
+                let size = render.size(0);
+                let w = size.width.0.max(1) as f32;
+                let h = size.height.0.max(1) as f32;
+                // 小图不放大（max_w = min(480, 原宽)）；容器比它窄时由
+                // w_full 与父容器约束自然缩到容器宽（spec：≤ min(容器宽, 480px)）。
+                let max_w = w.min(crate::gpui_agent::image::TOOL_IMAGE_MAX_WIDTH);
+                col = col.child(
+                    div()
+                        .id(format!("{id_prefix}-{i}"))
+                        .w_full()
+                        .max_w(px(max_w))
+                        .aspect_ratio((w / h).max(0.01))
+                        .child(img(render).size_full())
+                        .test_support(),
+                );
+            }
+            Err(_) => {
+                // 回退粒度为单张（design D7）：只回退该张的占位文本行。
+                col = col.child(segs_row(
+                    &[Seg::new(image.placeholder.clone(), SegRole::ImagePlaceholder)],
+                    pal,
+                    row_bg,
+                    format!("{id_prefix}-{i}-fallback"),
+                    order_base + i as u64,
+                ));
+            }
+        }
+    }
+    col
+}
+
+// ———————— 输入附件缩略图/预览缓存与元素（add-image-attachments-and-preview D8/D9）————————
+
+/// 附件缩略图固定高度（逻辑 px）。
+pub(crate) const ATTACHMENT_THUMB_HEIGHT: f32 = 48.0;
+
+/// 附件图片渲染缓存状态（主线程 `thread_local`，与工具图片缓存同模式）。
+#[derive(Default)]
+struct AttachmentRenderState {
+    /// 键 = 附件内容指纹（[`Attachment::fingerprint`]）→ 解码产物；失败也缓存。
+    images: std::collections::HashMap<u64, Result<Arc<RenderImage>, Fallback>>,
+    /// 上次对账时的 live 指纹集合（未变则跳过 retain）。
+    live: std::collections::HashSet<u64>,
+    /// 未命中且解码成功的次数（测试观测：多帧/缩略图+预览只解码一次）。
+    rendered: u64,
+    /// 未命中且回退的次数（测试观测：坏图只失败一次）。
+    fallbacks: u64,
+}
+
+// `RenderImage` 非 Sync，故走线程本地而非 gpui Global。
+thread_local! {
+    /// 主线程（渲染线程）的附件图片缓存（缩略图与预览共用一份）。
+    static ATTACHMENT_RENDER: std::cell::RefCell<AttachmentRenderState> =
+        std::cell::RefCell::new(AttachmentRenderState::default());
+}
+
+/// 取（或解码）一张附件图片的缓存纹理（缩略图与预览共用）。
+///
+/// 功能: 按内容指纹命中缓存直接返回（同一 `Arc`）；未命中则按 mime 走
+///       `gpui_agent::image::decode_image_raw`（含预算缩放与 BGRA），结果
+///       （含失败）写回缓存；
+/// 输入: fingerprint — 内容指纹；bytes — 图片原始字节；mime — mime 类型；
+/// 输出: `Ok(Arc<RenderImage>)` / `Err(Fallback)`（调用方回退文字占位）
+fn attachment_render(
+    fingerprint: u64,
+    bytes: &[u8],
+    mime: &str,
+) -> Result<Arc<RenderImage>, Fallback> {
+    if let Some(hit) = ATTACHMENT_RENDER.with(|cell| cell.borrow().images.get(&fingerprint).cloned())
+    {
+        return hit;
+    }
+    let decoded = crate::gpui_agent::image::decode_image_raw(bytes, mime)
+        .map(|d| d.render)
+        .map_err(|f| match f {
+            crate::gpui_agent::image::Fallback::Unsupported => Fallback::Unsupported,
+            crate::gpui_agent::image::Fallback::Invalid => Fallback::Invalid,
+        });
+    ATTACHMENT_RENDER.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if decoded.is_ok() {
+            state.rendered += 1;
+        } else {
+            state.fallbacks += 1;
+        }
+        state.images.insert(fingerprint, decoded.clone());
+    });
+    decoded
+}
+
+/// 按 live 指纹集合对账释放附件缓存（删除/清空/提交后回收）。
+///
+/// 输入: live — 当前附件集合的内容指纹迭代器；
+/// 输出: 无返回；live 集合与上次相同则跳过（幂等），变了则 retain 裁剪
+fn prune_attachment_cache(live: impl Iterator<Item = u64>) {
+    let live: std::collections::HashSet<u64> = live.collect();
+    ATTACHMENT_RENDER.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if state.live == live {
+            return;
+        }
+        state.images.retain(|k, _| live.contains(k));
+        state.live = live;
+    });
+}
+
+/// 缩略图显示尺寸：高 48px、按原图宽高比定宽；超过可用宽度时整体等比缩。
+///
+/// 输入: img_w / img_h — 图片像素尺寸；avail_w — 可用宽度（px）；
+/// 输出: `(显示宽, 显示高)`（均至少 1px；非法尺寸回退 48x48）
+fn thumbnail_display_size(img_w: f32, img_h: f32, avail_w: f32) -> (f32, f32) {
+    if img_w <= 0.0 || img_h <= 0.0 {
+        return (ATTACHMENT_THUMB_HEIGHT, ATTACHMENT_THUMB_HEIGHT);
+    }
+    let mut h = ATTACHMENT_THUMB_HEIGHT;
+    let mut w = h * (img_w / img_h);
+    if avail_w > 0.0 && w > avail_w {
+        let k = avail_w / w;
+        w = avail_w;
+        h *= k;
+    }
+    (w.max(1.0), h.max(1.0))
+}
+
+/// 预览覆盖层显示尺寸：居中显示原图，双约束 ≤ 窗口 90%（等比，不放大）。
+///
+/// 输入: img_w / img_h — 图片像素尺寸；vw / vh — 窗口尺寸（px）；
+/// 输出: `(显示宽, 显示高)`（非法尺寸回退 1x1）
+fn preview_display_size(img_w: f32, img_h: f32, vw: f32, vh: f32) -> (f32, f32) {
+    if img_w <= 0.0 || img_h <= 0.0 {
+        return (1.0, 1.0);
+    }
+    let max_w = (vw * 0.9).max(1.0);
+    let max_h = (vh * 0.9).max(1.0);
+    let scale = (max_w / img_w).min(max_h / img_h).min(1.0);
+    ((img_w * scale).max(1.0), (img_h * scale).max(1.0))
+}
+
+/// 缩略图右上角 `✕` 删除钮（on_click 删除该张且不触发预览）。
+///
+/// 输入: id — 附件标识；this — 组件弱引用；
+/// 输出: 绝对定位在父项右上角的删除钮元素
+fn attachment_delete_button(
+    id: u64,
+    this: gpui::WeakEntity<GPUIAgentTerminal>,
+) -> AnyElement {
+    div()
+        .id(format!("attachment-del-{id}"))
+        .absolute()
+        .top(px(0.))
+        .right(px(0.))
+        .size(px(16.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(Hsla { h: 0.0, s: 0.0, l: 0.0, a: 0.6 })
+        .cursor_pointer()
+        .child(
+            div()
+                .text_xs()
+                .text_color(to_hsla(Color::White))
+                .child("✕")
+                .test_text("✕"),
+        )
+        .test_support()
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            if let Some(entity) = this.upgrade() {
+                entity.update(cx, |term, cx| {
+                    term.state.app.remove_attachment(id);
+                    term.ensure_preview_valid();
+                    cx.notify();
+                });
+            }
+        })
+        .into_any_element()
+}
+
+/// 附件缩略图条元素（无附件不占空间）。
+///
+/// 功能: 逐张解码取缓存纹理→缩略图（高 48px、按宽高比定宽、受可用宽约束）；
+///       右上角叠 `✕`（点击删除不触发预览）；本体点击打开预览；
+///       解码失败回退文字占位（序号 + mime/尺寸）；
+/// 输入: attachments — 当前附件；pal — 当前 mode 调色板；viewport — 窗口尺寸；
+///       this — 组件弱引用；
+/// 输出: `Some(元素)`（有附件）；无附件返回 `None`
+fn attachment_strip(
+    attachments: &[crate::app::attachment::Attachment],
+    pal: &'static palette::Palette,
+    viewport: Size<Pixels>,
+    this: gpui::WeakEntity<GPUIAgentTerminal>,
+) -> Option<AnyElement> {
+    if attachments.is_empty() {
+        return None;
+    }
+    let avail_w = (f32::from(viewport.width) - 16.0).max(1.0);
+    let mut strip = div()
+        .id("gpui-attachments")
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .test_support();
+    for (idx, att) in attachments.iter().enumerate() {
+        let item = match attachment_render(att.fingerprint(), &att.bytes, &att.mime) {
+            Ok(render) => {
+                let size = render.size(0);
+                let (w, h) = thumbnail_display_size(
+                    size.width.0 as f32,
+                    size.height.0 as f32,
+                    avail_w,
+                );
+                let click_this = this.clone();
+                let id = att.id;
+                div()
+                    .id(format!("attachment-thumb-{id}"))
+                    .relative()
+                    .w(px(w))
+                    .h(px(h))
+                    .border_1()
+                    .border_color(pal.input_border)
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .child(img(render).size_full())
+                    .child(attachment_delete_button(id, this.clone()))
+                    .on_click(move |_, _, cx| {
+                        if let Some(entity) = click_this.upgrade() {
+                            entity.update(cx, |term, cx| {
+                                term.attachment_preview = Some(id);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .test_support()
+                    .into_any_element()
+            }
+            Err(_) => {
+                let dims = att.dimensions_label().unwrap_or_else(|| "-".to_string());
+                let text = format!("[{}] {} {}", idx + 1, att.ext_label(), dims);
+                div()
+                    .id(format!("attachment-thumb-{}", att.id))
+                    .relative()
+                    .h(px(ATTACHMENT_THUMB_HEIGHT))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .border_1()
+                    .border_color(pal.input_border)
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(to_hsla(Color::Gray))
+                            .child(text.clone())
+                            .test_text(text),
+                    )
+                    .child(attachment_delete_button(att.id, this.clone()))
+                    .test_support()
+                    .into_any_element()
+            }
+        };
+        strip = strip.child(item);
+    }
+    Some(strip.into_any_element())
+}
+
+/// 附件预览覆盖层（全窗口遮罩 + 居中 90% 等比原图；点击任意处关闭）。
+///
+/// 功能: 整窗绝对定位半透明遮罩 + `occlude()`（吞掉下层交互）；成功解码则
+///       居中显示等比缩放原图，失败则显示文字信息与关闭提示；点击任意处关闭；
+/// 输入: att — 预览附件；index — 当前显示序号（1-based）；viewport — 窗口尺寸；
+///       this — 组件弱引用；
+/// 输出: 覆盖层元素（挂在根最后，盖住下层所有内容）
+fn attachment_preview_layer(
+    att: &crate::app::attachment::Attachment,
+    index: usize,
+    viewport: Size<Pixels>,
+    this: gpui::WeakEntity<GPUIAgentTerminal>,
+) -> AnyElement {
+    let vw = f32::from(viewport.width);
+    let vh = f32::from(viewport.height);
+    let content: AnyElement =
+        match attachment_render(att.fingerprint(), &att.bytes, &att.mime) {
+            Ok(render) => {
+                let size = render.size(0);
+                let (w, h) = preview_display_size(
+                    size.width.0 as f32,
+                    size.height.0 as f32,
+                    vw,
+                    vh,
+                );
+                div()
+                    .id("attachment-preview-image")
+                    .w(px(w))
+                    .h(px(h))
+                    .child(img(render).size_full())
+                    .test_support()
+                    .into_any_element()
+            }
+            Err(_) => {
+                let text = format!(
+                    "附件 [{}] {} {} {}（点击或 Esc 关闭）",
+                    index,
+                    att.ext_label(),
+                    att.dimensions_label().unwrap_or_else(|| "-".to_string()),
+                    att.size_label()
+                );
+                div()
+                    .id("attachment-preview-fallback")
+                    .px_4()
+                    .py_3()
+                    .text_sm()
+                    .text_color(to_hsla(Color::White))
+                    .child(text.clone())
+                    .test_text(text)
+                    .into_any_element()
+            }
+        };
+    let click_this = this;
+    div()
+        .id("attachment-preview")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(Hsla { h: 0.0, s: 0.0, l: 0.0, a: 0.7 })
+        .child(content)
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            if let Some(entity) = click_this.upgrade() {
+                entity.update(cx, |term, cx| {
+                    term.attachment_preview = None;
+                    cx.notify();
+                });
+            }
+        })
+        .test_support()
+        .into_any_element()
+}
+
 /// 工具卡面板底三态 → 按 mode 取表（task1.3 纯逻辑，无 TTY 可测）。
 ///
 /// 输入: status — 执行状态；is_error — 失败标记（仅 Ended 生效）；
@@ -3162,6 +3804,17 @@ fn tool_card(
     let preview = pctx.map.get(id);
     let model =
         tool_card_model_ctx(name, args_json, tool, expanded, &TuiTheme::default(), preview);
+    // 结果体过滤：GPUI 自己画图，占位行角色段从 body 剔除（design D3）；
+    // 解码失败的图在图片元素列里按序回退成同文本的占位行。
+    let body_rows: Vec<Vec<Seg>> = model
+        .body
+        .iter()
+        .filter(|row| !row.iter().all(|s| s.role == SegRole::ImagePlaceholder))
+        .cloned()
+        .collect();
+    let result_images = crate::app::tools::effective_result(tool)
+        .map(crate::app::image::result_images)
+        .unwrap_or_default();
     let panel = if matches!(preview, Some(crate::app::EditPreviewState::Error(_))) {
         pal.card_bg_err
     } else {
@@ -3213,7 +3866,7 @@ fn tool_card(
     // Collapsible 挂载（open=生效态：不打开即不挂载、不占位，design D2）。
     card = card.when(!expanded, |c| {
         let mut c = c.child(segs_col(
-            &model.body,
+            &body_rows,
             pal,
             panel,
             &format!("row-{index}-{bi}-body"),
@@ -3231,12 +3884,22 @@ fn tool_card(
         c
     });
     card = card.child(Collapsible::new().open(expanded).content(segs_col(
-        &model.body,
+        &body_rows,
         pal,
         panel,
         &format!("row-{index}-{bi}-body"),
         row_document_order(index, bi, 1),
     )));
+    // 结果图片块：文本正文之后按出现序输出（折叠态也附加在正文之后）。
+    if !result_images.is_empty() {
+        card = card.child(tool_card_images(
+            &result_images,
+            pal,
+            panel,
+            &format!("tool-img-{index}-{bi}"),
+            row_document_order(index, bi, 1 + model.body.len()),
+        ));
+    }
     // 受保护尾部（exit 状态行/截断警告）恒显。
     for (ti, row) in model.tail.iter().enumerate() {
         card = card.child(segs_row(
@@ -3650,6 +4313,8 @@ fn seg_visual(role: SegRole, pal: &'static palette::Palette) -> (Hsla, FontWeigh
         SegRole::Fg(c) => (fg_on_card(c, pal), regular, normal),
         // 反视频变更词：基础色=行色，segs_row 再与行底对调（design D4）。
         SegRole::InverseFg(c) => (to_hsla(c), regular, normal),
+        // 图片块占位行（TUI 同款的暗灰；GPUI 出图时该角色行被过滤）。
+        SegRole::ImagePlaceholder => (pal.card_dim.into(), regular, normal),
         // —— 消息区 ——
         SegRole::NoticeError => (pal.notice_error.into(), bold, normal),
         SegRole::NoticeRetry => (pal.notice_retry.into(), regular, normal),
@@ -3751,11 +4416,13 @@ mod tests {
     //! 显式导入、不用 glob —— 避免 `gpui_kit::*` 把 `#[test]` 宏遮蔽掉
     //! （宿主仓 terminal/mod.rs 同款教训：遮蔽后宏生成的 `#[test]` 递归展开）。
     use super::{
-        Color, Event, GPUIAgentTerminal, INPUT_WAIT_PLACEHOLDER, Keystroke, MERMAID_MAX_RASTER_PIXELS,
-        MERMAID_MAX_RASTER_SIDE, MERMAID_RENDER, MermaidTheme, Modifiers, Route, ScrollDelta, SinkMode,
-        TerminalState, UiEvent, drain_pending, grid_metrics, grid_size, mermaid_raster,
-        mermaid_raster_scale, point, quantize_mermaid_width, route_keystroke,
-        wait_box_from_recovered,
+        ATTACHMENT_RENDER, Arc, AttachmentRenderState, Color, Event, GPUIAgentTerminal,
+        INPUT_WAIT_PLACEHOLDER, Keystroke, MERMAID_MAX_RASTER_PIXELS, MERMAID_MAX_RASTER_SIDE,
+        MERMAID_RENDER, MermaidTheme, Modifiers, Route, ScrollDelta, SinkMode, TOOL_IMAGE_RENDER,
+        TerminalState, ToolImageRenderState, UiEvent, drain_pending, grid_metrics, grid_size,
+        mermaid_raster, mermaid_raster_scale, point, preview_display_size,
+        prune_tool_image_cache, quantize_mermaid_width, route_keystroke, thumbnail_display_size,
+        tool_image_render, wait_box_from_recovered,
     };
     use crate::gpui_agent::actor::RpcSession;
     use crate::rpc::ClientEvent;
@@ -12523,5 +13190,599 @@ mod tests {
             0,
             "折叠后 mermaid 缓存应回收"
         );
+    }
+
+    /// 测试用最小 base64 编码器（工具图片缓存用例）。
+    /// 输入: bytes — 原字节；输出: 标准 base64 文本（带 padding）
+    fn test_b64(bytes: &[u8]) -> String {
+        const A: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut s = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            s.push(A[(b[0] >> 2) as usize] as char);
+            s.push(A[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
+            s.push(if chunk.len() > 1 {
+                A[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            s.push(if chunk.len() > 2 {
+                A[(b[2] & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        s
+    }
+
+    /// 测试用最小 PNG 字节（w×h 纯红）。
+    /// 输入: w/h — 尺寸；输出: PNG 字节
+    fn test_png(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba([255, 0, 0, 255]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .expect("encode png");
+        out.into_inner()
+    }
+
+    /// task 3.3：同指纹命中缓存（只解码一次且同 `Arc`）；坏图只失败一次。
+    #[test]
+    fn tool_image_cache_decodes_once_and_caches_failures() {
+        TOOL_IMAGE_RENDER.with(|c| *c.borrow_mut() = ToolImageRenderState::default());
+        let data = test_b64(&test_png(4, 2));
+        let fp = 0xABCD_0001u64;
+        let a = tool_image_render(fp, &data, "image/png").expect("首次应解码成功");
+        let b = tool_image_render(fp, &data, "image/png").expect("二次应命中缓存");
+        assert!(Arc::ptr_eq(&a, &b), "同指纹应命中同一纹理");
+        TOOL_IMAGE_RENDER.with(|c| {
+            let s = c.borrow();
+            assert_eq!(s.rendered, 1, "多帧重绘只解码一次");
+            assert_eq!(s.images.len(), 1);
+        });
+        let bad_fp = 0xABCD_0002u64;
+        assert!(tool_image_render(bad_fp, "!!!!", "image/png").is_err());
+        assert!(tool_image_render(bad_fp, "!!!!", "image/png").is_err());
+        TOOL_IMAGE_RENDER.with(|c| {
+            let s = c.borrow();
+            assert_eq!(s.fallbacks, 1, "坏图只失败一次（失败也缓存）");
+            assert_eq!(s.rendered, 1);
+        });
+    }
+
+    /// task 3.3：prune 按 live 集合裁剪、幂等、清空后归零。
+    #[test]
+    fn tool_image_cache_prunes_by_live_set_idempotently() {
+        TOOL_IMAGE_RENDER.with(|c| *c.borrow_mut() = ToolImageRenderState::default());
+        let data = test_b64(&test_png(2, 2));
+        let (fp1, fp2) = (101u64, 202u64);
+        tool_image_render(fp1, &data, "image/png").unwrap();
+        tool_image_render(fp2, &data, "image/png").unwrap();
+        prune_tool_image_cache([fp1, fp2].into_iter());
+        assert_eq!(
+            TOOL_IMAGE_RENDER.with(|c| c.borrow().images.len()),
+            2,
+            "都 live 不驱"
+        );
+        prune_tool_image_cache([fp1, fp2].into_iter());
+        assert_eq!(
+            TOOL_IMAGE_RENDER.with(|c| c.borrow().images.len()),
+            2,
+            "重复对账幂等"
+        );
+        prune_tool_image_cache([fp1].into_iter());
+        TOOL_IMAGE_RENDER.with(|c| {
+            let s = c.borrow();
+            assert_eq!(s.images.len(), 1, "不再 live 的应释放");
+            assert!(s.images.contains_key(&fp1));
+            assert!(!s.images.contains_key(&fp2));
+        });
+        prune_tool_image_cache(std::iter::empty());
+        assert_eq!(TOOL_IMAGE_RENDER.with(|c| c.borrow().images.len()), 0);
+    }
+
+    /// 构造合法 PNG 字节的 base64（工具结果图片用例）。
+    /// 输入: w/h — 尺寸；输出: 标准 base64 文本
+    fn tool_png_b64(w: u32, h: u32) -> String {
+        test_b64(&test_png(w, h))
+    }
+
+    /// 构造含一个工具调用 + 结果（content 数组）的 messages 快照。
+    /// 输入: id — toolCallId；content — toolResult.content；
+    /// 输出: `restore_messages` 可直接消费的 JSON
+    fn tool_image_snapshot(id: &str, content: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"messages": [
+            {"role": "assistant", "content": [
+                {"type": "toolCall", "id": id, "name": "read", "arguments": {"path": "a.png"}}
+            ]},
+            {"role": "toolResult", "toolCallId": id, "content": content, "isError": false}
+        ]})
+    }
+
+    /// task 4.1：工具卡 png 出图（无占位文本、多帧不重复解码、宽度受
+    /// min(480, 原宽) 与宽高比约束）；task 4.2：条目移除后缓存回收。
+    #[gpui_kit::test]
+    fn tool_card_image_renders_and_cache_is_pruned(cx: &mut TestAppContext) {
+        let path = write_stub("tool-image-render");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (handle, term) = open_from_parts(cx, &session);
+        TOOL_IMAGE_RENDER.with(|c| *c.borrow_mut() = ToolImageRenderState::default());
+        // 1000x500（宽高比 2）→ 显示宽受 480px 上限约束；文本在图片之前
+        let snapshot = tool_image_snapshot(
+            "img1",
+            serde_json::json!([
+                {"type": "text", "text": "图片已读取"},
+                {"type": "image", "mimeType": "image/png", "data": tool_png_b64(1000, 500)}
+            ]),
+        );
+        cx.update(|cx| term.update(cx, |term, cx| term.restore_messages(&snapshot, cx)));
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        let (rendered, fallbacks) = TOOL_IMAGE_RENDER.with(|c| {
+            let s = c.borrow();
+            (s.rendered, s.fallbacks)
+        });
+        assert_eq!((rendered, fallbacks), (1, 0), "合法图应走解码出图路径");
+        let msg = msg_texts(cx, handle);
+        assert!(msg.contains("图片已读取"), "文本仍在场: {msg:?}");
+        assert!(!msg.contains("[Image:"), "出图时占位行被过滤: {msg:?}");
+        let snap = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::find(window, &[], &ElementId::from("tool-img-0-0-0"))
+            })
+            .expect("find")
+            .expect("应存在图片元素 tool-img-0-0-0");
+        let b = snap.bounds();
+        let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+        assert!(h > 0.0 && w > 0.0, "图片元素应有尺寸: {w}x{h}");
+        assert!(w <= 480.5, "显示宽应 ≤480px: {w}");
+        assert!((w / h - 2.0).abs() < 0.05, "宽高比应保持 2: {w}x{h}");
+
+        // 多帧重绘（流式推进/普通重绘）不重复解码
+        render_frame(cx, handle);
+        render_frame(cx, handle);
+        assert_eq!(
+            TOOL_IMAGE_RENDER.with(|c| c.borrow().rendered),
+            1,
+            "同指纹多帧只解码一次"
+        );
+
+        // 条目移除（切会话/清空快照）→ 下次渲染对账释放缓存
+        let empty = serde_json::json!({"messages": []});
+        cx.update(|cx| term.update(cx, |term, cx| term.restore_messages(&empty, cx)));
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        assert_eq!(
+            TOOL_IMAGE_RENDER.with(|c| c.borrow().images.len()),
+            0,
+            "条目删除后缓存应回收"
+        );
+    }
+
+    /// task 4.1：多图按序显示 + 坏图只回退该张占位文本、不影响其它图。
+    #[gpui_kit::test]
+    fn tool_card_images_keep_order_and_fallback_per_block(cx: &mut TestAppContext) {
+        let path = write_stub("tool-image-fallback");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (handle, term) = open_from_parts(cx, &session);
+        TOOL_IMAGE_RENDER.with(|c| *c.borrow_mut() = ToolImageRenderState::default());
+        let snapshot = tool_image_snapshot(
+            "img2",
+            serde_json::json!([
+                {"type": "image", "mimeType": "image/png", "data": "!!!!"},
+                {"type": "image", "mimeType": "image/png", "data": tool_png_b64(4, 2)},
+                {"type": "image", "mimeType": "image/png", "data": tool_png_b64(8, 4)}
+            ]),
+        );
+        cx.update(|cx| term.update(cx, |term, cx| term.restore_messages(&snapshot, cx)));
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        let (rendered, fallbacks) = TOOL_IMAGE_RENDER.with(|c| {
+            let s = c.borrow();
+            (s.rendered, s.fallbacks)
+        });
+        assert_eq!(rendered, 2, "两张合法图各解码一次");
+        assert_eq!(fallbacks, 1, "坏图只失败一次");
+        let msg = msg_texts(cx, handle);
+        assert!(msg.contains("[Image: image/png]"), "坏图回退占位文本: {msg:?}");
+        assert_eq!(
+            msg.matches("[Image:").count(),
+            1,
+            "只有坏图出占位行: {msg:?}"
+        );
+        let bounds: Vec<(f32, f32)> = cx
+            .update_window(handle, |_, window, _| {
+                ["tool-img-0-0-1", "tool-img-0-0-2"]
+                    .iter()
+                    .filter_map(|id| {
+                        gpui_kit::base::test_support::find(window, &[], &ElementId::from(*id))
+                            .map(|s| {
+                                let b = s.bounds();
+                                (f32::from(b.origin.y), f32::from(b.size.width))
+                            })
+                    })
+                    .collect()
+            })
+            .expect("bounds");
+        assert_eq!(bounds.len(), 2, "两张合法图都应渲染为图片元素");
+        assert!(bounds[0].0 < bounds[1].0, "按出现序自上而下: {bounds:?}");
+        // 4x2 原图宽 4px（小图不放大）、8x4 原图宽 8px
+        assert!(bounds[0].1 <= 4.5, "小图不放大（≤原宽）: {}", bounds[0].1);
+        assert!(bounds[1].1 <= 8.5, "小图不放大（≤原宽）: {}", bounds[1].1);
+    }
+
+    // ── 输入附件（add-image-attachments-and-preview D8/D9/4.1-4.4） ──
+
+    /// 测试用剪贴板图片（PNG 字节 + 扩展名）。
+    ///
+    /// 输入: w/h — 尺寸；输出: ClipboardImage
+    fn clip_png_for_test(w: u32, h: u32) -> crate::app::clipboard::ClipboardImage {
+        crate::app::clipboard::ClipboardImage { bytes: test_png(w, h), ext: "png" }
+    }
+
+    /// 测试注入一张剪贴板图片并触发 ctrl+v 粘贴。
+    ///
+    /// 输入: cx/handle/term — 测试上下文、窗口与组件；image — 剪贴板图片；
+    /// 输出: 无返回；副作用为粘贴并渲染一帧
+    fn paste_image_via_key(
+        cx: &mut TestAppContext,
+        handle: gpui_kit::AnyWindowHandle,
+        term: &gpui_kit::Entity<GPUIAgentTerminal>,
+        image: crate::app::clipboard::ClipboardImage,
+    ) {
+        cx.update(|cx| term.update(cx, |t, _| t.test_clipboard_image = Some(image)));
+        cx.update_window(handle, |_, window, cx| window.press("ctrl-v", cx))
+            .expect("ctrl-v");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+    }
+
+    /// 4.1/4.2：ctrl+v 图片 → 缩略图（高 48px、4:3）不插入文本；
+    /// 点 ✕ 删除且不触发预览；缓存解码一次、删除后回收；ctrl+c 同源清空。
+    #[gpui_kit::test]
+    fn attachment_paste_image_shows_thumbnail_and_deletes_without_preview(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, term) = open_focused(cx, "att-paste");
+        ATTACHMENT_RENDER.with(|c| *c.borrow_mut() = AttachmentRenderState::default());
+        paste_image_via_key(cx, handle, &term, clip_png_for_test(800, 600));
+
+        let (len, id, text) = cx.update(|cx| {
+            let t = term.read(cx);
+            let atts = t.state.app.attachments();
+            (
+                atts.len(),
+                atts.first().map(|a| a.id).unwrap_or(0),
+                t.textarea.read(cx).value().to_string(),
+            )
+        });
+        assert_eq!(len, 1, "图片应进附件表");
+        assert_eq!(text, "", "图片不得插入文本/路径");
+        let bounds = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::find(
+                    window,
+                    &[],
+                    &ElementId::from(format!("attachment-thumb-{id}")),
+                )
+                .map(|s| {
+                    let b = s.bounds();
+                    (f32::from(b.size.width), f32::from(b.size.height))
+                })
+            })
+            .expect("find")
+            .expect("应存在缩略图元素");
+        let (w, h) = bounds;
+        assert!((h - 48.0).abs() < 1.0, "缩略图高 48px: {w}x{h}");
+        assert!((w / h - 4.0 / 3.0).abs() < 0.1, "宽高比约 4:3: {w}x{h}");
+        assert_eq!(
+            ATTACHMENT_RENDER.with(|c| c.borrow().rendered),
+            1,
+            "缩略图解码一次"
+        );
+
+        // 点 ✕ → 删除且不触发预览
+        cx.update_window(handle, |_, window, cx| {
+            window.click(format!("attachment-del-{id}"), cx)
+        })
+        .expect("click del");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        cx.update(|cx| {
+            let t = term.read(cx);
+            assert!(t.state.app.attachments().is_empty(), "✕ 删除对应附件");
+            assert!(t.attachment_preview.is_none(), "点 ✕ 不得触发预览");
+        });
+        assert_eq!(
+            ATTACHMENT_RENDER.with(|c| c.borrow().images.len()),
+            0,
+            "删除后缓存回收"
+        );
+
+        // ctrl+c 单击：文本与附件一并清空（共享同源）
+        paste_image_via_key(cx, handle, &term, clip_png_for_test(20, 10));
+        cx.update(|cx| term.update(cx, |t, _| t.state.app.editor.replace("draft")));
+        cx.update_window(handle, |_, window, cx| window.press("ctrl-c", cx))
+            .expect("ctrl-c");
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let t = term.read(cx);
+            assert!(t.state.app.attachments().is_empty(), "ctrl+c 清空附件");
+            assert!(t.state.app.editor.is_empty(), "ctrl+c 清空文本");
+        });
+    }
+
+    /// 4.1：文本粘贴不回归——ctrl+v 走共享链插入光标处；既有 Paste 动作同链。
+    #[gpui_kit::test]
+    fn gpui_ctrl_v_text_paste_via_shared_chain(cx: &mut TestAppContext) {
+        let (handle, term) = open_focused(cx, "att-text");
+        cx.update(|cx| {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("via ctrl-v".into()))
+        });
+        cx.update_window(handle, |_, window, cx| window.press("ctrl-v", cx))
+            .expect("ctrl-v");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        let (ta, editor) = cx.update(|cx| {
+            let t = term.read(cx);
+            (
+                t.textarea.read(cx).value().to_string(),
+                t.state.app.editor.text(),
+            )
+        });
+        assert_eq!(ta, "via ctrl-v", "Textarea 应插入文本");
+        assert_eq!(editor, "via ctrl-v", "共享 editor 镜像一致");
+        assert!(cx.update(|cx| term.read(cx).state.app.attachments().is_empty()));
+    }
+
+    /// 4.3：点缩略图开预览（≤ 窗口 90%、等比、居中）；预览打开时键鼠被吞；
+    /// 点任意处或 Esc 关闭；附件被移除时自动关闭。
+    #[gpui_kit::test]
+    fn attachment_thumbnail_opens_preview_and_closes_by_click_or_escape(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, term) = open_focused(cx, "att-preview");
+        ATTACHMENT_RENDER.with(|c| *c.borrow_mut() = AttachmentRenderState::default());
+        paste_image_via_key(cx, handle, &term, clip_png_for_test(1600, 800));
+        let id = cx.update(|cx| term.read(cx).state.app.attachments()[0].id);
+
+        // 点缩略图本体 → 覆盖层打开
+        cx.update_window(handle, |_, window, cx| {
+            window.click(format!("attachment-thumb-{id}"), cx)
+        })
+        .expect("click thumb");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        assert_eq!(
+            cx.update(|cx| term.read(cx).attachment_preview),
+            Some(id),
+            "点本体打开预览"
+        );
+        let b = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::find(
+                    window,
+                    &[],
+                    &ElementId::from("attachment-preview-image"),
+                )
+                .map(|s| {
+                    let b = s.bounds();
+                    (f32::from(b.size.width), f32::from(b.size.height))
+                })
+            })
+            .expect("find")
+            .expect("预览图元素");
+        // 窗口 800x600 → 90% = 720x540；1600x800（2:1）应缩到宽 720、高 360
+        assert!(b.0 <= 720.5 && b.1 <= 540.5, "不超窗口 90%: {b:?}");
+        assert!((b.0 / b.1 - 2.0).abs() < 0.05, "等比 2:1: {b:?}");
+        assert!(b.0 >= 719.0, "大图应贴宽度上限: {b:?}");
+        assert_eq!(
+            ATTACHMENT_RENDER.with(|c| c.borrow().rendered),
+            1,
+            "预览与缩略图共用一次解码"
+        );
+
+        // 覆盖层打开时打字被吞（不落输入框、不触发共享语义键）
+        cx.update_window(handle, |_, window, cx| window.press("a", cx))
+            .expect("press a");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| term.read(cx).textarea.read(cx).value().to_string()),
+            "",
+            "预览打开时键入被吞"
+        );
+
+        // 点任意处（覆盖层）→ 关闭，文本与附件不变
+        cx.update_window(handle, |_, window, cx| window.click("attachment-preview", cx))
+            .expect("click preview");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        cx.update(|cx| {
+            let t = term.read(cx);
+            assert!(t.attachment_preview.is_none(), "点击关闭预览");
+            assert_eq!(t.state.app.attachments().len(), 1, "附件保持");
+        });
+
+        // 再次打开 → Esc 关闭
+        cx.update_window(handle, |_, window, cx| {
+            window.click(format!("attachment-thumb-{id}"), cx)
+        })
+        .expect("reopen");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        assert!(cx.update(|cx| term.read(cx).attachment_preview.is_some()));
+        cx.update_window(handle, |_, window, cx| window.press("escape", cx))
+            .expect("escape");
+        cx.run_until_parked();
+        assert!(
+            cx.update(|cx| term.read(cx).attachment_preview.is_none()),
+            "Esc 关闭预览"
+        );
+
+        // 自动关闭：预览打开时附件被移除 → 渲染归一化后预览置 None
+        cx.update_window(handle, |_, window, cx| {
+            window.click(format!("attachment-thumb-{id}"), cx)
+        })
+        .expect("reopen 2");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        cx.update(|cx| term.update(cx, |t, _| { t.state.app.remove_attachment(id); }));
+        render_frame(cx, handle);
+        assert!(
+            cx.update(|cx| term.read(cx).attachment_preview.is_none()),
+            "附件删除后预览自动关闭"
+        );
+        let preview_el = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::find(
+                    window,
+                    &[],
+                    &ElementId::from("attachment-preview"),
+                )
+                .is_some()
+            })
+            .expect("find");
+        assert!(!preview_el, "预览元素不再存在");
+    }
+
+    /// 4.2：坏图回退文字占位（序号 + mime），不 panic、不影响其它缩略图。
+    #[gpui_kit::test]
+    fn attachment_bad_image_falls_back_to_text_placeholder(cx: &mut TestAppContext) {
+        let (handle, term) = open_focused(cx, "att-bad");
+        ATTACHMENT_RENDER.with(|c| *c.borrow_mut() = AttachmentRenderState::default());
+        paste_image_via_key(
+            cx,
+            handle,
+            &term,
+            crate::app::clipboard::ClipboardImage { bytes: b"notpng".to_vec(), ext: "png" },
+        );
+        let id = cx.update(|cx| term.read(cx).state.app.attachments()[0].id);
+        let texts = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+            })
+            .expect("texts");
+        let joined: String = texts
+            .iter()
+            .filter(|t| t.path().contains(&ElementId::Name("gpui-attachments".into())))
+            .map(|t| t.text().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("[1] png -"), "坏图回退文字占位: {joined:?}");
+        assert_eq!(
+            ATTACHMENT_RENDER.with(|c| c.borrow().fallbacks),
+            1,
+            "坏图只失败一次"
+        );
+        assert!(cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::find(
+                    window,
+                    &[],
+                    &ElementId::from(format!("attachment-thumb-{id}")),
+                )
+                .is_some()
+            })
+            .expect("find"));
+        // 预览覆盖层对坏图显示文字信息与关闭提示（不 panic）
+        cx.update(|cx| term.update(cx, |t, _| { t.attachment_preview = Some(id); }));
+        render_frame(cx, handle);
+        let preview_texts = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::texts(window)
+            })
+            .expect("texts");
+        let joined2: String = preview_texts
+            .iter()
+            .filter(|t| t.path().contains(&ElementId::Name("attachment-preview".into())))
+            .map(|t| t.text().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined2.contains("点击或 Esc 关闭"), "坏图预览文字: {joined2:?}");
+        assert!(joined2.contains("[1] png -"), "含序号/mime: {joined2:?}");
+    }
+
+    /// 4.4：空 Textarea + 有附件 → Backspace 删最后一张并吞键；
+    /// 非空时 Backspace 照常交内建编辑器（附件不变）。
+    #[gpui_kit::test]
+    fn gpui_backspace_on_empty_removes_last_attachment(cx: &mut TestAppContext) {
+        let (handle, term) = open_focused(cx, "att-bs");
+        paste_image_via_key(cx, handle, &term, clip_png_for_test(10, 10));
+        paste_image_via_key(cx, handle, &term, clip_png_for_test(20, 20));
+        assert_eq!(cx.update(|cx| term.read(cx).state.app.attachments().len()), 2);
+        let last_id = cx.update(|cx| term.read(cx).state.app.attachments()[1].id);
+
+        cx.update_window(handle, |_, window, cx| window.press("backspace", cx))
+            .expect("backspace");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        cx.update(|cx| {
+            let t = term.read(cx);
+            assert_eq!(t.state.app.attachments().len(), 1, "删最后一张");
+            assert_ne!(t.state.app.attachments()[0].id, last_id);
+            assert!(t.textarea.read(cx).value().is_empty(), "输入保持为空");
+        });
+
+        // 非空输入：Backspace 删字符，附件不动
+        cx.update_window(handle, |_, window, cx| window.input("ab", cx))
+            .expect("input");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.press("backspace", cx))
+            .expect("backspace2");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        cx.update(|cx| {
+            let t = term.read(cx);
+            assert_eq!(t.textarea.read(cx).value().to_string(), "a", "内建编辑器删字符");
+            assert_eq!(t.state.app.attachments().len(), 1, "附件不变");
+        });
+    }
+
+    /// 3.1/D10：GPUI 宿主组件附件上限 setter——默认 4、设 8 生效、
+    /// 0/100 夹取为 1/16、下调不裁剪已有附件。
+    #[gpui_kit::test]
+    fn gpui_set_attachments_max_applies_and_clamps(cx: &mut TestAppContext) {
+        let (handle, term) = open_focused(cx, "att-max");
+        assert_eq!(cx.update(|cx| term.read(cx).state.app.attachments_max()), 4);
+        cx.update(|cx| term.update(cx, |t, cx| t.set_attachments_max(8, cx)));
+        assert_eq!(cx.update(|cx| term.read(cx).state.app.attachments_max()), 8);
+        cx.update(|cx| term.update(cx, |t, cx| t.set_attachments_max(0, cx)));
+        assert_eq!(cx.update(|cx| term.read(cx).state.app.attachments_max()), 1);
+        cx.update(|cx| term.update(cx, |t, cx| t.set_attachments_max(100, cx)));
+        assert_eq!(cx.update(|cx| term.read(cx).state.app.attachments_max()), 16);
+
+        // 下调不裁剪：两张已有附件 → 上限调到 1 → 两张仍在，新增被拒
+        paste_image_via_key(cx, handle, &term, clip_png_for_test(10, 10));
+        paste_image_via_key(cx, handle, &term, clip_png_for_test(20, 20));
+        cx.update(|cx| term.update(cx, |t, cx| t.set_attachments_max(1, cx)));
+        assert_eq!(cx.update(|cx| term.read(cx).state.app.attachments().len()), 2);
+        paste_image_via_key(cx, handle, &term, clip_png_for_test(30, 30));
+        cx.update(|cx| {
+            let t = term.read(cx);
+            assert_eq!(t.state.app.attachments().len(), 2, "超限（下调后）不新增");
+            assert!(t.state.app.notice.as_ref().is_some_and(|(n, c)| n.contains('1') && *c == Color::Yellow));
+        });
+    }
+
+    /// 4.2/D8：缩略图尺寸纯函数边界（高 48、可用宽约束、非法尺寸回退）。
+    #[test]
+    fn attachment_thumbnail_and_preview_dimension_pure_logic() {
+        assert_eq!(thumbnail_display_size(400.0, 300.0, 800.0), (64.0, 48.0));
+        let (w, h) = thumbnail_display_size(4000.0, 1000.0, 100.0);
+        assert!((w - 100.0).abs() < 0.01, "受可用宽约束: {w}");
+        assert!((w / h - 4.0).abs() < 0.01, "等比: {w}x{h}");
+        assert_eq!(thumbnail_display_size(0.0, 0.0, 800.0), (48.0, 48.0));
+
+        let (pw, ph) = preview_display_size(1600.0, 800.0, 800.0, 600.0);
+        assert!(pw <= 720.0 + 0.01 && ph <= 540.0 + 0.01);
+        assert!((pw / ph - 2.0).abs() < 0.01);
+        // 小图不放大
+        let (sw, sh) = preview_display_size(100.0, 50.0, 800.0, 600.0);
+        assert_eq!((sw, sh), (100.0, 50.0));
     }
 }

@@ -38,10 +38,19 @@ merman = { version = "=0.12.5", optional = true, default-features = false, featu
 # tokio 仅随 gpui-support 启用：kameo actor 运行时 + #[tokio::test] 测试基座
 # （kameo 0.22 本身就构建在 tokio 上，非新增传输面）
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"], optional = true }
+# 工具结果图片解码（change add-image-placeholder-and-gpui-rendering，design D4）：
+# 只随 gpui-support 启用；image 0.25 已在 gpui-pre 依赖树内（同版本、特性已开），
+# 不新增 Cargo.lock 包；默认构建零新依赖。
+image = { version = "0.25", optional = true, default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+] }
 
 [features]
 # 默认关闭：不开此特性时不编译 gpui_agent 模块树、不链接 gpui-kit/kameo/tokio
-gpui-support = ["dep:gpui-kit", "dep:tokio", "dep:kameo", "dep:merman"]
+gpui-support = ["dep:gpui-kit", "dep:tokio", "dep:kameo", "dep:merman", "dep:image"]
 
 [dev-dependencies]
 # 仅测试用：围栏解析用例自己把 markdown 源文本解析成 mdast 节点

@@ -1477,7 +1477,9 @@ fn extract_user_text(message: &Value) -> Option<String> {
     for item in arr {
         match item.get("type").and_then(|t| t.as_str()) {
             Some("text") => {
-                if let Some(t) = item.get("text").and_then(|t| t.as_str()) {
+                if let Some(t) = item.get("text").and_then(|t| t.as_str())
+                    && !t.is_empty()
+                {
                     parts.push(t.to_string());
                 }
             }
@@ -2550,5 +2552,32 @@ mod tests {
         assert!(m.partial.is_none(), "晚到 update 不得污染终态");
         assert_eq!(m.status, ToolStatus::Ended, "状态保持终态");
         assert_eq!(m.result.unwrap()["content"][0]["text"], "final", "result 不被覆盖");
+    }
+
+    /// 1.4：空 text 块不产生前导换行（纯图片消息只显 `[image]`）；
+    /// 多图与图文混排按原顺序以换行拼接。
+    #[test]
+    fn extract_user_text_skips_empty_text_block() {
+        let img_only = json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": ""},
+                {"type": "image", "data": "AAAA", "mimeType": "image/png"}
+            ]
+        });
+        assert_eq!(extract_user_text(&img_only).as_deref(), Some("[image]"));
+
+        let mixed = json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "看这两张"},
+                {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+                {"type": "image", "data": "BBBB", "mimeType": "image/png"}
+            ]
+        });
+        assert_eq!(
+            extract_user_text(&mixed).as_deref(),
+            Some("看这两张\n[image]\n[image]")
+        );
     }
 }

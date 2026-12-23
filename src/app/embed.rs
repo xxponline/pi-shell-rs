@@ -57,6 +57,9 @@ pub struct EmbedConfig {
     /// 参数（保住既有 argv）。语义注意：pi 的 `--approve` 比「信任当前项目」更宽
     /// ——压过 `trust.json` 已存的 `false`、对本次进程所有 cwd 生效，且**不写盘**。
     pub approve: bool,
+    /// 附件数量上限覆盖（add-image-attachments-and-preview D10）：
+    /// `None` = 默认 4；`Some(n)` 统一夹取到 1..=16。不写入 `settings.json`。
+    pub attachments_max: Option<usize>,
     /// 整帧取格观测句柄（`render-oracle` D7）：`Some` 时绘制链路挂
     /// [`crate::app::render_oracle::FrameCapture`]，观测方随时可取
     /// 「当前完整屏幕」（逐格字符与样式）。`None` = 不叠帧（纯透传）。
@@ -135,6 +138,10 @@ impl EmbeddedApp {
         // 启动配色注入（design D5）：None = 默认；首帧起即用注入值。
         if let Some(theme) = config.theme {
             app.set_theme(theme);
+        }
+        // 附件上限启动覆盖（D10）：None = 代码内默认 4（1..=16 夹取）。
+        if let Some(max) = config.attachments_max {
+            app.set_attachments_max(max);
         }
         // 会话句柄：有桥则复用桥的（桥据此写伴生等待文件），无桥则自建
         //（仅查询用）；App 在探活与切会话时同步路径，宿主与桥读同一份真相。
@@ -252,6 +259,14 @@ impl EmbeddedApp {
     /// 输出: 无返回值；副作用为事件入队（异步应用，下一帧生效）
     pub fn set_theme(&self, theme: crate::app::theme::TuiTheme) {
         let _ = self.keys.send(UiEvent::Theme(theme));
+    }
+
+    /// 运行时设置附件数量上限（嵌入方覆盖入口，D10）。
+    ///
+    /// 输入: n — 期望上限（统一夹取到 1..=16；下调不裁剪已有附件）；
+    /// 输出: 无返回值；副作用为事件入队（异步应用，下一帧生效）
+    pub fn set_attachments_max(&self, n: usize) {
+        let _ = self.keys.send(UiEvent::AttachmentsMax(n));
     }
 
     /// 宿主 pane 尺寸变化：写入共享槽并请求重绘（autoresize 生效）。
@@ -1055,6 +1070,52 @@ process.stdin.on("data", (chunk) => {
             other => panic!("期望 Theme, 得到 {other:?}"),
         }
 
+        client.shutdown();
+        let _ = fs::remove_dir_all(&cdir);
+    }
+
+    /// 附件上限配置（add-image-attachments-and-preview D10）：`EmbedConfig`
+    /// 默认 None（走代码内默认 4）；`set_attachments_max` 把期望值原样送进
+    /// keys 通道（`UiEvent::AttachmentsMax`，event loop 应用并统一夹取）。
+    ///
+    /// 输入: 无（构造直通 keys 通道的 EmbeddedApp）
+    /// 输出: 断言通过；默认值/透传/夹取函数边界三方面验证
+    #[test]
+    fn set_attachments_max_forwards_and_config_defaults_to_none() {
+        assert!(
+            EmbedConfig::default().attachments_max.is_none(),
+            "默认不覆盖（上限为 4）"
+        );
+        assert_eq!(
+            crate::app::attachment::clamp_attachments_max(0),
+            1,
+            "0 夹取为 1"
+        );
+        assert_eq!(
+            crate::app::attachment::clamp_attachments_max(100),
+            16,
+            "100 夹取为 16"
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let size = Arc::new(Mutex::new(Size::new(10, 4)));
+        let backend = VirtualBackend::with_shared_size(size.clone());
+        let handle = std::sync::Arc::new(std::sync::RwLock::new(None));
+        let (host, client, cdir) = dummy_host(tx.clone(), handle.clone());
+        let app = EmbeddedApp {
+            keys: tx,
+            ansi: backend.buffer(),
+            size,
+            running: Arc::new(AtomicBool::new(true)),
+            thread: Mutex::new(None),
+            session_handle: handle,
+            host,
+        };
+        app.set_attachments_max(8);
+        match rx.try_recv().expect("set_attachments_max 应送达 keys 通道") {
+            UiEvent::AttachmentsMax(n) => assert_eq!(n, 8, "上限载荷原样透传"),
+            other => panic!("期望 AttachmentsMax, 得到 {other:?}"),
+        }
         client.shutdown();
         let _ = fs::remove_dir_all(&cdir);
     }

@@ -213,6 +213,10 @@ model/session/tree/thinking 选择器，extension_ui 9 种 method，write/grep/f
 - **4b add-session-management ✅**：斜杠设施 + 会话选择器/切换、会话树（导航·折叠·
   过滤·fork）、新建/克隆/重命名/两段式删除、compact（含压缩期间本地排队补发）、
   /session 信息面板、切换后状态重建（get_messages）
+- **输入侧图片附件 ✅**（change `add-image-attachments-and-preview`）：`ctrl+v` 图片
+  直接作附件随 `prompt`/`steer`/`follow_up` 的 `images[]` 发送（不再写临时文件插路径）；
+  TUI 文字附件条 + `✕`/空输入 Backspace/`ctrl+c` 删除；GPUI 缩略图条 + 预览覆盖层；
+  上限默认 4（1..=16 夹取，嵌入方可配，不落 `settings.json`）
 - **待办（已挂账）：滚动增强剩余项**——消息区整页回看
   （`add-message-scrollback`）、鼠标滚轮（`add-mouse-wheel-scroll`）、
   滚动条（`add-message-scrollbar`：瞬态显隐/悬停/拖拽 scrub 全量）、
@@ -227,7 +231,9 @@ model/session/tree/thinking 选择器，extension_ui 9 种 method，write/grep/f
      侵入渲染与执行的边界；
   ② edit diff 行内**变更**高亮（pi `renderDiff`，diff.ts:82——非语法高亮；
      read/write 语法高亮已由 `add-tool-card-syntax-highlighting` 落地）；
-  ③ 结果图片块渲染：依赖 Kitty/iTerm2 图片协议整套实现；
+  ③ 结果图片块渲染：**部分落地**（change `add-image-placeholder-and-gpui-rendering`）
+     ——终端 TUI 显示 pi 回落格式占位行 `[Image: <mime> <W>x<H>]`、GPUI 窗口真渲染
+     图片；终端内联图片（Kitty/iTerm2 协议）仍挂账；
   ④ args 流式分帧渲染（每帧仅渲染一次）：纯性能优化，无体感差异。
 
 操作逻辑对齐 ✅（change `align-interaction-semantics`）：按

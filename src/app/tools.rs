@@ -133,6 +133,8 @@ fn seg_style(role: SegRole) -> Style {
         SegRole::Fg(c) => Style::default().fg(c),
         // 反视频变更词：终端 SGR7 真反视频（与 pi theme.inverse 同语义）。
         SegRole::InverseFg(c) => Style::default().fg(c).add_modifier(Modifier::REVERSED),
+        // 图片块占位行：暗灰（与提示行同级；pi 回落文本也是 dim）。
+        SegRole::ImagePlaceholder => Style::default().fg(Color::DarkGray),
     }
 }
 
@@ -375,7 +377,7 @@ fn truncate(text: &str, max: usize) -> String {
 ///
 /// 输入: tool — 执行状态
 /// 输出: Some(结果 JSON)；两者皆无返回 None
-fn effective_result(tool: &ToolExecution) -> Option<&serde_json::Value> {
+pub(crate) fn effective_result(tool: &ToolExecution) -> Option<&serde_json::Value> {
     tool.result.as_ref().or(tool.partial.as_ref())
 }
 
@@ -1147,6 +1149,11 @@ pub enum SegRole {
     /// 行内反视频变更词（fg=行色；TUI 加 REVERSED、GPUI 与行底对调——
     /// align-edit-diff-rendering design D4：Seg 桥须携带反视频语义）。
     InverseFg(Color),
+    /// 工具结果 image 块的占位行（`[Image: <mime> <W>x<H>]`；
+    /// add-image-placeholder-and-gpui-rendering design D3）。
+    /// TUI 直接上屏；GPUI 能出图时过滤此角色行，解码失败时按序遍历
+    /// `ToolCardModel::images` 回退文本。
+    ImagePlaceholder,
 }
 
 /// 语义段：一段同角色文本（模型的最小着色单元）。
@@ -1171,6 +1178,23 @@ impl Seg {
     }
 }
 
+/// 工具结果图片块的占位元数据（不含 base64 本体）。
+///
+/// `ToolCardModel::images` 的元素：GPUI 每帧重建模型时不做大字段拷贝
+/// （design D2），真要解码时用 [`fingerprint`] 作缓存键、经
+/// `result_images` 零拷贝回取原文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImagePlaceholder {
+    /// mime 类型（缺字段时为 `unknown`）。
+    pub mime: String,
+    /// 图片头解析出的逻辑尺寸（解析不出为 None）。
+    pub dims: Option<(u32, u32)>,
+    /// 占位行文本（`[Image: <mime> <W>x<H>]` / 无尺寸 `[Image: <mime>]`）。
+    pub placeholder: String,
+    /// 内容指纹（mime + base64 data 的哈希；GPUI 缓存键）。
+    pub fingerprint: u64,
+}
+
 /// 工具卡中性模型：头行 + 折叠后正文 + 折叠提示 + 受保护尾部。
 ///
 /// 与渲染框架无关的"该显示什么"唯一真相源（design D1）：TUI 经
@@ -1181,11 +1205,14 @@ pub struct ToolCardModel {
     /// 头行段序列（单行：`● name · 关键参数 · 状态 · 计时`）。
     pub head: Vec<Seg>,
     /// 结果体（元素 = 屏行，行内多段；已按折叠策略截断，展开态为全量）。
+    /// 末尾含结果图片块的占位行（角色 [`SegRole::ImagePlaceholder`]）。
     pub body: Vec<Vec<Seg>>,
     /// 折叠提示行（仅折叠且发生截断时 Some；展开态恒 None）。
     pub hint: Option<Seg>,
     /// 受保护尾部（exit 状态行 + 截断警告；不参与折叠计数、始终可见）。
     pub tail: Vec<Vec<Seg>>,
+    /// 结果 `content[]` 中的 image 块（按出现序；仅元数据，无 base64）。
+    pub images: Vec<ImagePlaceholder>,
 }
 
 /// 构建工具卡中性模型（语义逻辑下沉的唯一入口，design D1）。
@@ -1232,7 +1259,26 @@ pub fn tool_card_model_ctx(
         "grep" | "find" | "ls" => text_result_body(tool),
         _ => generic_body(&args, tool, expanded),
     };
-    let body = lines_to_segs(body_lines);
+    let mut body = lines_to_segs(body_lines);
+    // 结果图片块：提取元数据（不含 base64），并把占位行追加在正文末尾
+    // （design D2/D3：任何工具的 image 块统一覆盖，占位行参与折叠计数）。
+    let images: Vec<ImagePlaceholder> = effective_result(tool)
+        .map(crate::app::image::result_images)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|img| ImagePlaceholder {
+            mime: img.mime.to_string(),
+            dims: img.dims,
+            placeholder: img.placeholder,
+            fingerprint: img.fingerprint,
+        })
+        .collect();
+    for img in &images {
+        body.push(vec![Seg::new(
+            img.placeholder.clone(),
+            SegRole::ImagePlaceholder,
+        )]);
+    }
 
     let (body, hint) = if expanded {
         (body, None)
@@ -1246,6 +1292,7 @@ pub fn tool_card_model_ctx(
         body,
         hint,
         tail,
+        images,
     }
 }
 
@@ -2539,6 +2586,192 @@ mod tests {
             assert!(text.contains(name), "{name}: {text}");
             assert!(text.contains("error"), "{name}: {text}");
         }
+    }
+
+    /// 构造最小 PNG 头的 base64（尺寸 w×h）供图片块测试用。
+    ///
+    /// 输入: w/h — 逻辑尺寸；
+    /// 输出: 标准 base64 文本（含 padding）
+    fn png_b64(w: u32, h: u32) -> String {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&w.to_be_bytes());
+        bytes.extend_from_slice(&h.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        const A: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut s = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            s.push(A[(b[0] >> 2) as usize] as char);
+            s.push(A[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
+            s.push(if chunk.len() > 1 {
+                A[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            s.push(if chunk.len() > 2 {
+                A[(b[2] & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        s
+    }
+
+    /// 造一张带图片块结果的 ToolExecution（status 可指定）。
+    ///
+    /// 输入: name_ignored — 占位（无）；images — (mime, data) 列表；text — 可选正文；
+    /// 输出: 终态或运行中（partial）的执行状态
+    fn tool_with_images(
+        images: &[(&str, String)],
+        text: Option<&str>,
+        running_partial: bool,
+    ) -> ToolExecution {
+        let mut content: Vec<Value> = Vec::new();
+        if let Some(t) = text {
+            content.push(serde_json::json!({"type": "text", "text": t}));
+        }
+        for (mime, data) in images {
+            content.push(serde_json::json!({"type": "image", "mimeType": mime, "data": data}));
+        }
+        let result = serde_json::json!({"content": content});
+        if running_partial {
+            ToolExecution {
+                status: ToolStatus::Running,
+                partial: Some(result),
+                ..Default::default()
+            }
+        } else {
+            ToolExecution {
+                status: ToolStatus::Ended,
+                result: Some(result),
+                ..Default::default()
+            }
+        }
+    }
+
+    /// task 2.1：任意工具的 image 块都在 body 末尾追加占位行，多图按序，
+    /// 模型只带元数据（不含 base64）。
+    #[test]
+    fn image_blocks_append_placeholders_in_order_without_base64() {
+        let data_a = png_b64(800, 600);
+        let data_b = png_b64(320, 240);
+        let tool = tool_with_images(
+            &[
+                ("image/png", data_a.clone()),
+                ("image/gif", "AAAA".to_string()),
+                ("image/png", data_b.clone()),
+            ],
+            Some("已读取图片"),
+            false,
+        );
+        // 任意工具（read 与未知工具）统一生效
+        for name in ["read", "mcp__img_gen"] {
+            let m = tool_card_model(name, "{}", &tool, true, &TuiTheme::default());
+            assert_eq!(m.images.len(), 3, "{name}");
+            assert_eq!(m.images[0].placeholder, "[Image: image/png 800x600]");
+            assert_eq!(m.images[0].dims, Some((800, 600)));
+            assert_eq!(m.images[1].placeholder, "[Image: image/gif]", "坏数据无尺寸");
+            assert_eq!(m.images[2].placeholder, "[Image: image/png 320x240]");
+            let rows: Vec<&Vec<Seg>> = m.body.iter().rev().take(3).collect();
+            assert_eq!(rows.len(), 3, "末尾 3 行是占位行");
+            let tail_texts: Vec<String> = rows
+                .iter()
+                .rev()
+                .map(|row| row.iter().map(|s| s.text.as_str()).collect::<String>())
+                .collect();
+            assert_eq!(
+                tail_texts,
+                vec![
+                    "[Image: image/png 800x600]".to_string(),
+                    "[Image: image/gif]".to_string(),
+                    "[Image: image/png 320x240]".to_string(),
+                ]
+            );
+            assert!(
+                m.body
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .all(|row| row.iter().all(|s| s.role == SegRole::ImagePlaceholder)),
+                "占位行角色 ImagePlaceholder"
+            );
+            // 模型不带 base64 大字段（D2）
+            let dbg = format!("{m:?}");
+            assert!(!dbg.contains(&data_a), "read 模型的 Debug 不应含 base64");
+            assert!(!dbg.contains(&data_b), "read 模型的 Debug 不应含 base64");
+        }
+    }
+
+    /// task 2.1：运行中（无 result 仅 partial）同样出占位；无 image 块时模型不变。
+    #[test]
+    fn image_placeholders_use_partial_and_absent_when_no_images() {
+        let partial = tool_with_images(&[("image/png", png_b64(640, 480))], None, true);
+        let m = tool_card_model("read", "{}", &partial, true, &TuiTheme::default());
+        assert_eq!(m.images.len(), 1);
+        assert_eq!(m.images[0].placeholder, "[Image: image/png 640x480]");
+        assert_eq!(m.body.last().unwrap()[0].role, SegRole::ImagePlaceholder);
+
+        let text_only = ToolExecution {
+            status: ToolStatus::Ended,
+            result: Some(serde_json::json!({"content":[{"type":"text","text":"hello\nworld"}]})),
+            ..Default::default()
+        };
+        let m = tool_card_model("read", "{}", &text_only, true, &TuiTheme::default());
+        assert!(m.images.is_empty());
+        assert!(
+            m.body.iter().all(|row| row.iter().all(|s| s.role != SegRole::ImagePlaceholder)),
+            "无 image 块不得出现占位行"
+        );
+    }
+
+    /// task 2.2：TUI 渲染路径（tool_lines_themed）把占位行画出来。
+    #[test]
+    fn read_card_renders_image_placeholder_line() {
+        let tool = tool_with_images(&[("image/png", png_b64(800, 600))], None, false);
+        let lines = tool_lines_themed("read", r#"{"path":"a.png"}"#, &tool, true, &TuiTheme::default());
+        let text = render(&lines);
+        assert!(text.contains("[Image: image/png 800x600]"), "render: {text}");
+    }
+
+    /// task 2.3：多图占位随折叠策略隐藏/展开：折叠只保留前 10 行（被切掉），
+    /// 展开后两张占位行都在。
+    #[test]
+    fn multiple_image_placeholders_fold_and_expand() {
+        let text: String = (1..=11).map(|i| format!("line{i}\n")).collect();
+        let tool = tool_with_images(
+            &[
+                ("image/png", png_b64(800, 600)),
+                ("image/png", png_b64(100, 50)),
+            ],
+            Some(&text),
+            false,
+        );
+        let collapsed = tool_lines("read", r#"{"path":"x"}"#, &tool, false);
+        let ctext = render(&collapsed);
+        assert!(ctext.contains("more lines, ctrl+o to expand"), "应有折叠提示: {ctext}");
+        assert!(!ctext.contains("[Image:"), "折叠态占位行随正文被切: {ctext}");
+
+        let expanded = tool_lines("read", r#"{"path":"x"}"#, &tool, true);
+        let etext = render(&expanded);
+        assert_eq!(etext.matches("[Image: image/png 800x600]").count(), 1, "{etext}");
+        assert_eq!(etext.matches("[Image: image/png 100x50]").count(), 1, "{etext}");
+        assert!(
+            etext.find("[Image: image/png 800x600]").unwrap()
+                < etext.find("[Image: image/png 100x50]").unwrap(),
+            "多图按序"
+        );
+
+        // 仅 1 张图 + 少量文本时，折叠态也可见（未被切）
+        let tool2 = tool_with_images(&[("image/png", png_b64(800, 600))], Some("a\nb"), false);
+        let c2 = render(&tool_lines("read", r#"{"path":"x"}"#, &tool2, false));
+        assert!(c2.contains("[Image: image/png 800x600]"), "未超限时占位可见: {c2}");
     }
 
     #[test]

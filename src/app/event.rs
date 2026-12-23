@@ -30,6 +30,9 @@ pub enum UiEvent {
     /// 宿主切换配色（宿主配色注入 design D5）：应用新值、清渲染双缓存、
     /// 置 need_draw 重绘——一帧内全部注入面按新值重发。
     Theme(crate::app::theme::TuiTheme),
+    /// 宿主设置附件数量上限（add-image-attachments-and-preview D10）：
+    /// 入队后由事件循环应用到共享 App（统一经 `clamp_attachments_max` 夹取）。
+    AttachmentsMax(usize),
     /// 滚轮滚动消息区：有符号行数（负=上滚看更早内容、正=下滚看更新内容）；
     /// 行数已在事件源线程经 WheelAccel 加速并含 Alt 倍率（design D2）。
     Wheel(i16),

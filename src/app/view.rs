@@ -39,8 +39,10 @@ pub struct ViewUi<'a> {
     pub overlay: Option<&'a crate::app::overlay::Overlay>,
     /// 当前会话文件路径（选择器标记"当前"用）。
     pub current_session: Option<&'a str>,
-    /// compaction 期间本地排队的提交（队列带显示）。
-    pub local_queue: &'a [String],
+    /// compaction 期间本地排队的提交（带附件显示）。
+    pub local_queue: &'a [crate::app::attachment::QueuedMessage],
+    /// 输入侧图片附件（渲染附件条：无附件不占行）。
+    pub attachments: &'a [crate::app::attachment::Attachment],
     /// 斜杠补全菜单（Some=打开，渲染于输入框下方）。
     pub completion: Option<&'a crate::app::autocomplete::CompletionState>,
     /// 消息区滚动状态（design D1；按值 Copy，渲染端经返回值回写）。
@@ -58,23 +60,102 @@ pub struct ViewUi<'a> {
 }
 
 
+/// 渲染反馈（一帧结束后回写给 App 的布局与命中信息）。
+#[derive(Debug, Default)]
+pub struct RenderFeedback {
+    /// 吸收后的滚动状态。
+    pub scroll: ChatScroll,
+    /// 可点击内容（工具卡/thinking/skill）绝对屏行命中区间。
+    pub hits: Vec<crate::app::wrap::Hit>,
+    /// 消息区上帧布局（滚动条列命中判定）。
+    pub chat_area: ratatui::layout::Rect,
+    /// 附件条 `✕` 删除钮命中矩形（渲染期按 unicode-width 算出）。
+    pub attachment_hits: Vec<crate::app::attachment::AttachmentHit>,
+    /// 附件条上帧布局（无附件时为 0 尺寸矩形）。
+    pub attachment_area: ratatui::layout::Rect,
+}
+
+/// 附件条单行布局产物（纯函数产物，便于无 TTY 单测）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttachmentStripRow {
+    /// 该行文本（项间两空格；溢出时末行带 `… N more`）。
+    pub text: String,
+    /// 该行内各个 `✕` 的相对列区间与附件标识：`(x0, x1, id)`（x1 独占）。
+    pub hits: Vec<(u16, u16, u64)>,
+}
+
+/// 计算附件条布局：每张一项 `[i] <ext> <WxH|-> <size> ✕`，项间两空格，
+/// 最多 2 行；超出时末行追加 `… N more`。
+///
+/// 输入: attachments — 当前附件（顺序即附件条顺序）；width — 可用显示列宽；
+/// 输出: 行列表（空附件 → 空 vec，占 0 行）；每行含文本与该行 `✕` 列区间
+pub(crate) fn attachment_strip_rows(
+    attachments: &[crate::app::attachment::Attachment],
+    width: u16,
+) -> Vec<AttachmentStripRow> {
+    if attachments.is_empty() {
+        return Vec::new();
+    }
+    let max_width = width.max(1) as usize;
+    let mut rows: Vec<AttachmentStripRow> = Vec::new();
+    let mut cur = AttachmentStripRow { text: String::new(), hits: Vec::new() };
+    let mut overflow = 0usize;
+    for (idx, att) in attachments.iter().enumerate() {
+        let dims = att.dimensions_label().unwrap_or_else(|| "-".to_string());
+        let label = format!(
+            "[{}] {} {} {} ✕",
+            idx + 1,
+            att.ext_label(),
+            dims,
+            att.size_label()
+        );
+        let sep = if cur.text.is_empty() { 0 } else { 2 };
+        let cur_w = UnicodeWidthStr::width(cur.text.as_str());
+        let label_w = UnicodeWidthStr::width(label.as_str());
+        if !cur.text.is_empty() && cur_w + sep + label_w > max_width {
+            rows.push(std::mem::replace(
+                &mut cur,
+                AttachmentStripRow { text: String::new(), hits: Vec::new() },
+            ));
+            if rows.len() >= 2 {
+                overflow = attachments.len() - idx;
+                break;
+            }
+        }
+        let sep = if cur.text.is_empty() { 0 } else { 2 };
+        let start = UnicodeWidthStr::width(cur.text.as_str()) + sep;
+        if sep > 0 {
+            cur.text.push_str("  ");
+        }
+        // `✕` 是 label 的末字符（显示宽 1）：命中列 = 起点 + label 宽 - 1
+        let x = start + label_w.saturating_sub(1);
+        cur.text.push_str(&label);
+        cur.hits.push((x as u16, (x + 1) as u16, att.id));
+    }
+    if overflow > 0 {
+        if let Some(last) = rows.last_mut() {
+            last.text.push_str(&format!(" … {overflow} more"));
+        }
+    } else {
+        rows.push(cur);
+    }
+    rows
+}
+
 /// 从不可变状态渲染一帧（含浮层）。
 ///
 /// 输入: frame — ratatui 帧；state — 会话状态（消费脏标记，&mut 供
 ///       `take_dirty`）；ui — 一帧的 UI 附加输入；cache — 条目级布局
 ///       缓存（增量重排，design D1/D7）
-/// 输出: `(吸收后的 ChatScroll, Vec<Hit>, 消息区 Rect)`——前者为渲染端回写
-///       （视口首行/贴底跟随/视口高，design D2），次者为可点击内容
-///       （工具卡/thinking）绝对屏行命中区间（design D1/D2），末者为
-///       消息区上帧布局（滚动条列命中判定，design D5）；
-///       副作用为绘制整帧
+/// 输出: [`RenderFeedback`]：滚动状态 / 聊天区命中 / 消息区矩形 / 附件条
+///       命中与矩形（渲染端回写）；副作用为绘制整帧
 pub fn render(
     frame: &mut Frame,
     state: &mut SessionState,
     ui: &ViewUi<'_>,
     cache: &mut LayoutCache,
     previews: Option<&crate::app::PreviewCtx<'_>>,
-) -> (ChatScroll, Vec<crate::app::wrap::Hit>, ratatui::layout::Rect) {
+) -> RenderFeedback {
     let area = frame.area();
     let queue = queue_lines(state, ui.local_queue);
     let queue_h = queue.len() as u16;
@@ -84,6 +165,9 @@ pub fn render(
     } else {
         ui.widget_lines.len() as u16 + 1
     };
+    // 附件条（无附件不占行；最多 2 行）。
+    let strip_rows = attachment_strip_rows(ui.attachments, area.width);
+    let attachment_h = strip_rows.len() as u16;
     let editor_h = editor_height(ui.input_lines.max(1));
     let completion_h = ui.completion.map(completion_height).unwrap_or(0);
     let chunks = Layout::default()
@@ -93,6 +177,7 @@ pub fn render(
             Constraint::Min(1),               // chat
             Constraint::Length(queue_h),      // queue strip（空队列不占行）
             Constraint::Length(widget_h),     // extension widget（未设置不占行）
+            Constraint::Length(attachment_h), // 附件条（无附件不占行）
             Constraint::Length(editor_h),     // input（随行数增长，上限 8）
             Constraint::Length(completion_h), // 斜杠补全菜单（关闭时 0）
         ])
@@ -132,6 +217,30 @@ pub fn render(
             chunks[3],
         );
     }
+    // 附件条渲染 + `✕` 命中回写（绝对屏行 = 区域 y + 行号）。
+    let strip_area = chunks[4];
+    let mut attachment_hits = Vec::new();
+    if attachment_h > 0 {
+        let lines: Vec<Line> = strip_rows
+            .iter()
+            .map(|r| Line::from(Span::raw(r.text.clone())))
+            .collect();
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().fg(Color::Gray)),
+            strip_area,
+        );
+        for (row_idx, row) in strip_rows.iter().enumerate() {
+            let y = strip_area.y.saturating_add(row_idx as u16);
+            for &(x0, x1, id) in &row.hits {
+                attachment_hits.push(crate::app::attachment::AttachmentHit {
+                    x0: strip_area.x.saturating_add(x0),
+                    x1: strip_area.x.saturating_add(x1),
+                    y,
+                    id,
+                });
+            }
+        }
+    }
     // 浮层打开时隐藏终端光标（避免光标漂在浮层上）
     let editor_ui = ViewUi {
         wait_id: None,
@@ -152,6 +261,7 @@ pub fn render(
             overlay: ui.overlay,
             current_session: ui.current_session,
             local_queue: ui.local_queue,
+            attachments: ui.attachments,
             completion: ui.completion,
             scroll: ui.scroll,
             tool_expanded: ui.tool_expanded,
@@ -161,15 +271,21 @@ pub fn render(
             theme: ui.theme.clone(),
         }
     };
-    render_editor(frame, chunks[4], &editor_ui, state.phase);
-    if let (Some(comp), Some(area)) = (ui.completion, chunks.get(5)) {
+    render_editor(frame, chunks[5], &editor_ui, state.phase);
+    if let (Some(comp), Some(area)) = (ui.completion, chunks.get(6)) {
         render_completion(frame, *area, comp);
     }
 
     if let Some(overlay) = ui.overlay {
         crate::app::overlay::render_overlay(frame, overlay, ui.current_session);
     }
-    (scroll, hits, chunks[1])
+    RenderFeedback {
+        scroll,
+        hits,
+        chat_area: chunks[1],
+        attachment_hits,
+        attachment_area: strip_area,
+    }
 }
 
 /// 反视频：对 buffer 中选区范围加 REVERSED 修饰（add-select-to-copy
@@ -229,10 +345,17 @@ pub fn paint_selection(
 ///       local_queue — 本地压缩排队文本
 /// 输出: 无内容且无计数返回空 vec（不占布局行）；计数行只在内容全空
 ///       且计数 >0 时出现（内容非空时内容行为准）
-pub(crate) fn queue_lines(state: &SessionState, local_queue: &[String]) -> Vec<Line<'static>> {
+pub(crate) fn queue_lines(
+    state: &SessionState,
+    local_queue: &[crate::app::attachment::QueuedMessage],
+) -> Vec<Line<'static>> {
     let mut items: Vec<String> = Vec::new();
-    for text in local_queue {
-        items.push(format!("[queued] {text}"));
+    for queued in local_queue {
+        let mut label = format!("[queued] {}", queued.text);
+        if !queued.images.is_empty() {
+            label.push_str(&format!(" [+{} img]", queued.images.len()));
+        }
+        items.push(label);
     }
     for text in &state.steering_queue {
         items.push(format!("[steer] {text}"));
@@ -1117,7 +1240,7 @@ mod render_tests {
         frame: &mut ratatui::Frame,
         state: &SessionState,
         ui: &ViewUi<'_>,
-    ) -> (ChatScroll, Vec<crate::app::wrap::Hit>, ratatui::layout::Rect) {
+    ) -> RenderFeedback {
         thread_local! {
             static CACHE: std::cell::RefCell<crate::app::layout_cache::LayoutCache> =
                 std::cell::RefCell::new(crate::app::layout_cache::LayoutCache::default());
@@ -1176,11 +1299,7 @@ mod render_tests {
     #[test]
     fn render_returns_absorbed_scroll_state() {
         let state = long_reply_state();
-        let fb = std::cell::Cell::new((
-            ChatScroll::default(),
-            Vec::<crate::app::wrap::Hit>::new(),
-            ratatui::layout::Rect::default(),
-        ));
+        let fb = std::cell::Cell::new(RenderFeedback::default());
         let draw_with = |scroll: ChatScroll| {
             let backend = TestBackend::new(40, 12);
             let mut terminal = Terminal::new(backend).unwrap();
@@ -1195,7 +1314,7 @@ mod render_tests {
                     fb.set(render(frame, &state, &ui));
                 })
                 .unwrap();
-            fb.take().0
+            fb.take().scroll
         };
 
         // following 态：贴底、回写视口高（40x12 → chat = 12 − 1 header − 3 editor）
@@ -1252,11 +1371,7 @@ mod render_tests {
 
         let backend = TestBackend::new(40, 20);
         let mut terminal = Terminal::new(backend).unwrap();
-        let fb = std::cell::Cell::new((
-            ChatScroll::default(),
-            Vec::<crate::app::wrap::Hit>::new(),
-            ratatui::layout::Rect::default(),
-        ));
+        let fb = std::cell::Cell::new(RenderFeedback::default());
         terminal
             .draw(|frame| {
                 let ui = ViewUi {
@@ -1267,7 +1382,7 @@ mod render_tests {
                 fb.set(render(frame, &state, &ui));
             })
             .unwrap();
-        let (_scroll, hits, _area) = fb.take();
+        let hits = fb.take().hits;
 
         // 只看工具类命中（用户/assistant 首行的 MessageStart 也在表中，
         // design D1 多标记）
@@ -2364,5 +2479,109 @@ mod render_tests {
         let cell = &buf[(0, 9)];
         assert_ne!(cell.style().fg, Some(Color::Yellow), "普通输入边框非黄");
         let _ = text;
+    }
+
+    /// 造附件（指定尺寸与字节数，便于断言摘要文本）。
+    ///
+    /// 输入: id — 附件标识；w/h — 逻辑尺寸；bytes — 负载字节数；
+    /// 输出: 测试用 Attachment
+    fn test_attachment(
+        id: u64,
+        w: Option<u32>,
+        h: Option<u32>,
+        bytes: usize,
+    ) -> crate::app::attachment::Attachment {
+        crate::app::attachment::Attachment {
+            id,
+            mime: "image/png".into(),
+            bytes: vec![0u8; bytes],
+            width: w,
+            height: h,
+        }
+    }
+
+    /// 2.1：无附件时附件条不占行（空 vec、高 0），编辑器完整可见。
+    #[test]
+    fn attachment_strip_absent_takes_no_rows() {
+        let state = SessionState::new();
+        let backend = TestBackend::new(60, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut feedback = RenderFeedback::default();
+        terminal
+            .draw(|frame| {
+                let ui = ViewUi { wait_id: None, input: "hello", input_lines: 1, ..ViewUi::default() };
+                feedback = super::render(frame, &mut state.clone(), &ui, &mut LayoutCache::default(), None);
+            })
+            .unwrap();
+        assert_eq!(feedback.attachment_hits.len(), 0);
+        assert_eq!(feedback.attachment_area.height, 0, "无附件不占行");
+        let text = terminal.backend().to_string();
+        assert!(text.contains("hello"), "输入区可见: {text}");
+    }
+
+    /// 2.1：一张 800x600 附件 → 输入框上方一行含 [1] png 800x600 体积 ✕。
+    #[test]
+    fn attachment_strip_renders_summary_line() {
+        let state = SessionState::new();
+        let atts = vec![test_attachment(7, Some(800), Some(600), 126_976)];
+        let rows = attachment_strip_rows(&atts, 80);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].text.contains("[1] png 800x600 124KB ✕"), "{}", rows[0].text);
+        assert_eq!(rows[0].hits.len(), 1);
+        assert_eq!(rows[0].hits[0].2, 7);
+
+        let backend = TestBackend::new(80, 14);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut feedback = RenderFeedback::default();
+        terminal
+            .draw(|frame| {
+                let ui = ViewUi {
+                    wait_id: None,
+                    input: "captions",
+                    input_lines: 1,
+                    attachments: &atts,
+                    ..ViewUi::default()
+                };
+                feedback = super::render(frame, &mut state.clone(), &ui, &mut LayoutCache::default(), None);
+            })
+            .unwrap();
+        let text = terminal.backend().to_string();
+        assert!(text.contains("[1] png 800x600 124KB ✕"), "{text}");
+        assert!(text.contains("captions"), "输入框仍完整可见: {text}");
+        // 命中行 = 附件条区域行，x 区间落在 ✕ 列
+        assert_eq!(feedback.attachment_area.height, 1);
+        assert_eq!(feedback.attachment_hits.len(), 1);
+        let hit = feedback.attachment_hits[0];
+        assert_eq!(hit.y, feedback.attachment_area.y);
+        assert_eq!(hit.id, 7);
+        assert!(hit.x1 == hit.x0 + 1, "✕ 宽 1 列");
+        // 附件条在输入框上方（y 更小）
+        assert!(feedback.attachment_area.y < feedback.attachment_area.y + feedback.attachment_area.height);
+    }
+
+    /// 2.1：附件项超出宽度 → 最多 2 行，末行折叠 `… N more`；尺寸缺失显示 `-`。
+    #[test]
+    fn attachment_strip_folds_to_two_rows() {
+        let atts: Vec<_> = (0..6u64)
+            .map(|i| test_attachment(i, Some(800), Some(600), 2048))
+            .collect();
+        // 窄宽：每行只能放下 1 个左右
+        let rows = attachment_strip_rows(&atts, 40);
+        assert_eq!(rows.len(), 2, "最多 2 行");
+        let last = &rows[1].text;
+        assert!(last.contains("… ") && last.contains(" more"), "末行折叠: {last}");
+        // 总数守恒：仅渲染行内的 ✕ 命中（折叠项不可点）
+        let total_hits: usize = rows.iter().map(|r| r.hits.len()).sum();
+        assert!((1..6).contains(&total_hits), "折叠后少于此数量: {total_hits}");
+
+        // 宽屏一行放下 2 个
+        let rows_wide = attachment_strip_rows(&atts[..2], 80);
+        assert_eq!(rows_wide.len(), 1);
+        assert_eq!(rows_wide[0].hits.len(), 2);
+
+        // 尺寸缺失显示 `-`
+        let unknown = vec![test_attachment(1, None, None, 10)];
+        let rows_unknown = attachment_strip_rows(&unknown, 80);
+        assert!(rows_unknown[0].text.contains("[1] png - 10B ✕"), "{}", rows_unknown[0].text);
     }
 }

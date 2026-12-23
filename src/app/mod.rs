@@ -4,14 +4,16 @@
 //! channel, reduces RPC events into a [`SessionState`], and renders a three-
 //! region layout: header / scrollable chat / input editor.
 
+pub(crate) mod attachment; // 图片附件模型与共享纯逻辑（add-image-attachments-and-preview）
 pub mod autocomplete; // GPUI 前端复用补全纯函数（add-gpui-support D6：additive 导出）
 mod ansi; // 最小 SGR 解析（setStatus 状态文本 ANSI -> Span，fix-extension-status-rendering）
 mod chat;
-mod clipboard;
+pub(crate) mod clipboard;
 pub mod commands; // GPUI 前端复用斜杠命令表与分发（同上）
 pub mod editor; // GPUI 前端复用编辑缓冲 EditorBuffer（同上）
 mod external_editor;
 mod event;
+pub(crate) mod image; // 图片块共享纯逻辑（add-image-placeholder-and-gpui-rendering）
 mod markdown;
 mod md_stream;
 mod layout_cache;
@@ -305,8 +307,19 @@ pub struct App {
     /// 宿主非交互接管标志（`add-host-session-api` D4）：为真时输入闸门生效，
     /// 白名单与等待期间逐字一致；仅由宿主显式 lock/unlock 翻转，无自动解除。
     input_locked: bool,
-    /// compaction 进行中本地排队的提交文本（压缩结束按序补发）。
-    compact_queue: Vec<String>,
+    /// 压缩期本地排队的提交（带附件，见 [`QueuedMessage`]）。
+    compact_queue: Vec<attachment::QueuedMessage>,
+    /// 输入侧图片附件表（顺序 = 附件条顺序；提交/清空时清空）。
+    pub(crate) attachments: Vec<attachment::Attachment>,
+    /// 附件标识游标（全局自增，删除后不复用）。
+    attachment_seq: u64,
+    /// 附件数量上限（默认 4；嵌入方可覆盖，统一经 clamp_attachments_max 夹取；
+    /// 下调不裁剪已有附件，仅阻止新增）。
+    attachments_max: usize,
+    /// 附件条 `✕` 命中表（上一帧渲染回写，同 card_hits 模式）。
+    pub(crate) attachment_hits: Vec<attachment::AttachmentHit>,
+    /// 附件条上帧布局（无附件时为 0 尺寸；条目本体点击消费判定用）。
+    pub(crate) attachment_area: ratatui::layout::Rect,
     /// 斜杠补全菜单状态（spec：斜杠命令候选触发与过滤）。
     pub(crate) completion: autocomplete::CompletionState,
     /// /model 参数补全的可用模型缓存（`provider/id`；惰性拉取一次）。
@@ -431,6 +444,11 @@ impl App {
             trust_slot: std::sync::Arc::new(std::sync::RwLock::new(None)),
             input_locked: false,
             compact_queue: Vec::new(),
+            attachments: Vec::new(),
+            attachment_seq: 0,
+            attachments_max: attachment::DEFAULT_ATTACHMENTS_MAX,
+            attachment_hits: Vec::new(),
+            attachment_area: ratatui::layout::Rect::default(),
             completion: autocomplete::CompletionState::default(),
             models_cache: Vec::new(),
             levels_cache: Vec::new(),
@@ -1080,6 +1098,11 @@ impl App {
                         // TUI 无 Theme 行（surface=Tui 不开该行），事件不可达；
                         // 空臂保 match 完备（实际应用在 GPUI 组件泵侧）。
                     }
+                    Ok(UiEvent::AttachmentsMax(n)) => {
+                        // 嵌入方运行时覆盖附件上限（D10）：应用后重绘。
+                        self.set_attachments_max(n);
+                        need_draw = true;
+                    }
                     Ok(UiEvent::EditPreview { tool_id, result }) => {
                         // 预览回填（task3.1）：落表后重绘（Pending→Ready/Error）。
                         self.apply_edit_preview(&tool_id, result);
@@ -1632,12 +1655,53 @@ impl App {
     ///
     /// 输入: x/y — 0-based 屏幕坐标
     /// 输出: true = 状态变化（点击生效/起选有视觉/清区）需重绘
-    fn handle_pointer_down(&mut self, x: u16, y: u16) -> bool {
-        if self.handle_scrollbar_press(x, y) {
-            return true;
+    /// 附件条点击判定（浮层遮挡之后、滚动条与聊天区之前调用）。
+    ///
+    /// 输入: x/y — 0-based 屏幕坐标；
+    /// 输出: `None` = 点击不在附件条上（继续走后续判定）；
+    ///       `Some(true)` = 命中 `✕` 并已删除对应附件（需重绘）；
+    ///       `Some(false)` = 落在附件条区域内但未命中 `✕`（条目本体无操作、消费掉点击）
+    fn handle_attachment_strip_press(&mut self, x: u16, y: u16) -> Option<bool> {
+        let area = self.attachment_area;
+        if area.width == 0 || area.height == 0 {
+            return None;
         }
+        let inside = x >= area.x
+            && x < area.x.saturating_add(area.width)
+            && y >= area.y
+            && y < area.y.saturating_add(area.height);
+        if !inside {
+            return None;
+        }
+        if let Some(hit) = self
+            .attachment_hits
+            .iter()
+            .find(|h| h.y == y && x >= h.x0 && x < h.x1)
+            .copied()
+        {
+            let removed = self.remove_attachment(hit.id);
+            self.log_event(
+                "key",
+                &format!("attachment ✕ id={} removed={removed}", hit.id),
+            );
+            return Some(removed);
+        }
+        // 条目本体：无操作且不进入选区（spec：点条目本体无操作）。
+        self.log_event("key", "attachment strip body click: consumed");
+        Some(false)
+    }
+
+    fn handle_pointer_down(&mut self, x: u16, y: u16) -> bool {
+        // 顺序：浮层遮挡 → 附件条命中（✕=删除；其它位置=消费不选区）→
+        // 滚动条 → 聊天区命中 → 选区（spec：判定优先于聊天区与滚动条）。
         if self.overlay.is_some() {
             return false;
+        }
+        if let Some(consumed) = self.handle_attachment_strip_press(x, y) {
+            return consumed;
+        }
+        if self.handle_scrollbar_press(x, y) {
+            return true;
         }
         match self.hit_at(y) {
             Some(wrap::HitKind::Tool(_))
@@ -2002,17 +2066,134 @@ impl App {
         self.editor.rebuild_history(msgs.into_iter());
     }
 
-    /// 构造提交类命令的 payload（纯函数，便于断言 steer 字段）。
+    /// 构造提交类命令的 payload（纯函数，便于断言 steer 字段与 images）。
     ///
     /// 输入: command — "prompt" 或 "follow_up"；message — 提交文本；
-    ///       streaming — 当前是否流式生成中
-    /// 输出: JSON payload；prompt 且流式时携带 streamingBehavior:"steer"
-    fn build_command_payload(command: &str, message: &str, streaming: bool) -> serde_json::Value {
+    ///       streaming — 当前是否流式生成中；attachments — 随行附件（空则不写 images 键）；
+    /// 输出: JSON payload；prompt 且流式时携带 streamingBehavior:"steer"；
+    ///       附件非空时携带 `images: [{type:"image", data:<base64>, mimeType}]`（顺序 = 附件条）
+    fn build_command_payload(
+        command: &str,
+        message: &str,
+        streaming: bool,
+        attachments: &[attachment::Attachment],
+    ) -> serde_json::Value {
         let mut payload = serde_json::json!({ "type": command, "message": message });
         if command == "prompt" && streaming {
             payload["streamingBehavior"] = serde_json::Value::String("steer".to_string());
         }
+        if !attachments.is_empty() {
+            let images: Vec<serde_json::Value> = attachments
+                .iter()
+                .map(|a| {
+                    serde_json::json!({
+                        "type": "image",
+                        "data": Self::base64_encode(&a.bytes),
+                        "mimeType": a.mime,
+                    })
+                })
+                .collect();
+            payload["images"] = serde_json::Value::Array(images);
+        }
         payload
+    }
+
+    /// 当前附件列表只读视图（附件条渲染、提交校验与测试用）。
+    ///
+    /// 输入: 无
+    /// 输出: 附件切片（顺序 = 附件条顺序）
+    pub fn attachments(&self) -> &[attachment::Attachment] {
+        &self.attachments
+    }
+
+    /// 当前生效的附件数量上限。
+    ///
+    /// 输入: 无
+    /// 输出: 上限值（恒在 1..=16）
+    pub fn attachments_max(&self) -> usize {
+        self.attachments_max
+    }
+
+    /// 设置附件数量上限（嵌入方覆盖入口）。
+    ///
+    /// 输入: n — 期望上限（任意 usize，统一夹取到 1..=16）；
+    /// 输出: 无返回值；副作用为更新 `attachments_max`（下调不裁剪已有附件）
+    pub fn set_attachments_max(&mut self, n: usize) {
+        let clamped = attachment::clamp_attachments_max(n);
+        self.attachments_max = clamped;
+        self.log_event("attachment", &format!("attachments_max -> {clamped}"));
+    }
+
+    /// 追加一张剪贴板图片为附件（达上限则拒绝且不改任何状态）。
+    ///
+    /// 输入: image — 剪贴板读到图片（bytes + 扩展名）；
+    /// 输出: `Ok(id)` = 已加入并分配标识；`Err(())` = 已达上限（调用方提示黄条）
+    fn push_attachment(&mut self, image: crate::app::clipboard::ClipboardImage) -> Result<u64, ()> {
+        if self.attachments.len() >= self.attachments_max {
+            return Err(());
+        }
+        let id = self.attachment_seq;
+        self.attachment_seq += 1;
+        self.attachments
+            .push(attachment::Attachment::from_clipboard(image, id));
+        self.log_event(
+            "attachment",
+            &format!("added id={id} count={}", self.attachments.len()),
+        );
+        Ok(id)
+    }
+
+    /// 按标识删除一张附件（TUI/GPUI 的 `✕` 删除入口）。
+    ///
+    /// 输入: id — 附件标识；
+    /// 输出: `true` = 命中并删除；`false` = 不存在（不改状态）
+    pub(crate) fn remove_attachment(&mut self, id: u64) -> bool {
+        let Some(pos) = self.attachments.iter().position(|a| a.id == id) else {
+            return false;
+        };
+        self.attachments.remove(pos);
+        self.log_event(
+            "attachment",
+            &format!("removed id={id} count={}", self.attachments.len()),
+        );
+        true
+    }
+
+    /// 删除最后一张附件（空输入 Backspace 入口）。
+    ///
+    /// 输入: 无
+    /// 输出: `Some(附件)` = 已删除的末张；`None` = 无附件
+    pub(crate) fn pop_last_attachment(&mut self) -> Option<attachment::Attachment> {
+        let removed = self.attachments.pop()?;
+        self.log_event(
+            "attachment",
+            &format!("popped id={} count={}", removed.id, self.attachments.len()),
+        );
+        Some(removed)
+    }
+
+    /// 清空全部附件（提交/ctrl+c 连带清空）。
+    ///
+    /// 输入: 无
+    /// 输出: `true` = 确实清掉了至少一张；`false` = 本来就为空
+    fn clear_attachments(&mut self) -> bool {
+        if self.attachments.is_empty() {
+            return false;
+        }
+        let n = self.attachments.len();
+        self.attachments.clear();
+        self.attachment_hits.clear();
+        self.log_event("attachment", &format!("cleared {n} attachment(s)"));
+        true
+    }
+
+    /// 取走全部附件（提交时快照，随 payload 发送）。
+    ///
+    /// 输入: 无
+    /// 输出: 当前全部附件（顺序不变）；侧效为清空附件表
+    fn take_attachments(&mut self) -> Vec<attachment::Attachment> {
+        self.attachment_hits.clear();
+        std::mem::take(&mut self.attachments)
     }
 
     /// ctrl+c 语义（对齐 pi）：单击清空输入并记时；500ms 内再次按下退出。
@@ -2031,6 +2212,8 @@ impl App {
         self.last_ctrl_c = Some(now);
         self.log_event("key", "ctrl+c single → clear");
         self.editor.replace("");
+        // 清空输入连带清空全部附件（spec：附件删除交互）。
+        self.clear_attachments();
     }
 
     /// 测试辅助：直接触发 ctrl+c 语义（真实时间窗内连续调用即双击）。
@@ -2334,9 +2517,13 @@ impl App {
             "compact",
             &format!("flush {} queued message(s) after compaction", queued.len()),
         );
-        for message in queued {
-            let payload =
-                Self::build_command_payload("prompt", &message, /*streaming*/ true);
+        for queued in queued {
+            let payload = Self::build_command_payload(
+                "prompt",
+                &queued.text,
+                /*streaming*/ true,
+                &queued.images,
+            );
             Self::spawn_async(
                 commander,
                 report_tx,
@@ -2348,12 +2535,11 @@ impl App {
         }
     }
 
-    /// ctrl+v 粘贴链（spec：剪贴板复制与粘贴）：图片（写临时文件→插路径）
-    /// → 文本（光标处插入）→ 皆空无操作；图片写失败降级试文本；全程无红条。
+    /// ctrl+v 粘贴链（spec：剪贴板复制与粘贴）：优先图片→附件条（不落盘、不插路径）
+    /// → 无图片则文本插入光标处 → 皆空无操作；全程无红条（超限黄条除外）。
     ///
     /// 输入: self — 应用状态（副作用宿主）
-    /// 输出: bool — 是否插入了内容（图片路径或文本）；皆空为 false（历史
-    ///       浏览退出仅在真变更时触发，design D4）
+    /// 输出: bool — 是否产生了变更（加入附件或插入文本）；皆空/超限拒绝为 false
     fn paste_clipboard(&mut self) -> bool {
         self.log_event("key", "paste clipboard");
         let image = crate::app::clipboard::read_image();
@@ -2365,34 +2551,31 @@ impl App {
         self.paste_from(image, text)
     }
 
-    /// 粘贴链核心（可注入，便于单测）：图片 → 文本 → 无操作。
+    /// 粘贴链核心（可注入，便于单测）：图片 → 附件；无图片 → 文本；皆空无操作。
     ///
-    /// 输入: image — 剪贴板图片（None=无图片/读取失败）；text — 文本兜底
-    /// 输出: bool — 是否插入了内容（图片路径或文本）；皆空为 false
-    fn paste_from(
+    /// 输入: image — 剪贴板图片（None=无图片/读取失败）；text — 文本兜底；
+    /// 输出: bool — 是否产生了变更（加入附件或插入文本）；皆空/超限拒绝为 false；
+    ///       图片命中上限时置黄色提示条且不改任何状态
+    pub(crate) fn paste_from(
         &mut self,
         image: Option<crate::app::clipboard::ClipboardImage>,
         text: Option<String>,
     ) -> bool {
         if let Some(img) = image {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let path =
-                std::env::temp_dir().join(format!("pi-clip-{nanos}.{}", img.ext));
-            match std::fs::write(&path, &img.bytes) {
-                Ok(_) => {
-                    let text = path.to_string_lossy().to_string();
-                    self.editor.insert_text(&text);
-                    self.log_event("key", &format!("paste image → {text}"));
-                    return true;
-                }
-                Err(e) => {
-                    // 图片写失败 → 按 spec 降级试文本
-                    self.log_event("key", &format!("paste image write failed: {e}"));
-                }
+            if self.push_attachment(img).is_ok() {
+                self.log_event("key", "paste image → attachment");
+                return true;
             }
+            // 超限拒绝：不改附件与输入，只给黄色提示条（spec：附件上限与超限提示）。
+            self.notice = Some((
+                format!(
+                    "附件已达上限 {}，请先删除已有附件再粘贴",
+                    self.attachments_max
+                ),
+                Color::Yellow,
+            ));
+            self.log_event("key", "paste image rejected: attachment limit reached");
+            return false;
         }
         if let Some(text) = text {
             self.editor.insert_text(&text);
@@ -4332,6 +4515,17 @@ impl App {
                 None
             }
             KeyIntent::Edit => {
+                // 空输入 + 无修饰 Backspace 且存在附件 → 删最后一张（spec：
+                // 空输入退格删最后一张；非空时照常交编辑器删字符）。
+                if key.code == KeyCode::Backspace
+                    && key.modifiers.is_empty()
+                    && self.editor.is_empty()
+                    && !self.attachments.is_empty()
+                {
+                    self.pop_last_attachment();
+                    self.log_event("key", "backspace on empty input → remove last attachment");
+                    return None;
+                }
                 self.edit_key(key);
                 None
             }
@@ -4376,12 +4570,12 @@ impl App {
         }
     }
 
-    /// 判断当前输入是否构成可发送的消息（去空白后非空）。
+    /// 判断当前输入是否构成可发送的消息（文本去空白非空 或 有附件）。
     ///
-    /// 输入: self — 当前应用状态（读 input）
+    /// 输入: self — 当前应用状态（读 input 与 attachments）
     /// 输出: true 表示可以发送；false 表示应忽略 Enter
     fn can_submit(&self) -> bool {
-        !self.editor.text().trim().is_empty()
+        !self.editor.text().trim().is_empty() || !self.attachments.is_empty()
     }
 
     /// 斜杠命令分发（task 5.1 拆除子集闸门：恒全量分发，spec: 斜杠命令
@@ -4419,6 +4613,10 @@ impl App {
         //    斜杠非 prompt 不受压缩拒绝约束；dispatch 命中即清空输入）
         if command == "prompt" && self.dispatch_slash(&message, commander, report_tx) {
             self.log_event("submit", &format!("local command: {message}"));
+            // 本地命令丢弃当前附件（随输入清空一并丢弃、不发送）
+            if self.clear_attachments() {
+                self.log_event("attachment", "dropped by local command");
+            }
             return;
         }
         // 2) ! / !! bash 分流（仅 prompt 路径；`!` 空体落到常规发送）
@@ -4440,6 +4638,9 @@ impl App {
                     return;
                 }
                 self.editor.replace("");
+                if self.clear_attachments() {
+                    self.log_event("attachment", "dropped by bash command");
+                }
                 self.state.start_bash(cmd, excluded);
                 self.log_event("submit", &format!("bash (excluded={excluded}): {cmd}"));
                 Self::spawn_async(
@@ -4458,8 +4659,11 @@ impl App {
             }
             // `!` 无命令体 → 普通消息继续
         }
-        // 消息类提交入栈（spec: 历史 = transcript user 消息；斜杠/bash 已在
-        // 上面分流返回——此后各路（常规/steer/排队/扩展旁路）都会成为 user
+        // 快照并清空附件：此后各路（常规/steer/排队/扩展旁路）都携带它们
+        // （spec：提交后附件 MUST 清空、附件 MUST NOT 拼入 message）。
+        let images = self.take_attachments();
+        // 消息类提交入栈（spec: 历史 = transcript user 消息；只存文本；
+        // 斜杠/bash 已在上面分流返回——此后各路（常规/steer/排队/扩展旁路）都会成为 user
         // 消息；design D3：push 只在提交，load_messages 重建整体覆盖）。
         self.editor.push_history(&message);
         // 3) compaction 进行中：本地排队（pi 的 prompt 在压缩中直接拒绝，必须客户端排队）。
@@ -4476,15 +4680,19 @@ impl App {
                     command,
                     &message,
                     self.state.phase == Phase::Streaming,
+                    &images,
                 );
                 self.send_command(commander, report_tx, payload, true);
                 return;
             }
-            if message.is_empty() {
+            if message.is_empty() && images.is_empty() {
                 self.log_event("submit", "skipped: empty input (compact queue)");
                 return;
             }
-            self.compact_queue.push(message.clone());
+            self.compact_queue.push(attachment::QueuedMessage {
+                text: message.clone(),
+                images,
+            });
             self.editor.replace("");
             self.notice = Some((
                 format!("压缩进行中，已排队 {} 条", self.compact_queue.len()),
@@ -4500,6 +4708,7 @@ impl App {
             command,
             &message,
             self.state.phase == Phase::Streaming,
+            &images,
         );
         self.send_command(commander, report_tx, payload, true);
     }
@@ -5374,6 +5583,7 @@ impl App {
             overlay: self.overlay.as_ref(),
             current_session: self.session_file.as_deref(),
             local_queue: &self.compact_queue,
+            attachments: &self.attachments,
             completion: if self.completion.open {
                 Some(&self.completion)
             } else {
@@ -5396,11 +5606,7 @@ impl App {
         };
         // 渲染回写（design D2）：ratatui 闭包返回 ()，经 Cell 带出
         // (滚动状态, 卡片命中区间)，闭包结束后存回。
-        let fb = std::cell::Cell::new((
-            self.scroll,
-            Vec::<wrap::Hit>::new(),
-            ratatui::layout::Rect::default(),
-        ));
+        let fb = std::cell::Cell::new(view::RenderFeedback::default());
         let paint_sel = self
             .selection
             .as_ref()
@@ -5493,10 +5699,12 @@ impl App {
             0,
             "layout cache 漏标检测：检查变异点是否漏埋脏标记（design D7）"
         );
-        let (scroll, hits, chat_area) = fb.take();
-        self.scroll = scroll;
-        self.card_hits = hits;
-        self.chat_area = chat_area;
+        let feedback = fb.take();
+        self.scroll = feedback.scroll;
+        self.card_hits = feedback.hits;
+        self.chat_area = feedback.chat_area;
+        self.attachment_hits = feedback.attachment_hits;
+        self.attachment_area = feedback.attachment_area;
         Ok(())
     }
 
@@ -6801,15 +7009,15 @@ mod input_tests {
     #[test]
     fn prompt_payload_carries_steer_only_when_streaming() {
         // 纯函数断言（7.1）：流式 prompt 带 steer，空闲不带，follow_up 恒不带
-        let streaming = App::build_command_payload("prompt", "msg", true);
+        let streaming = App::build_command_payload("prompt", "msg", true, &[]);
         assert_eq!(streaming["streamingBehavior"], "steer");
         assert_eq!(streaming["type"], "prompt");
         assert_eq!(streaming["message"], "msg");
 
-        let idle = App::build_command_payload("prompt", "msg", false);
+        let idle = App::build_command_payload("prompt", "msg", false, &[]);
         assert!(idle.get("streamingBehavior").is_none(), "空闲不带 steer");
 
-        let fu = App::build_command_payload("follow_up", "msg", true);
+        let fu = App::build_command_payload("follow_up", "msg", true, &[]);
         assert!(fu.get("streamingBehavior").is_none(), "follow_up 自身语义即排队");
     }
 
@@ -7425,7 +7633,7 @@ mod input_tests {
     #[test]
     fn session_reload_clears_compact_queue() {
         let mut app = App::new();
-        app.compact_queue.push("stale queued".into());
+        app.compact_queue.push(crate::app::attachment::QueuedMessage::text_only("stale queued"));
 
         app.handle_async_data(
             AsyncKind::Messages,
@@ -8463,7 +8671,7 @@ mod input_tests {
 
         // 本地排队：输入清空、队列可见、通知黄字
         assert!(app.editor.is_empty());
-        assert_eq!(app.compact_queue, vec!["wait for compact".to_string()]);
+        assert_eq!(app.compact_queue, vec![crate::app::attachment::QueuedMessage::text_only("wait for compact")]);
         let (text, color) = app.notice.clone().expect("排队通知");
         assert!(text.contains("压缩进行中"), "{text}");
         assert_eq!(color, Color::Yellow);
@@ -10201,7 +10409,7 @@ mod input_tests {
         app.user_tool_expanded.insert("t1".to_string(), true);
         app.thinking_overrides.insert(0, true);
         app.skill_overrides.insert(0, true);
-        app.compact_queue.push("stale compact".into());
+        app.compact_queue.push(crate::app::attachment::QueuedMessage::text_only("stale compact"));
 
         app.restore_messages(&serde_json::json!({"messages": [
             {"role":"user","content":[{"type":"text","text":"q1"}]},
@@ -10915,7 +11123,7 @@ mod input_tests {
         let (mut app, cmd, tx, dir) = compacting_with_dynamic("skill-queue");
         app.editor.replace("/skill:review code");
         app.submit_as(&cmd, &tx, "prompt");
-        assert_eq!(app.compact_queue, vec!["/skill:review code".to_string()], "skill 入队");
+        assert_eq!(app.compact_queue, vec![crate::app::attachment::QueuedMessage::text_only("/skill:review code")], "skill 入队");
         assert!(app.editor.is_empty());
         let (text, color) = app.notice.clone().unwrap();
         assert!(text.contains("压缩进行中"), "{text}");
@@ -11215,29 +11423,36 @@ mod input_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 造一张带 PNG 头（含 IHDR 宽高）的剪贴板图片（测试用）。
+    ///
+    /// 输入: width/height — IHDR 逻辑尺寸；tag — 附加在头后的区分字节；
+    /// 输出: 可直接喂给 `paste_from` 的 ClipboardImage
+    fn clip_png(width: u32, height: u32, tag: &[u8]) -> crate::app::clipboard::ClipboardImage {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(tag);
+        crate::app::clipboard::ClipboardImage { bytes, ext: "png" }
+    }
+
     #[test]
     fn paste_chain_image_text_and_empty() {
         use crate::app::clipboard::ClipboardImage;
         let mut app = App::new();
 
-        // 1) 图片 → 写临时文件 + 插入路径
+        // 1) 图片 → 附件条（不写临时文件、不插路径、不动输入文本）
         app.editor.replace("BEFORE ");
-        app.paste_from(
-            Some(ClipboardImage { bytes: b"fake-png-bytes".to_vec(), ext: "png" }),
-            Some("should-not-use".into()),
-        );
-        let text = app.editor.text();
-        let path_str = text.trim_start_matches("BEFORE ").to_string();
-        assert!(path_str != text, "路径应插在光标处: {text}");
-        assert!(
-            std::path::Path::new(&path_str).is_absolute(),
-            "路径插入光标处且为绝对路径（平台无关口径，Windows 是盘符开头）: {text}"
-        );
-        assert!(path_str.contains("pi-clip-") && path_str.ends_with(".png"), "{path_str}");
-        let pasted = std::path::Path::new(&path_str);
-        assert!(pasted.is_file(), "临时图片文件应存在");
-        assert_eq!(std::fs::read(pasted).unwrap(), b"fake-png-bytes");
-        let _ = std::fs::remove_file(pasted);
+        assert!(app.paste_from(Some(clip_png(800, 600, b"a")), Some("should-not-use".into())));
+        assert_eq!(app.editor.text(), "BEFORE ", "图片不得插入文本或路径");
+        assert_eq!(app.attachments().len(), 1);
+        let att = &app.attachments()[0];
+        assert_eq!(att.mime, "image/png");
+        assert_eq!(att.dimensions_label().as_deref(), Some("800x600"));
+        assert_eq!(att.ext_label(), "png");
+        assert_eq!(att.width, Some(800));
+        assert_eq!(att.height, Some(600));
 
         // 2) 无图片 → 文本插入（光标处）
         let mut app2 = App::new();
@@ -11251,10 +11466,279 @@ mod input_tests {
         app3.editor.replace("keep");
         app3.paste_from(None, None);
         assert_eq!(app3.editor.text(), "keep");
+        assert!(app3.attachments().is_empty());
         assert!(app3.notice.is_none(), "空剪贴板无通知: {:?}", app3.notice);
 
-        // 4) 图片写入失败降级文本：不可写目标不可直接注入——以"图片 None + 文本"路径覆盖降级链起点；
-        //    写失败分支由 temp_dir 权限决定，逻辑上直接落入文本段（结构保证）。
+        // 4) 坏图片字节也入附件（尺寸解析不出 → None，mime 仍由扩展名给出）
+        let mut app4 = App::new();
+        assert!(app4.paste_from(
+            Some(ClipboardImage { bytes: b"not-a-png".to_vec(), ext: "png" }),
+            None
+        ));
+        assert_eq!(app4.attachments().len(), 1);
+        assert_eq!(app4.attachments()[0].dimensions_label(), None);
+    }
+
+    #[test]
+    fn attachment_ids_unique_clamp_and_limit_notice() {
+        // 1.1 id 不复用 / 删除重排 / clamp / 下调不裁剪
+        let mut app = App::new();
+        assert_eq!(app.attachments_max(), 4, "默认上限 4");
+        for i in 0..4u32 {
+            assert!(app.paste_from(Some(clip_png(10 + i, 20, &[i as u8])), None));
+        }
+        let ids: Vec<u64> = app.attachments().iter().map(|a| a.id).collect();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "id 递增不复用: {ids:?}");
+
+        // 超限拒绝：不改状态 + 黄色提示
+        app.editor.replace("keep text");
+        assert!(!app.paste_from(Some(clip_png(800, 600, b"x")), Some("txt".into())));
+        assert_eq!(app.attachments().len(), 4, "超限不得新增");
+        assert_eq!(app.editor.text(), "keep text", "超限不得改输入/插文本");
+        let (text, color) = app.notice.clone().expect("超限应有黄条");
+        assert!(text.contains("上限") && text.contains('4'), "{text}");
+        assert_eq!(color, Color::Yellow);
+
+        // 删除任意一张后剩余序号连续（显示序号 = 当前位置）、旧 id 不复用
+        let first_id = app.attachments()[0].id;
+        assert!(app.remove_attachment(first_id));
+        assert_eq!(app.attachments().len(), 3);
+        // 继续粘贴 → 新 id 大于历史最大
+        assert!(app.paste_from(Some(clip_png(1, 1, b"new")), None));
+        let max_id = app.attachments().iter().map(|a| a.id).max().unwrap();
+        assert!(max_id > *ids.last().unwrap(), "删除后 id 不复用");
+
+        // clamp 边界
+        app.set_attachments_max(0);
+        assert_eq!(app.attachments_max(), 1);
+        app.set_attachments_max(100);
+        assert_eq!(app.attachments_max(), 16);
+
+        // 下调不裁剪已有：4 张时调到 2，已有仍为 4，新增被拒
+        let mut app2 = App::new();
+        for i in 0..4u8 {
+            app2.paste_from(Some(clip_png(5, 5, &[i])), None);
+        }
+        app2.set_attachments_max(2);
+        assert_eq!(app2.attachments().len(), 4, "下调不裁剪已有附件");
+        app2.notice = None;
+        assert!(!app2.paste_from(Some(clip_png(5, 5, b"z")), None));
+        assert_eq!(app2.attachments().len(), 4);
+        assert!(app2.notice.as_ref().is_some_and(|(t, _)| t.contains('2')), "提示新上限值");
+    }
+
+    #[test]
+    fn submit_payload_carries_images_for_all_commands() {
+        use crate::app::attachment::Attachment;
+        let att = Attachment {
+            id: 9,
+            mime: "image/png".into(),
+            bytes: vec![1, 2, 3],
+            width: Some(2),
+            height: Some(1),
+        };
+        let images = vec![att];
+        let expected = App::base64_encode(&[1, 2, 3]);
+
+        for (command, streaming) in [("prompt", false), ("prompt", true), ("follow_up", true)] {
+            let payload = App::build_command_payload(command, "hi", streaming, &images);
+            assert_eq!(payload["type"], command);
+            assert_eq!(payload["message"], "hi");
+            let arr = payload["images"].as_array().expect("images 数组");
+            assert_eq!(arr.len(), 1);
+            assert_eq!(arr[0]["type"], "image");
+            assert_eq!(arr[0]["data"], expected.as_str());
+            assert_eq!(arr[0]["mimeType"], "image/png");
+            if command == "prompt" && streaming {
+                assert_eq!(payload["streamingBehavior"], "steer");
+            } else {
+                assert!(payload.get("streamingBehavior").is_none());
+            }
+        }
+        // 无附件时不写 images 键（默认路径逐字节不变）
+        let plain = App::build_command_payload("prompt", "hi", false, &[]);
+        assert!(plain.get("images").is_none());
+    }
+
+    #[test]
+    fn submit_sends_images_clears_attachments_and_history_is_text_only() {
+        let (client, dir, log) = recording_commander("att-submit", r#"{"steering":[],"followUp":[]}"#);
+        let commander = client.command_sender();
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        let mut app = App::new();
+        app.editor.replace("look at this");
+        assert!(app.paste_from(Some(clip_png(800, 600, b"payload")), None));
+        assert!(app.can_submit());
+        app.submit_as(&commander, &tx, "prompt");
+
+        assert!(app.attachments().is_empty(), "提交后附件清空");
+        assert!(app.editor.is_empty(), "提交后输入清空");
+        assert_eq!(app.editor.history_entry(0), Some("look at this"), "历史只存文本");
+        assert_eq!(app.editor.history_len(), 1);
+
+        let content = read_log_until(&log, "\"images\"", 2000).expect("prompt 应携带 images");
+        let line = content.lines().find(|l| l.contains("\"images\"")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(line).expect("日志行应为 JSON");
+        assert_eq!(v["type"], "prompt");
+        assert_eq!(v["message"], "look at this");
+        assert_eq!(v["images"][0]["type"], "image");
+        assert_eq!(v["images"][0]["mimeType"], "image/png");
+        assert!(v["images"][0]["data"].as_str().is_some_and(|d| !d.is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pure_image_submit_allowed_with_empty_message() {
+        let (client, dir, log) = recording_commander("att-imgonly", r#"{"steering":[],"followUp":[]}"#);
+        let commander = client.command_sender();
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        let mut app = App::new();
+        assert!(!app.can_submit(), "空输入无附件不可提交");
+        assert!(app.paste_from(Some(clip_png(4, 4, b"only")), None));
+        assert!(app.can_submit(), "纯图片可提交");
+        app.submit_as(&commander, &tx, "prompt");
+        assert!(app.attachments().is_empty());
+
+        let content = read_log_until(&log, "\"images\"", 2000).expect("纯图片应发出 prompt");
+        let line = content.lines().find(|l| l.contains("\"images\"")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(v["type"], "prompt");
+        assert_eq!(v["message"], "", "空文本原样发空串");
+        assert_eq!(v["images"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_queue_carries_images_and_local_commands_drop_attachments() {
+        // 1.4 压缩期排队带附件 + 队列行 [+N img] + 补发带 images
+        let (client, dir, log) = recording_commander("att-queue", r#"{"steering":[],"followUp":[]}"#);
+        let commander = client.command_sender();
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        let mut app = App::new();
+        app.state.compacting = true;
+        app.editor.replace("queued with pic");
+        assert!(app.paste_from(Some(clip_png(12, 34, b"q")), None));
+        app.submit_as(&commander, &tx, "prompt");
+        assert_eq!(app.compact_queue.len(), 1);
+        assert_eq!(app.compact_queue[0].images.len(), 1, "排队项保留附件");
+        assert!(app.attachments().is_empty(), "提交后附件表清空");
+
+        let lines = crate::app::view::queue_lines(&app.state, &app.compact_queue);
+        let text: String = lines.iter().flat_map(|l| l.spans.iter().map(|s| s.content.to_string())).collect();
+        assert!(text.contains("[queued] queued with pic"), "{text}");
+        assert!(text.contains("[+1 img]"), "{text}");
+
+        app.state.compacting = false;
+        app.flush_compact_queue(&commander, &tx);
+        let content = read_log_until(&log, "\"images\"", 2000).expect("补发 payload 带 images");
+        assert!(content.contains("\"streamingBehavior\":\"steer\""), "{content}");
+        assert!(content.contains("\"mimeType\":\"image/png\""), "{content}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 斜杠本地命令丢弃附件（不随任何 RPC 发送）
+        let (client, dir, log) = recording_commander("att-slash", r#"{"steering":[],"followUp":[]}"#);
+        let commander = client.command_sender();
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        let mut app = App::new();
+        app.editor.replace("/copy");
+        assert!(app.paste_from(Some(clip_png(6, 6, b"s")), None));
+        app.submit_as(&commander, &tx, "prompt");
+        assert!(app.attachments().is_empty(), "本地命令后附件清空");
+        let content = read_log_until(&log, "get_last_assistant_text", 2000).expect("命令照常执行");
+        assert!(!content.contains("\"images\""), "本地命令不得发送 images: {content}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // ! bash 丢弃附件
+        let (client, dir, log) = recording_commander("att-bash", r#"{"steering":[],"followUp":[]}"#);
+        let commander = client.command_sender();
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        let mut app = App::new();
+        app.editor.replace("!echo hi");
+        assert!(app.paste_from(Some(clip_png(7, 7, b"b")), None));
+        app.submit_as(&commander, &tx, "prompt");
+        assert!(app.attachments().is_empty(), "bash 后附件清空");
+        let content = read_log_until(&log, "bash", 2000).expect("bash 照常执行");
+        assert!(!content.contains("\"images\""), "bash 不得发送 images: {content}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_queued_restores_text_only() {
+        // 1.4 alt+up / 流式 esc 取回：只回填文本，附件不回填
+        let mut app = App::new();
+        app.restore_queued(&serde_json::json!({"steering":["a"],"followUp":["b"]}));
+        assert_eq!(app.editor.text(), "a\nb");
+        assert!(app.attachments().is_empty(), "队列取回不恢复附件");
+    }
+
+    #[test]
+    fn attachment_strip_click_deletes_and_body_click_is_inert() {
+        let mut app = App::new();
+        assert!(app.paste_from(Some(clip_png(800, 600, b"one")), None));
+        assert!(app.paste_from(Some(clip_png(400, 300, b"two")), None));
+        let second_id = app.attachments()[1].id;
+
+        // 模拟上一帧渲染回写的附件条布局：1 行、两个 ✕ 命中（屏行 10）。
+        let rows = crate::app::view::attachment_strip_rows(app.attachments(), 80);
+        assert_eq!(rows.len(), 1);
+        let y = 10u16;
+        app.attachment_area = ratatui::layout::Rect::new(0, y, 80, rows.len() as u16);
+        app.attachment_hits = rows[0]
+            .hits
+            .iter()
+            .map(|&(x0, x1, id)| crate::app::attachment::AttachmentHit { x0, x1, y, id })
+            .collect();
+        assert_eq!(app.attachment_hits.len(), 2, "两个 ✕ 命中");
+        let first_hit = app.attachment_hits[0];
+        assert!(first_hit.x0 > 0, "✕ 在摘要末尾");
+
+        // 点条目本体（x=0：摘要文字区域）→ 不删除、不选区、不重绘
+        let changed = app.handle_pointer_down(0, y);
+        assert!(!changed, "本体点击无操作");
+        assert_eq!(app.attachments().len(), 2, "本体点击不删除");
+        assert!(app.selection.is_none(), "不进入选区");
+
+        // 点第 1 张 ✕ → 删除第 1 张，剩余张重排为 [1]
+        let changed = app.handle_pointer_down(first_hit.x0, y);
+        assert!(changed, "删除需重绘");
+        assert_eq!(app.attachments().len(), 1);
+        assert_eq!(app.attachments()[0].id, second_id, "删对应张");
+
+        let rows_after = crate::app::view::attachment_strip_rows(app.attachments(), 80);
+        assert_eq!(rows_after.len(), 1);
+        assert!(rows_after[0].text.contains("[1] png 400x300"), "剩余项序号重排为 [1]: {}", rows_after[0].text);
+        assert!(!rows_after[0].text.contains("[2]"), "无残留序号 2");
+        assert_eq!(rows_after[0].hits.len(), 1);
+        assert_eq!(rows_after[0].hits[0].2, second_id);
+    }
+
+    #[test]
+    fn backspace_on_empty_removes_last_attachment_ctrl_c_clears_all() {
+        let (client, dir, _log) = recording_commander("att-keys", r#"{"steering":[],"followUp":[]}"#);
+        let commander = client.command_sender();
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        let mut app = App::new();
+        assert!(app.paste_from(Some(clip_png(10, 10, b"a")), None));
+        assert!(app.paste_from(Some(clip_png(20, 20, b"b")), None));
+        let last_id = app.attachments()[1].id;
+
+        // 空输入 + Backspace → 删最后一张
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), &commander, &tx);
+        assert_eq!(app.attachments().len(), 1);
+        assert_ne!(app.attachments()[0].id, last_id, "删的是最后一张");
+        assert!(app.editor.is_empty(), "编辑器保持为空");
+
+        // 非空输入 + Backspace → 删字符，附件不动
+        app.editor.replace("abc");
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), &commander, &tx);
+        assert_eq!(app.editor.text(), "ab");
+        assert_eq!(app.attachments().len(), 1, "非空退格不动附件");
+
+        // ctrl+c 单击 → 文本与附件一并清空
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), &commander, &tx);
+        assert!(app.editor.is_empty(), "ctrl+c 清空输入");
+        assert!(app.attachments().is_empty(), "ctrl+c 连带清空附件");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ── #9 三键意图（spec：外部编辑器 / 剪贴板） ──

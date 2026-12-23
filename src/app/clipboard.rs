@@ -8,6 +8,8 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use super::image::base64_decode;
+
 /// 支持的图片类型（对齐 pi SUPPORTED_IMAGE_MIME_TYPES）。
 const IMAGE_TYPES: &[(&str, &str)] = &[
     ("png", "png"),
@@ -110,32 +112,6 @@ fn pick_image_type(types: &str) -> Option<&'static str> {
         }
     }
     None
-}
-
-/// base64 解码（标准字母表、容忍空白与 padding）。
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-    let mut buf = 0u32;
-    let mut bits = 0u32;
-    for &b in &clean {
-        if b == b'=' {
-            break;
-        }
-        let val = ALPHABET.iter().position(|&a| a == b)? as u32;
-        buf = (buf << 6) | val;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-        }
-    }
-    Some(out)
 }
 
 /// 读剪贴板图片（平台后端；失败/超时/无图片 → None）。
@@ -498,13 +474,5 @@ mod tests {
         assert_eq!(read_text_with(&path, "linux").as_deref(), Some("from-xclip"));
         let _ = std::fs::remove_dir_all(wl_dir);
         let _ = std::fs::remove_dir_all(xc_dir);
-    }
-
-    #[test]
-    fn base64_decode_handles_padding_and_whitespace() {
-        assert_eq!(base64_decode("UE5HREFUQQ==").unwrap(), b"PNGDATA");
-        assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
-        assert_eq!(base64_decode("aGVs\nbG8=").unwrap(), b"hello");
-        assert!(base64_decode("!!!!").is_none(), "非法字符 → None");
     }
 }

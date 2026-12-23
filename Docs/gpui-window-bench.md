@@ -130,6 +130,38 @@ cat /tmp/bench/wd/recv.log    # → 含 {"type":"prompt","message":"hello",...}
 3. 在 `input → session_id / body` 输入交付正文 → 点 `deliver`。
 4. 再点 `wait_state`：等待应已清除，会话继续。
 
+### 4.5 工具结果图片（`read` 一张 png）
+
+1. 准备一张 png（如 `sips -s format png screenshot.png --out /tmp/bench/a.png`）。
+2. `./target/debug/pi-shell-gpui --prompt "用 read 读一下 /tmp/bench/a.png"`。
+3. 工具卡文本之后应直接显示该图片：宽 ≤ `min(容器宽, 480px)`、等比、
+   无 `[Image: …]` 占位文本行（占位行只在终端 TUI / 解码失败回退时出现）。
+4. 再读一张损坏的假 png（`printf 'notpng' > /tmp/bench/bad.png`）：该块位置
+   回退为 `[Image: image/png]` 文本行，同卡其余内容与其它图片正常。
+5. 连续重绘（流式输出中）不应反复解码卡顿；切会话/清空消息后缓存释放。
+
+> 自动化覆盖：`cargo test --features gpui-support --lib tool_card_image`
+> （`tool_card_image_renders_and_cache_is_pruned` /
+> `tool_card_images_keep_order_and_fallback_per_block`）与 `gpui_agent::image::`
+> 解码/预算单测；手工窗口确认结果由操作者记录于此条。
+
+### 4.6 输入图片附件与预览（change `add-image-attachments-and-preview`）
+
+1. 系统剪贴板放一张图片（macOS：截图到剪贴板或预览 App 拷贝图片）。
+2. `./target/debug/pi-shell-gpui`，聚焦输入框按 `ctrl+v`（macOS 亦支持 `Cmd+V`）：
+   输入框上方出现缩略图（高 48px、按原图宽高比定宽），**输入框文本不被插入路径**。
+3. 点缩略图右上角 `✕` → 该张删除，且不打开预览；再粘一张后点缩略图本体 →
+   覆盖层居中显示原图（≤ 窗口 90% 等比），预览打开时键入/点击下层无效；
+   再点任意处或按 Esc 关闭。
+4. 连续粘贴到 4 张后再粘 → 黄条「附件已达上限 4…」且不新增；按 `ctrl+c` 清空
+   输入与全部附件（预览若开着自动关闭）；空输入按 Backspace 删最后一张。
+5. 带一张图直接回车 → 提交后附件条清空，消息区用户气泡显示 `[image]` 占位；
+   pi 收到的 payload 含 `images: [{type:"image", data:<base64>, mimeType}]`
+   （`PI_RUST_TUI_LOG` 或 pi 侧日志可验）。
+
+> 自动化覆盖：`cargo test --features gpui-support --lib attachment`
+> （粘贴→缩略图/删除不触发预览/预览开关与吞交互/坏图占位/退格删最后一张/缓存回收）。
+
 ## 5. 用途冻结（6.4）
 
 - **冻结**：窗口的外观、主题、剪贴板、键位、滚动、卡片渲染等**已完成能力**

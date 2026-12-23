@@ -10,6 +10,7 @@
 
 pub mod actor;
 pub mod debug; // 调试子系统与调试视图（add-host-session-api D8，外围）
+pub(crate) mod image; // 工具结果图片解码与栅格预算（add-image-placeholder-and-gpui-rendering）
 pub mod input;
 pub mod mermaid;
 pub mod message_box;

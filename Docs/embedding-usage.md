@@ -148,6 +148,32 @@ let app = EmbeddedApp::spawn(EmbedConfig {
 - **不改项登记**：不加 standalone 终端 TUI 的 CLI flag（需透传用 `pi_args`）；不改
   GPUI 独立窗口的 `RunOptions`（窗口夹具路径本仓不引入 `approve`）。
 
+### 4.3 附件数量上限：`EmbedConfig.attachments_max`
+
+输入侧图片附件的数量上限默认为代码内常量 4（夹取范围 `1..=16`，
+`app::attachment::clamp_attachments_max`）。嵌入方可经启动配置与运行时 setter 覆盖：
+
+```rust
+use pi_shell_rs::app::embed::{EmbedConfig, EmbeddedApp};
+
+let app = EmbeddedApp::spawn(EmbedConfig {
+    attachments_max: Some(8),   // None（默认）= 4；统一夹取 1..=16
+    ..Default::default()
+})?;
+app.set_attachments_max(12);     // 运行时覆盖（经 UiEvent 入队，异步生效）
+
+// GPUI 宿主组件（--features gpui-support）：
+// terminal.set_attachments_max(12, cx);  // 直接改共享 App 并 notify
+```
+
+| 项 | 语义 |
+|---|---|
+| 默认值 | `DEFAULT_ATTACHMENTS_MAX = 4`（不配置时） |
+| 夹取 | 传入 0 → 1；传入 100 → 16；不 panic |
+| 下调上限 | **不裁剪**已有附件（保留现有图片，仅阻止继续新增直到数量低于上限） |
+| 不落盘 | **不写** `~/.pi/agent/settings.json`；`/settings` 浮层无对应行 |
+| 超限表现 | 再粘贴图片被拒绝且不改任何状态，界面给黄色提示条 |
+
 ## 5. 等待状态与交付
 
 ```rust
@@ -259,8 +285,9 @@ assert_eq!(snap.width(), 100);                   // 形状由内层后端给出
 ### 8.2 门面冻结（不新增 `EmbeddedApp` 方法）
 
 观测口的**方法集合是冻结面**：`EmbeddedApp` 的公开方法自本变更加入整帧观测后
-**未新增任何一条**（本变更加的是 `EmbedConfig.frame` 句柄字段与独立的
-`app::render_oracle` 模块）。规则：
+未因观测口新增任何一条（本变更加的是 `EmbedConfig.frame` 句柄字段与独立的
+`app::render_oracle` 模块；后续变更 `add-image-attachments-and-preview` 的
+`set_attachments_max` 属于运行时配置面、与观测口无关）。规则：
 
 - **新增宿主能力一律落控制面**（`HostApi`，见 §4），不在观测口上长第二份门面；
 - 观测口既有方法只随控制面同步、不自行扩张；
