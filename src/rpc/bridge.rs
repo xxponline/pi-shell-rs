@@ -325,19 +325,17 @@ pub const PI_BUILTIN_TOOL_NAMES: &[&str] = &[
     "tool_search",
 ];
 
-/// MCP 工具的保留名前缀（`mcp__<server>__<tool>`，pi 扩展 MCP 自动占用）。
+/// 历史保留前缀（`mcp__`）：宿主以 `--no-mcp` 关闭原生 MCP 后可独占该
+/// 命名空间，桥不再拒绝该前缀（change add-mcp-subsystem）。
 pub const RESERVED_TOOL_PREFIX: &str = "mcp__";
 
 /// 检查工具名是否被 pi 占用。
 ///
 /// 输入: name — 注入清单里的工具名
-/// 输出: `None` = 可用；`Some(原因)` = 必须拒绝（内置同名或 MCP 保留前缀）
+/// 输出: `None` = 可用；`Some(原因)` = 必须拒绝（内置同名或空名）
 pub fn reserved_tool_name(name: &str) -> Option<String> {
     if PI_BUILTIN_TOOL_NAMES.contains(&name) {
         return Some(format!("与 pi 内置工具同名（{name}）"));
-    }
-    if name.starts_with(RESERVED_TOOL_PREFIX) {
-        return Some(format!("使用保留前缀 {RESERVED_TOOL_PREFIX}"));
     }
     if name.trim().is_empty() {
         return Some("工具名为空".to_string());
@@ -1110,7 +1108,10 @@ mod tests {
         for name in PI_BUILTIN_TOOL_NAMES {
             assert!(reserved_tool_name(name).is_some(), "{name} 应在黑名单内");
         }
-        assert!(reserved_tool_name("mcp__srv__tool").is_some(), "mcp__ 前缀保留");
+        assert!(
+            reserved_tool_name("mcp__srv__tool").is_none(),
+            "mcp__ 前缀可由宿主 MCP 子系统占用（--no-mcp 下）"
+        );
         assert!(reserved_tool_name("").is_some(), "空名被拒");
         assert!(reserved_tool_name("test_msgbox").is_none(), "普通名可用");
     }
@@ -1127,11 +1128,10 @@ mod tests {
         ];
         let (accepted, rejected) = sanitize_manifest(specs);
         let names: Vec<&str> = accepted.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, vec!["my_tool", "second"], "顺序保留且去重");
-        assert_eq!(rejected.len(), 3, "bash / 重名 / mcp__ 各一条: {rejected:?}");
+        assert_eq!(names, vec!["my_tool", "second", "mcp__x__y"], "顺序保留且去重");
+        assert_eq!(rejected.len(), 2, "bash / 重名 各一条: {rejected:?}");
         assert!(rejected[0].contains("bash") && rejected[0].contains("内置"));
         assert!(rejected[1].contains("重名"));
-        assert!(rejected[2].contains("mcp__"));
     }
 
     /// 测试用桥客户端：一条 TCP 连接 + 行读缓冲。
