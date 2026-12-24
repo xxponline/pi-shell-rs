@@ -402,6 +402,9 @@ impl Default for App {
     }
 }
 
+/// 压缩期本地排队提示的文案前缀（写入与清除共用同一常量，防文案漂移）。
+const COMPACT_QUEUE_NOTICE_PREFIX: &str = "压缩进行中，已排队";
+
 impl App {
     /// 创建应用状态。
     ///
@@ -2503,16 +2506,37 @@ impl App {
         Self::spawn_async(commander, report_tx, cmd, AsyncKind::CommandDone, 0, None);
     }
 
+    /// 条件清除压缩期排队提示：仅当前状态栏提示是排队提示时才清。
+    ///
+    /// 功能: 排队提示的生命周期绑定 compact_queue——队列清空（补发或会话
+    ///       重建）即提示消失；notice 无 TTL，不清则永久残留（fix-compact-
+    ///       queue-notice-stale）。
+    /// 输入: 无（读写 self.notice）
+    /// 输出: 无返回值；notice 文案以 [`COMPACT_QUEUE_NOTICE_PREFIX`] 开头
+    ///       时置 None，否则不动（不误清压缩期间其它来源的提示）
+    fn clear_compact_queue_notice(&mut self) {
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|(text, _)| text.starts_with(COMPACT_QUEUE_NOTICE_PREFIX))
+        {
+            self.notice = None;
+        }
+    }
+
     /// compaction 结束边沿：把压缩期间排队的文本按序补发（每条带 steer，
     /// idle 时 pi 忽略该字段、streaming 时合法排队）。
     ///
     /// 输入: commander/report_tx — 发送与回报通道
-    /// 输出: 无返回值；副作用为清空 compact_queue 并异步发送
+    /// 输出: 无返回值；副作用为清空 compact_queue、同点条件清除排队提示
+    ///       （[`Self::clear_compact_queue_notice`]）并异步发送
     pub(crate) fn flush_compact_queue(&mut self, commander: &CommandSender, report_tx: &Sender<UiEvent>) {
         if self.compact_queue.is_empty() {
             return;
         }
         let queued = std::mem::take(&mut self.compact_queue);
+        // 队列没了，排队提示就是陈旧文案——同点条件清除（design D2）。
+        self.clear_compact_queue_notice();
         self.log_event(
             "compact",
             &format!("flush {} queued message(s) after compaction", queued.len()),
@@ -4695,7 +4719,7 @@ impl App {
             });
             self.editor.replace("");
             self.notice = Some((
-                format!("压缩进行中，已排队 {} 条", self.compact_queue.len()),
+                format!("{COMPACT_QUEUE_NOTICE_PREFIX} {} 条", self.compact_queue.len()),
                 Color::Yellow,
             ));
             self.log_event("submit", &format!("queued during compact: {message}"));
@@ -5351,8 +5375,11 @@ impl App {
                 // 救不了（top 不越界、不恢复跟随），必须显式重置。
                 self.scroll = ChatScroll::default();
                 // 本地压缩排队属旧会话运行态（tui-app：任何改变当前会话的
-                // 操作重置旧队列状态）；与服务端队列同点清，防陈旧补发。
+                // 操作重置旧队列状态）；与服务端队列同点清，防陈旧补发；
+                // 排队提示同为旧会话运行态，同点条件清除（fix-compact-queue-
+                // notice-stale）。
                 self.compact_queue.clear();
+                self.clear_compact_queue_notice();
                 // thinking 单块键是全局渲染序号，跨会话必撞（不同于 uuid
                 // 工具 id）；load_messages 又是 transcript 唯一整体重写点，
                 // 在此单点清表防旧覆盖错块（design D6）。
@@ -7646,6 +7673,54 @@ mod input_tests {
         assert!(app.compact_queue.is_empty(), "重建后本地压缩排队清空");
     }
 
+    /// fix-compact-queue-notice-stale 2.1：会话重建同点清排队提示——
+    /// 旧会话的排队提示不带入新会话。
+    #[test]
+    fn session_reload_clears_compact_queue_notice() {
+        let mut app = App::new();
+        app.state.compacting = true;
+        app.compact_queue.push(crate::app::attachment::QueuedMessage::text_only("stale queued"));
+        app.notice = Some((
+            format!("{COMPACT_QUEUE_NOTICE_PREFIX} 1 条"),
+            Color::Yellow,
+        ));
+
+        app.handle_async_data(
+            AsyncKind::Messages,
+            0,
+            &serde_json::json!({"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "new session"}]}
+            ]}),
+        );
+
+        assert!(app.compact_queue.is_empty(), "重建后本地压缩排队清空");
+        assert!(app.notice.is_none(), "重建后排队提示应清除: {:?}", app.notice);
+    }
+
+    /// fix-compact-queue-notice-stale 2.1：重建清除也是条件式的——
+    /// 非排队提示（如其它来源黄条）在重建后保留。
+    #[test]
+    fn session_reload_keeps_unrelated_notice() {
+        let mut app = App::new();
+        app.compact_queue.push(crate::app::attachment::QueuedMessage::text_only("stale queued"));
+        app.notice = Some(("其它提示".into(), Color::Yellow));
+
+        app.handle_async_data(
+            AsyncKind::Messages,
+            0,
+            &serde_json::json!({"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "new session"}]}
+            ]}),
+        );
+
+        assert!(app.compact_queue.is_empty(), "队列仍应清空");
+        assert!(
+            app.notice.as_ref().is_some_and(|(t, _)| t == "其它提示"),
+            "非排队提示应保留: {:?}",
+            app.notice
+        );
+    }
+
     #[test]
     fn model_select_opens_with_seq_and_loading() {
         let mut app = App::new();
@@ -8680,9 +8755,67 @@ mod input_tests {
         app.state.compacting = false;
         app.flush_compact_queue(&commander, &tx);
         assert!(app.compact_queue.is_empty(), "补发后队列清空");
+        // fix-compact-queue-notice-stale 2.2：补发同点清排队提示
+        assert!(app.notice.is_none(), "补发后排队提示应清: {:?}", app.notice);
         let content = read_log_until(&log, "steer", 2000).expect("补发应带 steer");
         assert!(content.contains(r#""streamingBehavior":"steer""#), "{content}");
         assert!(content.contains("wait for compact"), "{content}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_end_clears_queue_notice() {
+        // fix-compact-queue-notice-stale 1.2：补发同点清排队提示
+        let (client, dir, _log) = recording_commander("cnotice", r#"{"steering":[],"followUp":[]}"#);
+        let commander = client.command_sender();
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        let mut app = App::new();
+        app.state.compacting = true;
+
+        app.editor.replace("queued while compacting");
+        app.submit_as(&commander, &tx, "prompt");
+        assert!(app.notice.is_some(), "排队应有黄条");
+
+        // compaction_end 走 apply_core_event（与事件循环 Rpc 分支同源）：
+        // 队列补发清空的同时，排队提示也应消失
+        app.apply_core_event(
+            &serde_json::json!({"type": "compaction_end", "reason": "manual", "aborted": false}),
+            &commander,
+            &tx,
+        );
+        assert!(app.compact_queue.is_empty(), "队列应清空");
+        assert!(app.notice.is_none(), "排队提示应随补发消失: {:?}", app.notice);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_keeps_unrelated_notice() {
+        // fix-compact-queue-notice-stale 1.3：条件清除——其它来源的提示不误清
+        let (client, dir, _log) = recording_commander("ckeep", r#"{"steering":[],"followUp":[]}"#);
+        let commander = client.command_sender();
+        let (tx, _rx) = std::sync::mpsc::channel::<UiEvent>();
+        let mut app = App::new();
+        app.state.compacting = true;
+
+        // 排队产生黄条后，被另一事件（附件上限）覆盖为不同文案
+        app.editor.replace("queued msg");
+        app.submit_as(&commander, &tx, "prompt");
+        for i in 0..app.attachments_max() {
+            assert!(app.push_attachment(clip_png(1, 1, &[i as u8])).is_ok(), "第 {i} 张应入夹");
+        }
+        assert!(!app.paste_from(Some(clip_png(1, 1, b"x")), None), "超限应拒绝");
+        let (over_text, _) = app.notice.clone().expect("超限黄条");
+        assert!(over_text.contains("附件已达上限"), "{over_text}");
+
+        // flush 清队列，但保留非排队提示
+        app.state.compacting = false;
+        app.flush_compact_queue(&commander, &tx);
+        assert!(app.compact_queue.is_empty(), "队列应清空");
+        let (kept, color) = app.notice.clone().expect("非排队提示应保留");
+        assert!(kept.contains("附件已达上限"), "不应被清: {kept}");
+        assert_eq!(color, Color::Yellow);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
