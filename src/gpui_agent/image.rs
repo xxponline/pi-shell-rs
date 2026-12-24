@@ -18,9 +18,6 @@ pub(crate) const IMAGE_MAX_RASTER_SIDE: f32 = 4096.0;
 /// 栅格总像素预算（约 8MB RGBA）——与 mermaid 栅格预算同值（design D5）。
 pub(crate) const IMAGE_MAX_RASTER_PIXELS: f32 = 2_000_000.0;
 
-/// 工具卡内图片的显示宽度上限（逻辑 px；design D5：`min(容器宽, 480px)`）。
-pub(crate) const TOOL_IMAGE_MAX_WIDTH: f32 = 480.0;
-
 /// 解码失败类别（单图回退占位文本，不影响同卡其余内容；design D7）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fallback {

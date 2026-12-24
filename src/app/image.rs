@@ -66,6 +66,37 @@ fn base64_prefix_decode(input: &str, max_chars: usize) -> Option<Vec<u8>> {
     decode_clean(&clean)
 }
 
+/// 工具卡内图片的显示宽度上限（逻辑 px；spec：宽 ≤ min(容器可用宽, 480px)）。
+#[cfg_attr(not(feature = "gpui-support"), allow(dead_code))] // 默认构建仅单测用
+pub(crate) const TOOL_IMAGE_MAX_WIDTH: f32 = 480.0;
+
+/// 工具卡内图片的显示高度上限（逻辑 px；spec：高 ≤ 100px）。
+#[cfg_attr(not(feature = "gpui-support"), allow(dead_code))] // 默认构建仅单测用
+pub(crate) const TOOL_IMAGE_MAX_HEIGHT: f32 = 100.0;
+
+/// 计算工具卡内结果图片的显示尺寸（宽/高双上限 + 容器可用宽，只缩不放）。
+///
+/// 功能: 以 `scale = min(1, min(avail_w, 480)/img_w, 100/img_h)` 等比缩放，
+///       小图保持原尺寸不放大；`avail_w` 非正或非有限时按 480px 宽上限处理；
+/// 输入: img_w / img_h — 图片（或预算缩放后纹理）像素尺寸；avail_w — 卡片内容
+///       可用宽度（逻辑 px，来自视口宽 − 卡片水平留白）；
+/// 输出: (显示宽, 显示高)；图片宽高非正/非有限时回退 (1.0, 1.0)（不产生 0/NaN 布局）
+#[cfg_attr(not(feature = "gpui-support"), allow(dead_code))] // 默认构建仅单测用
+pub(crate) fn tool_image_display_size(img_w: f32, img_h: f32, avail_w: f32) -> (f32, f32) {
+    if !(img_w > 0.0 && img_h > 0.0) || !img_w.is_finite() || !img_h.is_finite() {
+        return (1.0, 1.0);
+    }
+    let max_w = if avail_w.is_finite() && avail_w > 0.0 {
+        avail_w.min(TOOL_IMAGE_MAX_WIDTH)
+    } else {
+        TOOL_IMAGE_MAX_WIDTH
+    };
+    let scale = (max_w / img_w)
+        .min(TOOL_IMAGE_MAX_HEIGHT / img_h)
+        .min(1.0);
+    ((img_w * scale).max(1.0), (img_h * scale).max(1.0))
+}
+
 /// 工具结果里一个 `image` 块（借用自结果 JSON，零拷贝）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResultImage<'a> {
@@ -499,6 +530,26 @@ mod tests {
         vp8x.extend_from_slice(&w.to_le_bytes()[..3]);
         vp8x.extend_from_slice(&h.to_le_bytes()[..3]);
         (vp8, vp8l, vp8x)
+    }
+
+    /// 工具卡图片显示尺寸：宽/高双上限、容器可用宽约束、小图不放大、
+    /// 非法尺寸回退 1×1。
+    #[test]
+    fn tool_image_display_size_applies_width_height_and_container_caps() {
+        let (w, h) = tool_image_display_size(1000.0, 500.0, 744.0);
+        assert!((w - 200.0).abs() < 0.01 && (h - 100.0).abs() < 0.01, "高上限缩放: {w}x{h}");
+        let (w, h) = tool_image_display_size(100.0, 50.0, 744.0);
+        assert_eq!((w, h), (100.0, 50.0), "小图不放大");
+        let (w, h) = tool_image_display_size(800.0, 1200.0, 744.0);
+        assert!((w - 800.0 / 12.0).abs() < 0.01 && (h - 100.0).abs() < 0.01, "高图按 100px 高: {w}x{h}");
+        let (w, h) = tool_image_display_size(2000.0, 1000.0, 744.0);
+        assert!((w - 200.0).abs() < 0.01 && (h - 100.0).abs() < 0.01, "超宽仍按 480 宽上限: {w}x{h}");
+        let (w, h) = tool_image_display_size(4000.0, 1000.0, 200.0);
+        assert!((w - 200.0).abs() < 0.01 && (h - 50.0).abs() < 0.01, "窄容器按可用宽: {w}x{h}");
+        let (w, h) = tool_image_display_size(8000.0, 1000.0, 200.0);
+        assert!((w - 200.0).abs() < 0.01 && (h - 25.0).abs() < 0.01, "可用宽小于 480 时取小: {w}x{h}");
+        assert_eq!(tool_image_display_size(0.0, 100.0, 744.0), (1.0, 1.0), "非法尺寸回退");
+        assert_eq!(tool_image_display_size(100.0, f32::NAN, 744.0), (1.0, 1.0), "NaN 回退");
     }
 
     /// 四种格式尺寸解析成功口径（PNG / JPEG / GIF / WebP 三块型）。

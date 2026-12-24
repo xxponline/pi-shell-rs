@@ -134,16 +134,24 @@ cat /tmp/bench/wd/recv.log    # → 含 {"type":"prompt","message":"hello",...}
 
 1. 准备一张 png（如 `sips -s format png screenshot.png --out /tmp/bench/a.png`）。
 2. `./target/debug/pi-shell-gpui --prompt "用 read 读一下 /tmp/bench/a.png"`。
-3. 工具卡文本之后应直接显示该图片：宽 ≤ `min(容器宽, 480px)`、等比、
-   无 `[Image: …]` 占位文本行（占位行只在终端 TUI / 解码失败回退时出现）。
-4. 再读一张损坏的假 png（`printf 'notpng' > /tmp/bench/bad.png`）：该块位置
+3. 工具卡文本之后应直接显示该图片：宽 ≤ `min(容器宽, 480px)`、高 ≤ 100px、
+   等比且小图不放大（如 1000×500 在 800 宽窗口显示为 200×100）；无
+   `[Image: …]` 占位文本行（占位行只在终端 TUI / 解码失败回退时出现）。
+   图片下方**不应有大块空白**：卡片底部紧贴图片下缘（列容器高 = 图片高）。
+4. 点图片本体 → 打开覆盖层预览（全窗半透明遮罩 + 居中 ≤ 窗口 90% 等比大图）；
+   预览打开时键入/点击下层无效；再点任意处或按 Esc 关闭；点图片**不切换**卡片
+   展开/收起。
+5. 再读一张损坏的假 png（`printf 'notpng' > /tmp/bench/bad.png`）：该块位置
    回退为 `[Image: image/png]` 文本行，同卡其余内容与其它图片正常。
-5. 连续重绘（流式输出中）不应反复解码卡顿；切会话/清空消息后缓存释放。
+6. 连续重绘（流式输出中）不应反复解码卡顿；切会话/清空消息后缓存释放，图片
+   来源移除时预览若开着自动关闭。
 
-> 自动化覆盖：`cargo test --features gpui-support --lib tool_card_image`
-> （`tool_card_image_renders_and_cache_is_pruned` /
-> `tool_card_images_keep_order_and_fallback_per_block`）与 `gpui_agent::image::`
-> 解码/预算单测；手工窗口确认结果由操作者记录于此条。
+> 自动化覆盖：`cargo test --features gpui-support --lib tool_card_image` /
+> `tool_image_preview`（`tool_card_image_renders_and_cache_is_pruned` /
+> `tool_card_image_respects_narrow_container_width` /
+> `tool_card_images_keep_order_and_fallback_per_block` /
+> `tool_image_preview_opens_closes_and_consumes_interaction`）与
+> `app::image::` 显示尺寸/解码/预算单测；手工窗口确认结果由操作者记录于此条。
 
 ### 4.6 输入图片附件与预览（change `add-image-attachments-and-preview`）
 
@@ -168,6 +176,9 @@ cat /tmp/bench/wd/recv.log    # → 含 {"type":"prompt","message":"hello",...}
   一律保持现状，不接受在窗口上新增产品特性。
 - **允许**：可驱动性（启动注入、构造路径）、可观测性（调试台、断开态、
   线程预算观测）——夹具自身的改进。
+- **例外记录**：change `fix-tool-image-card-size-and-preview`（操作者直接确认）——
+  修工具卡结果图片高度缺陷（宽 ≤ min(容器宽, 480px)、高 ≤ 100px、卡片高度无
+  空白）并新增工具卡图片点击预览覆盖层；不改变冻结条款的其余约束。
 - **新特性去处**：宿主组件（form 3b）/ 一等形态（form 1 ratatui、form 4 headless）
   / 资产观测口（form 2 渲染观测口），判定依据见
   [`Docs/roadmap.md`](roadmap.md)「阶段 5 / 形态分层」。

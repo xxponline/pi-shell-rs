@@ -429,6 +429,15 @@ pub enum Event {
 /// 回收 pi——实体 Drop 与 `on_app_quit` 钩子双保险）；`from_parts()` 宿主
 /// 形态（会话外持、不注册关闭钩子，会话生死归宿主）。两条路径各自另有
 /// `*_with_sink` 变体供选择 [`SinkMode`]，默认均为 [`SinkMode::Auto`]。
+/// 图片预览覆盖层目标（附件与工具卡结果图片共用一份状态与关闭路径）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewTarget {
+    /// 输入区附件预览（附件标识）。
+    Attachment(u64),
+    /// 工具卡结果图片预览（图片内容指纹；纹理查 `TOOL_IMAGE_RENDER` 缓存）。
+    ToolImage(u64),
+}
+
 pub struct GPUIAgentTerminal {
     /// 会话句柄（接管形态 Some——实体 Drop 即回收 pi；宿主形态 None，
     /// 会话生死归宿主，design D4）。
@@ -485,9 +494,9 @@ pub struct GPUIAgentTerminal {
     host: HostApi,
     /// 调试视图的会话标识输入框（单行；与主输入同一套 `TextareaState`）。
     debug_input: Entity<TextareaState>,
-    /// 附件预览覆盖层状态（add-image-attachments-and-preview D9）：`Some(id)` =
-    /// 正在预览的附件标识（组件本地，不进共享 `Overlay`——TUI 不能画图）。
-    attachment_preview: Option<u64>,
+    /// 图片预览覆盖层状态（附件与工具卡图片共用；组件本地，不进共享
+    /// `Overlay`——TUI 不能画图；同一时刻至多一个覆盖层）。
+    preview: Option<PreviewTarget>,
     /// 测试注入：下一次粘贴读到的剪贴板图片（仅测试构建；生产走共享后端）。
     #[cfg(test)]
     test_clipboard_image: Option<crate::app::clipboard::ClipboardImage>,
@@ -832,11 +841,11 @@ impl GPUIAgentTerminal {
             }
             if let Some(entity) = intercept_entity.upgrade() {
                 entity.update(cx, |term, cx| {
-                    // 附件预览覆盖层（D9）：最优先——Esc 关闭，其余键全部
-                    // 吞掉（先于消息框/共享浮层/补全菜单）。
-                    if term.attachment_preview.is_some() {
+                    // 图片预览覆盖层（附件/工具卡图片共用）：最优先——Esc 关闭，
+                    // 其余键全部吞掉（先于消息框/共享浮层/补全菜单）。
+                    if term.preview.is_some() {
                         if keystroke.key == "escape" {
-                            term.attachment_preview = None;
+                            term.preview = None;
                             cx.notify();
                         }
                         cx.stop_propagation();
@@ -1037,7 +1046,7 @@ impl GPUIAgentTerminal {
             debug_open,
             host,
             debug_input,
-            attachment_preview: None,
+            preview: None,
             #[cfg(test)]
             test_clipboard_image: None,
         }
@@ -1478,15 +1487,26 @@ impl GPUIAgentTerminal {
         }
     }
 
-    /// 附件预览有效性对账（D9）：id 已不在附件表里 → 自动关闭预览。
+    /// 图片预览有效性对账：预览目标已失效 → 自动关闭预览。
     ///
-    /// 输入: 无（读自身 `attachment_preview` 与共享附件表）；
+    /// 功能: 附件目标看附件表是否仍含该 id；工具图片目标看
+    ///       `TOOL_IMAGE_RENDER` 对账后的 live 集合是否仍含该指纹；
+    /// 输入: 无（读自身 `preview`、共享附件表与工具图片缓存 live 集合）；
     /// 输出: 无返回值；副作用为失效时置 `None`
     fn ensure_preview_valid(&mut self) {
-        if let Some(id) = self.attachment_preview
-            && !self.state.app.attachments().iter().any(|a| a.id == id)
-        {
-            self.attachment_preview = None;
+        match self.preview {
+            Some(PreviewTarget::Attachment(id)) => {
+                if !self.state.app.attachments().iter().any(|a| a.id == id) {
+                    self.preview = None;
+                }
+            }
+            Some(PreviewTarget::ToolImage(fp)) => {
+                let live = TOOL_IMAGE_RENDER.with(|c| c.borrow().live.contains(&fp));
+                if !live {
+                    self.preview = None;
+                }
+            }
+            None => {}
         }
     }
 
@@ -2061,6 +2081,9 @@ impl Render for GPUIAgentTerminal {
         // 附件缓存对账（D8）：live = 当前附件集合指纹；并校正预览有效性（D9）。
         prune_attachment_cache(self.state.app.attachments().iter().map(|a| a.fingerprint()));
         self.ensure_preview_valid();
+        // 工具卡内容可用宽（fix-tool-image-card-size-and-preview D2）：
+        // 卡片宽 = 视口宽，内容区左右各扣 28px（消息区留白 + 卡片内边距）。
+        let card_avail_w = (f32::from(viewport.width) - TOOL_CARD_H_PADDING).max(1.0);
         let this = cx.weak_entity();
         let scroller_el = MessageScroller::new(
             "gpui-msgs",
@@ -2077,6 +2100,7 @@ impl Render for GPUIAgentTerminal {
                 let ctx = EntryCtx {
                     app: &term.state.app,
                     this: this.clone(),
+                    avail_w: card_avail_w,
                 };
                 let entries = session.entries();
                 if let Some(entry) = entries.get(index) {
@@ -2416,10 +2440,10 @@ impl Render for GPUIAgentTerminal {
         } else {
             root
         };
-        // 附件预览覆盖层（D9）：挂在根最后（盖住下层所有内容）；点击遮罩或
-        // 图片本体关闭，Esc 由拦截层处理。
-        let root = match self.attachment_preview {
-            Some(id) => {
+        // 图片预览覆盖层（附件与工具卡图片共用）：挂在根最后（盖住下层所有
+        // 内容）；点击遮罩或图片本体关闭，Esc 由拦截层处理。
+        let root = match self.preview {
+            Some(PreviewTarget::Attachment(id)) => {
                 let found = self
                     .state
                     .app
@@ -2429,15 +2453,17 @@ impl Render for GPUIAgentTerminal {
                     .find(|(_, a)| a.id == id)
                     .map(|(i, a)| (i + 1, a.clone()));
                 match found {
-                    Some((index, att)) => root.child(attachment_preview_layer(
-                        &att,
-                        index,
-                        viewport,
+                    Some((index, att)) => root.child(image_preview_layer(
+                        attachment_preview_content(&att, index, viewport),
                         cx.weak_entity(),
                     )),
                     None => root,
                 }
             }
+            Some(PreviewTarget::ToolImage(fp)) => root.child(image_preview_layer(
+                tool_image_preview_content(fp, viewport),
+                cx.weak_entity(),
+            )),
             None => root,
         };
         if let Some(t0) = probe_t0 {
@@ -2706,6 +2732,9 @@ struct EntryCtx<'a> {
     app: &'a AppState,
     /// 组件弱引用（点击切换覆盖表后 notify 重绘）。
     this: WeakEntity<GPUIAgentTerminal>,
+    /// 工具卡内容区可用宽度（逻辑 px = 视口宽 − `TOOL_CARD_H_PADDING`；
+    /// 工具结果图片显示尺寸的容器宽上限来源）。
+    avail_w: f32,
 }
 
 /// 会话条目 → 内建元素（task 5.2：条目级渲染，虚拟滚动逐行回调）。
@@ -3398,40 +3427,72 @@ fn prune_tool_image_cache(live: impl Iterator<Item = u64>) {
     });
 }
 
+/// 工具卡水平留白合计（逻辑 px：左右各 28px = 消息区留白 + 卡片内边距）。
+pub(crate) const TOOL_CARD_H_PADDING: f32 = 56.0;
+
 /// 工具卡结果图片元素列（GPUI 侧：真正渲染图片，失败回退占位文本行）。
 ///
-/// 功能: 按 `model.images` 同源的提取结果逐张取缓存纹理：成功则输出
-///       `img()` 元素（宽 ≤ `min(容器宽, 480px, 原宽)`、等比、按视口高
-///       自适应）；解码失败或 mime 不支持 → 输出同 TUI 的占位文本行；
+/// 功能: 按 `model.images` 同源的提取结果逐张取缓存纹理：成功则先算显示
+///       尺寸（`tool_image_display_size`：宽 ≤ `min(容器宽, 480px)`、高 ≤
+///       100px、等比、小图不放大）再显式设 `.w/.h`（不再用 `aspect_ratio`
+///       推高度，避免容器高度按未夹取宽计算而多出空白）；解码失败或 mime
+///       不支持 → 输出同 TUI 的占位文本行；
 /// 输入: images — `result_images` 的提取结果（引用 tool 结果 JSON）；
 ///       pal — 当前 mode 调色板；row_bg — 失败回退行的卡面板底色；
 ///       id_prefix — 元素 id 前缀（条目/块序号拼装，跨帧稳定）；
-///       order_base — 首个回退行的文档序；
-/// 输出: 垂直列元素（每张图一个子元素，按出现序）
+///       order_base — 首个回退行的文档序；avail_w — 卡片内容可用宽（逻辑 px）；
+///       this — 组件弱引用（点击图片打开预览覆盖层）；
+/// 输出: 垂直列元素（每张图一个子元素，按出现序；列高 = 各子元素高之和；
+///       带 `{id_prefix}-col` 稳定元素 id 供布局观测）；已出图子元素挂点击
+///       打开预览（`stop_propagation` 不切卡；拖选收尾不触发）
 fn tool_card_images(
     images: &[crate::app::image::ResultImage<'_>],
     pal: &'static palette::Palette,
     row_bg: gpui_kit::Rgba,
     id_prefix: &str,
     order_base: u64,
-) -> Div {
-    let mut col = div().flex().flex_col();
+    avail_w: f32,
+    this: gpui::WeakEntity<GPUIAgentTerminal>,
+) -> AnyElement {
+    let mut col = div()
+        .id(format!("{id_prefix}-col"))
+        .flex()
+        .flex_col();
     for (i, image) in images.iter().enumerate() {
         match tool_image_render(image.fingerprint, image.data, image.mime) {
             Ok(render) => {
                 let size = render.size(0);
-                let w = size.width.0.max(1) as f32;
-                let h = size.height.0.max(1) as f32;
-                // 小图不放大（max_w = min(480, 原宽)）；容器比它窄时由
-                // w_full 与父容器约束自然缩到容器宽（spec：≤ min(容器宽, 480px)）。
-                let max_w = w.min(crate::gpui_agent::image::TOOL_IMAGE_MAX_WIDTH);
+                let (raw_w, raw_h) = (
+                    size.width.0.max(1) as f32,
+                    size.height.0.max(1) as f32,
+                );
+                // 宽/高双上限 + 容器可用宽（spec：≤ min(容器宽, 480px)、高 ≤ 100px）。
+                let (w, h) =
+                    crate::app::image::tool_image_display_size(raw_w, raw_h, avail_w);
+                // 点击图片打开预览覆盖层（与附件预览共用预览状态）；吞冒泡
+                // 不触发卡片折叠切换；拖选收尾的 MouseUp 不打开预览。
+                let click_this = this.clone();
+                let fingerprint = image.fingerprint;
                 col = col.child(
                     div()
                         .id(format!("{id_prefix}-{i}"))
-                        .w_full()
-                        .max_w(px(max_w))
-                        .aspect_ratio((w / h).max(0.01))
+                        .w(px(w))
+                        .h(px(h))
+                        .cursor_pointer()
                         .child(img(render).size_full())
+                        .on_click(move |_, window, cx| {
+                            if TextSelection::has_selection(window, cx) {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            let Some(entity) = click_this.upgrade() else {
+                                return;
+                            };
+                            entity.update(cx, |term, cx| {
+                                term.preview = Some(PreviewTarget::ToolImage(fingerprint));
+                                cx.notify();
+                            });
+                        })
                         .test_support(),
                 );
             }
@@ -3447,7 +3508,7 @@ fn tool_card_images(
             }
         }
     }
-    col
+    col.test_support().into_any_element()
 }
 
 // ———————— 输入附件缩略图/预览缓存与元素（add-image-attachments-and-preview D8/D9）————————
@@ -3649,7 +3710,7 @@ fn attachment_strip(
                     .on_click(move |_, _, cx| {
                         if let Some(entity) = click_this.upgrade() {
                             entity.update(cx, |term, cx| {
-                                term.attachment_preview = Some(id);
+                                term.preview = Some(PreviewTarget::Attachment(id));
                                 cx.notify();
                             });
                         }
@@ -3686,61 +3747,96 @@ fn attachment_strip(
     Some(strip.into_any_element())
 }
 
-/// 附件预览覆盖层（全窗口遮罩 + 居中 90% 等比原图；点击任意处关闭）。
+/// 预览覆盖层里的图片元素（居中显示、≤ 窗口 90% 等比、不放大）。
 ///
-/// 功能: 整窗绝对定位半透明遮罩 + `occlude()`（吞掉下层交互）；成功解码则
-///       居中显示等比缩放原图，失败则显示文字信息与关闭提示；点击任意处关闭；
-/// 输入: att — 预览附件；index — 当前显示序号（1-based）；viewport — 窗口尺寸；
-///       this — 组件弱引用；
-/// 输出: 覆盖层元素（挂在根最后，盖住下层所有内容）
-fn attachment_preview_layer(
+/// 功能: 按 `preview_display_size` 算显示尺寸并显式设宽高（与工具卡图片同法，
+///       不依赖 `aspect_ratio` 推高度），元素 id 固定 `image-preview-image`；
+/// 输入: render — 已解码纹理（与缩略图/工具卡共用 `Arc`）；viewport — 窗口尺寸；
+/// 输出: 预览图元素
+fn preview_image_element(
+    render: &Arc<gpui_kit::RenderImage>,
+    viewport: Size<Pixels>,
+) -> AnyElement {
+    let size = render.size(0);
+    let (w, h) = preview_display_size(
+        size.width.0 as f32,
+        size.height.0 as f32,
+        f32::from(viewport.width),
+        f32::from(viewport.height),
+    );
+    div()
+        .id("image-preview-image")
+        .w(px(w))
+        .h(px(h))
+        .child(img(render.clone()).size_full())
+        .test_support()
+        .into_any_element()
+}
+
+/// 预览覆盖层的文字回退元素（解码失败/纹理缺失时的可读说明）。
+///
+/// 输入: text — 展示文本（含关闭提示）；输出: 居中白字元素（id `image-preview-fallback`）
+fn preview_fallback_element(text: String) -> AnyElement {
+    div()
+        .id("image-preview-fallback")
+        .px_4()
+        .py_3()
+        .text_sm()
+        .text_color(to_hsla(Color::White))
+        .child(text.clone())
+        .test_text(text)
+        .into_any_element()
+}
+
+/// 附件预览内容：解码成功出图，失败显示附件信息与关闭提示。
+///
+/// 输入: att — 预览附件；index — 1-based 序号；viewport — 窗口尺寸；
+/// 输出: 预览内容元素（图或文字回退）
+fn attachment_preview_content(
     att: &crate::app::attachment::Attachment,
     index: usize,
     viewport: Size<Pixels>,
+) -> AnyElement {
+    match attachment_render(att.fingerprint(), &att.bytes, &att.mime) {
+        Ok(render) => preview_image_element(&render, viewport),
+        Err(_) => {
+            let text = format!(
+                "附件 [{}] {} {} {}（点击或 Esc 关闭）",
+                index,
+                att.ext_label(),
+                att.dimensions_label().unwrap_or_else(|| "-".to_string()),
+                att.size_label()
+            );
+            preview_fallback_element(text)
+        }
+    }
+}
+
+/// 工具卡图片预览内容：按指纹取工具图片缓存纹理（不拷 base64、不重解码）。
+///
+/// 输入: fingerprint — 工具结果图片内容指纹；viewport — 窗口尺寸；
+/// 输出: 缓存命中出图；未命中/解码失败显示通用文字与关闭提示（不 panic）
+fn tool_image_preview_content(fingerprint: u64, viewport: Size<Pixels>) -> AnyElement {
+    let cached = TOOL_IMAGE_RENDER.with(|c| c.borrow().images.get(&fingerprint).cloned());
+    match cached {
+        Some(Ok(render)) => preview_image_element(&render, viewport),
+        _ => preview_fallback_element("图片不可用（点击或 Esc 关闭）".to_string()),
+    }
+}
+
+/// 图片预览覆盖层外壳（全窗口遮罩 + 居中内容；点击任意处关闭）。
+///
+/// 功能: 整窗绝对定位半透明遮罩 + `occlude()`（吞掉下层交互），居中挂内容；
+///       点击任意处把共享预览状态清为 `None`（附件与工具卡图片同路）；
+/// 输入: content — 预览内容元素（图或文字回退）；this — 组件弱引用；
+/// 输出: 覆盖层元素（挂在根最后，盖住下层所有内容；id `image-preview`）
+fn image_preview_layer(
+    content: AnyElement,
     this: gpui::WeakEntity<GPUIAgentTerminal>,
 ) -> AnyElement {
-    let vw = f32::from(viewport.width);
-    let vh = f32::from(viewport.height);
-    let content: AnyElement =
-        match attachment_render(att.fingerprint(), &att.bytes, &att.mime) {
-            Ok(render) => {
-                let size = render.size(0);
-                let (w, h) = preview_display_size(
-                    size.width.0 as f32,
-                    size.height.0 as f32,
-                    vw,
-                    vh,
-                );
-                div()
-                    .id("attachment-preview-image")
-                    .w(px(w))
-                    .h(px(h))
-                    .child(img(render).size_full())
-                    .test_support()
-                    .into_any_element()
-            }
-            Err(_) => {
-                let text = format!(
-                    "附件 [{}] {} {} {}（点击或 Esc 关闭）",
-                    index,
-                    att.ext_label(),
-                    att.dimensions_label().unwrap_or_else(|| "-".to_string()),
-                    att.size_label()
-                );
-                div()
-                    .id("attachment-preview-fallback")
-                    .px_4()
-                    .py_3()
-                    .text_sm()
-                    .text_color(to_hsla(Color::White))
-                    .child(text.clone())
-                    .test_text(text)
-                    .into_any_element()
-            }
-        };
     let click_this = this;
     div()
-        .id("attachment-preview")
+        .id("image-preview")
         .absolute()
         .inset_0()
         .occlude()
@@ -3753,7 +3849,7 @@ fn attachment_preview_layer(
             cx.stop_propagation();
             if let Some(entity) = click_this.upgrade() {
                 entity.update(cx, |term, cx| {
-                    term.attachment_preview = None;
+                    term.preview = None;
                     cx.notify();
                 });
             }
@@ -3898,6 +3994,8 @@ fn tool_card(
             panel,
             &format!("tool-img-{index}-{bi}"),
             row_document_order(index, bi, 1 + model.body.len()),
+            ctx.avail_w,
+            ctx.this.clone(),
         ));
     }
     // 受保护尾部（exit 状态行/截断警告）恒显。
@@ -4418,7 +4516,8 @@ mod tests {
     use super::{
         ATTACHMENT_RENDER, Arc, AttachmentRenderState, Color, Event, GPUIAgentTerminal,
         INPUT_WAIT_PLACEHOLDER, Keystroke, MERMAID_MAX_RASTER_PIXELS, MERMAID_MAX_RASTER_SIDE,
-        MERMAID_RENDER, MermaidTheme, Modifiers, Route, ScrollDelta, SinkMode, TOOL_IMAGE_RENDER,
+        MERMAID_RENDER, MermaidTheme, Modifiers, PreviewTarget, Route, ScrollDelta, SinkMode,
+        TOOL_IMAGE_RENDER,
         TerminalState, ToolImageRenderState, UiEvent, drain_pending, grid_metrics, grid_size,
         mermaid_raster, mermaid_raster_scale, point, preview_display_size,
         prune_tool_image_cache, quantize_mermaid_width, route_keystroke, thumbnail_display_size,
@@ -8388,6 +8487,23 @@ mod tests {
         session: &RpcSession,
         probe: serde_json::Value,
     ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<GPUIAgentTerminal>) {
+        open_from_parts_sized(cx, session, probe, 800.0, 600.0)
+    }
+
+    /// 同 [`open_from_parts_with_probe`]，但窗口尺寸可指定（窄容器/布局用例）。
+    ///
+    /// 功能: 取会话三件 Clone 值 + 自定 probe → `from_parts` 构造 → 按给定
+    ///       像素尺寸开窗挂载 → 渲染一帧落地焦点/布局；
+    /// 输入: cx — 测试上下文；session — 外持会话；probe — 探活快照；
+    ///       width / height — 窗口逻辑尺寸（px）；
+    /// 输出: (窗口句柄, 组件实体)。
+    fn open_from_parts_sized(
+        cx: &mut TestAppContext,
+        session: &RpcSession,
+        probe: serde_json::Value,
+        width: f32,
+        height: f32,
+    ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<GPUIAgentTerminal>) {
         cx.update(gpui_kit::init);
         let actor = session.actor_ref();
         let commander = session.command_sender();
@@ -8397,7 +8513,7 @@ mod tests {
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(Bounds {
                             origin: Point::default(),
-                            size: size(px(800.), px(600.)),
+                            size: size(px(width), px(height)),
                         })),
                         ..Default::default()
                     },
@@ -13340,8 +13456,26 @@ mod tests {
         let b = snap.bounds();
         let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
         assert!(h > 0.0 && w > 0.0, "图片元素应有尺寸: {w}x{h}");
-        assert!(w <= 480.5, "显示宽应 ≤480px: {w}");
+        // 800 窗口：可用宽 744，1000x500 高 500 先撞 100px 高上限 → 200x100
+        assert!((w - 200.0).abs() < 1.0, "显示宽应为 200: {w}x{h}");
+        assert!((h - 100.0).abs() < 1.0, "显示高应 ≤100px: {w}x{h}");
         assert!((w / h - 2.0).abs() < 0.05, "宽高比应保持 2: {w}x{h}");
+        // 图片列容器高度等于图片实际高度（无多余空白撑高卡片）
+        let col_h = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::find(
+                    window,
+                    &[],
+                    &ElementId::from("tool-img-0-0-col"),
+                )
+                .map(|s| f32::from(s.bounds().size.height))
+            })
+            .expect("find col")
+            .expect("应存在图片列 tool-img-0-0-col");
+        assert!(
+            (col_h - h).abs() < 1.0,
+            "图片列高度应等于图片高（无空白）: col={col_h} img={h}"
+        );
 
         // 多帧重绘（流式推进/普通重绘）不重复解码
         render_frame(cx, handle);
@@ -13362,6 +13496,53 @@ mod tests {
             0,
             "条目删除后缓存应回收"
         );
+    }
+
+    /// 2.2：窄窗口下图片宽受可用宽（视口宽 − 56）约束，高按比例缩，列高无空白。
+    #[gpui_kit::test]
+    fn tool_card_image_respects_narrow_container_width(cx: &mut TestAppContext) {
+        let path = write_stub("tool-image-narrow");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (handle, term) =
+            open_from_parts_sized(cx, &session, session.probe.clone(), 400.0, 600.0);
+        TOOL_IMAGE_RENDER.with(|c| *c.borrow_mut() = ToolImageRenderState::default());
+        // 4000x500（8:1）：800 窗口下应是 480x60，窄窗口（可用宽 344）应按宽缩
+        let snapshot = tool_image_snapshot(
+            "imgn",
+            serde_json::json!([
+                {"type": "image", "mimeType": "image/png", "data": tool_png_b64(4000, 500)}
+            ]),
+        );
+        cx.update(|cx| term.update(cx, |term, cx| term.restore_messages(&snapshot, cx)));
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        let (w, h, col_h) = cx
+            .update_window(handle, |_, window, _| {
+                let img_b = gpui_kit::base::test_support::find(
+                    window,
+                    &[],
+                    &ElementId::from("tool-img-0-0-0"),
+                )
+                .map(|s| s.bounds());
+                let col_b = gpui_kit::base::test_support::find(
+                    window,
+                    &[],
+                    &ElementId::from("tool-img-0-0-col"),
+                )
+                .map(|s| s.bounds());
+                match (img_b, col_b) {
+                    (Some(i), Some(c)) => (
+                        f32::from(i.size.width),
+                        f32::from(i.size.height),
+                        f32::from(c.size.height),
+                    ),
+                    _ => (0.0, 0.0, 0.0),
+                }
+            })
+            .expect("bounds");
+        assert!((w - 344.0).abs() < 1.0, "窄窗口宽应贴可用宽 344: {w}x{h}");
+        assert!((w / h - 8.0).abs() < 0.05, "宽高比保持 8:1: {w}x{h}");
+        assert!((col_h - h).abs() < 1.0, "列高等于图片高: col={col_h} img={h}");
     }
 
     /// task 4.1：多图按序显示 + 坏图只回退该张占位文本、不影响其它图。
@@ -13414,6 +13595,132 @@ mod tests {
         // 4x2 原图宽 4px（小图不放大）、8x4 原图宽 8px
         assert!(bounds[0].1 <= 4.5, "小图不放大（≤原宽）: {}", bounds[0].1);
         assert!(bounds[1].1 <= 8.5, "小图不放大（≤原宽）: {}", bounds[1].1);
+    }
+
+    /// 3.3：点工具卡图片打开预览覆盖层（≤ 窗口 90% 等比居中、不切卡折叠、
+    /// 键入被吞、点遮罩/Esc 关闭、来源失效自动关闭、缓存纹理复用不重解码）。
+    #[gpui_kit::test]
+    fn tool_image_preview_opens_closes_and_consumes_interaction(cx: &mut TestAppContext) {
+        let path = write_stub("tool-image-preview");
+        let session = RpcSession::spawn(&path, &[], None).expect("spawn 应成功");
+        let (handle, term) = open_from_parts(cx, &session);
+        TOOL_IMAGE_RENDER.with(|c| *c.borrow_mut() = ToolImageRenderState::default());
+        // 1000x500：卡片内 200x100；预览按窗口 800x600 的 90% 等比 → 720x360
+        let snapshot = tool_image_snapshot(
+            "imgp",
+            serde_json::json!([
+                {"type": "image", "mimeType": "image/png", "data": tool_png_b64(1000, 500)}
+            ]),
+        );
+        cx.update(|cx| term.update(cx, |term, cx| term.restore_messages(&snapshot, cx)));
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        assert!(
+            !cx.update(|cx| term.read(cx).state.app.tool_expanded_effective("imgp")),
+            "点击前卡片默认折叠"
+        );
+
+        // 点图片本体 → 预览打开，卡片折叠态不变
+        cx.update_window(handle, |_, window, cx| window.click("tool-img-0-0-0", cx))
+            .expect("click tool img");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        cx.update(|cx| {
+            let t = term.read(cx);
+            assert!(
+                matches!(t.preview, Some(PreviewTarget::ToolImage(_))),
+                "点图片应打开工具图片预览"
+            );
+            assert!(
+                !t.state.app.tool_expanded_effective("imgp"),
+                "点图片不得切换卡片折叠"
+            );
+        });
+        let (pw, ph) = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::find(
+                    window,
+                    &[],
+                    &ElementId::from("image-preview-image"),
+                )
+                .map(|s| {
+                    let b = s.bounds();
+                    (f32::from(b.size.width), f32::from(b.size.height))
+                })
+            })
+            .expect("find")
+            .expect("应存在预览图元素 image-preview-image");
+        assert!(pw <= 720.5 && ph <= 540.5, "预览不超窗口 90%: {pw}x{ph}");
+        assert!((pw / ph - 2.0).abs() < 0.05, "预览等比 2:1: {pw}x{ph}");
+        assert!(pw >= 719.0, "大图预览应贴窗口 90% 宽度: {pw}x{ph}");
+        assert_eq!(
+            TOOL_IMAGE_RENDER.with(|c| c.borrow().rendered),
+            1,
+            "预览复用缓存纹理，不重复解码"
+        );
+
+        // 预览打开时键入被吞（不落输入框）
+        cx.update_window(handle, |_, window, cx| window.press("a", cx))
+            .expect("press a");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| term.read(cx).textarea.read(cx).value().to_string()),
+            "",
+            "预览打开时键入被吞"
+        );
+
+        // 点遮罩 → 关闭，卡片展开态仍不变
+        cx.update_window(handle, |_, window, cx| window.click("image-preview", cx))
+            .expect("click overlay");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        cx.update(|cx| {
+            let t = term.read(cx);
+            assert!(t.preview.is_none(), "点遮罩关闭预览");
+            assert!(
+                !t.state.app.tool_expanded_effective("imgp"),
+                "关闭预览不影响卡片折叠"
+            );
+        });
+
+        // 再次打开 → Esc 关闭
+        cx.update_window(handle, |_, window, cx| window.click("tool-img-0-0-0", cx))
+            .expect("reopen");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        assert!(cx.update(|cx| term.read(cx).preview.is_some()));
+        cx.update_window(handle, |_, window, cx| window.press("escape", cx))
+            .expect("escape");
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(term.read(cx).preview.is_none(), "Esc 关闭预览");
+        });
+
+        // 来源失效（条目移除）→ 渲染对账自动关闭
+        cx.update_window(handle, |_, window, cx| window.click("tool-img-0-0-0", cx))
+            .expect("reopen 2");
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        assert!(cx.update(|cx| term.read(cx).preview.is_some()));
+        let empty = serde_json::json!({"messages": []});
+        cx.update(|cx| term.update(cx, |term, cx| term.restore_messages(&empty, cx)));
+        cx.run_until_parked();
+        render_frame(cx, handle);
+        assert!(
+            cx.update(|cx| term.read(cx).preview.is_none()),
+            "图片来源移除后预览自动关闭"
+        );
+        let overlay = cx
+            .update_window(handle, |_, window, _| {
+                gpui_kit::base::test_support::find(
+                    window,
+                    &[],
+                    &ElementId::from("image-preview"),
+                )
+                .is_some()
+            })
+            .expect("find");
+        assert!(!overlay, "预览覆盖层元素不再存在");
     }
 
     // ── 输入附件（add-image-attachments-and-preview D8/D9/4.1-4.4） ──
@@ -13496,7 +13803,7 @@ mod tests {
         cx.update(|cx| {
             let t = term.read(cx);
             assert!(t.state.app.attachments().is_empty(), "✕ 删除对应附件");
-            assert!(t.attachment_preview.is_none(), "点 ✕ 不得触发预览");
+            assert!(t.preview.is_none(), "点 ✕ 不得触发预览");
         });
         assert_eq!(
             ATTACHMENT_RENDER.with(|c| c.borrow().images.len()),
@@ -13559,8 +13866,8 @@ mod tests {
         cx.run_until_parked();
         render_frame(cx, handle);
         assert_eq!(
-            cx.update(|cx| term.read(cx).attachment_preview),
-            Some(id),
+            cx.update(|cx| term.read(cx).preview),
+            Some(PreviewTarget::Attachment(id)),
             "点本体打开预览"
         );
         let b = cx
@@ -13568,7 +13875,7 @@ mod tests {
                 gpui_kit::base::test_support::find(
                     window,
                     &[],
-                    &ElementId::from("attachment-preview-image"),
+                    &ElementId::from("image-preview-image"),
                 )
                 .map(|s| {
                     let b = s.bounds();
@@ -13598,13 +13905,13 @@ mod tests {
         );
 
         // 点任意处（覆盖层）→ 关闭，文本与附件不变
-        cx.update_window(handle, |_, window, cx| window.click("attachment-preview", cx))
+        cx.update_window(handle, |_, window, cx| window.click("image-preview", cx))
             .expect("click preview");
         cx.run_until_parked();
         render_frame(cx, handle);
         cx.update(|cx| {
             let t = term.read(cx);
-            assert!(t.attachment_preview.is_none(), "点击关闭预览");
+            assert!(t.preview.is_none(), "点击关闭预览");
             assert_eq!(t.state.app.attachments().len(), 1, "附件保持");
         });
 
@@ -13615,12 +13922,12 @@ mod tests {
         .expect("reopen");
         cx.run_until_parked();
         render_frame(cx, handle);
-        assert!(cx.update(|cx| term.read(cx).attachment_preview.is_some()));
+        assert!(cx.update(|cx| term.read(cx).preview.is_some()));
         cx.update_window(handle, |_, window, cx| window.press("escape", cx))
             .expect("escape");
         cx.run_until_parked();
         assert!(
-            cx.update(|cx| term.read(cx).attachment_preview.is_none()),
+            cx.update(|cx| term.read(cx).preview.is_none()),
             "Esc 关闭预览"
         );
 
@@ -13634,7 +13941,7 @@ mod tests {
         cx.update(|cx| term.update(cx, |t, _| { t.state.app.remove_attachment(id); }));
         render_frame(cx, handle);
         assert!(
-            cx.update(|cx| term.read(cx).attachment_preview.is_none()),
+            cx.update(|cx| term.read(cx).preview.is_none()),
             "附件删除后预览自动关闭"
         );
         let preview_el = cx
@@ -13642,7 +13949,7 @@ mod tests {
                 gpui_kit::base::test_support::find(
                     window,
                     &[],
-                    &ElementId::from("attachment-preview"),
+                    &ElementId::from("image-preview"),
                 )
                 .is_some()
             })
@@ -13690,7 +13997,7 @@ mod tests {
             })
             .expect("find"));
         // 预览覆盖层对坏图显示文字信息与关闭提示（不 panic）
-        cx.update(|cx| term.update(cx, |t, _| { t.attachment_preview = Some(id); }));
+        cx.update(|cx| term.update(cx, |t, _| { t.preview = Some(PreviewTarget::Attachment(id)); }));
         render_frame(cx, handle);
         let preview_texts = cx
             .update_window(handle, |_, window, _| {
@@ -13699,7 +14006,7 @@ mod tests {
             .expect("texts");
         let joined2: String = preview_texts
             .iter()
-            .filter(|t| t.path().contains(&ElementId::Name("attachment-preview".into())))
+            .filter(|t| t.path().contains(&ElementId::Name("image-preview".into())))
             .map(|t| t.text().to_string())
             .collect::<Vec<_>>()
             .join("\n");
