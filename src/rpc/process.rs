@@ -126,9 +126,14 @@ impl Transport {
 
     /// 同 [`spawn_rpc_in`]，但额外向子进程注入环境变量（工具桥：addr + token）。
     ///
-    /// 功能: 在既有 spawn 路径上叠加 env 注入，不改动任何既有参数语义。
+    /// 功能: 在既有 spawn 路径上叠加 env 注入；桥连接变量（
+    ///       [`crate::rpc::bridge::ENV_BRIDGE_ADDR`] / `ENV_BRIDGE_TOKEN`）
+    ///       先从子进程环境剔除再应用本次 `env` 对——子进程看到的桥环境
+    ///       只由本次启动决定，宿主 ambient 残留不泄漏（fix-bridge-env-
+    ///       ambient-leak）；其余参数语义不变。
     /// 输入: binary / extra_args / cwd 同上；env — `(变量名, 值)` 对，
-    ///       叠加在继承环境之上（空切片 = 行为与 [`spawn_rpc_in`] 逐字节一致）
+    ///       追加在继承环境之上（空切片时子进程桥变量恒为空，不再受宿主
+    ///       ambient 影响）
     /// 输出: 就绪的 [`Transport`]；spawn 失败返回带上下文的 `io::Error`
     pub fn spawn_rpc_with(
         binary: &str,
@@ -143,6 +148,14 @@ impl Transport {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // 桥连接变量打底剔除：未提供即干净，提供了则以本次值覆盖 ambient。
+        // 清单固定为本仓定义的两个连接变量，不做前缀通杀（design D2）。
+        for key in [
+            crate::rpc::bridge::ENV_BRIDGE_ADDR,
+            crate::rpc::bridge::ENV_BRIDGE_TOKEN,
+        ] {
+            cmd.env_remove(key);
+        }
         for (key, value) in env {
             cmd.env(key, value);
         }
@@ -484,23 +497,106 @@ mod tests {
             ),
         ];
         let transport = Transport::spawn_rpc_with(bin.to_str().unwrap(), &args, None, &env).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let mut content = String::new();
-        while std::time::Instant::now() < deadline {
-            if let Ok(text) = std::fs::read_to_string(&dump)
-                && !text.trim().is_empty()
-            {
-                content = text;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let content = wait_env_dump(&dump);
         assert_eq!(
             content.trim(),
             "127.0.0.1:4242|tok-abc",
             "子进程必须拿到注入的 env"
         );
         drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 等待假 pi 把桥环境落盘并返回内容（轮询至多 5s）。
+    ///
+    /// 输入: dump — 落盘路径；
+    /// 输出: 文件内容（非空）；超时返回空串（调用方断言会失败）
+    fn wait_env_dump(dump: &std::path::Path) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(dump)
+                && !text.trim().is_empty()
+            {
+                return text;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        String::new()
+    }
+
+    /// ambient 残留不泄漏（fix-bridge-env-ambient-leak 1.2）：宿主进程环境
+    /// 带残留桥变量时，未注入的 spawn 必须把它们从子进程环境剔除。
+    #[test]
+    fn spawn_strips_ambient_bridge_env() {
+        // 复现污染现场：直接给测试进程设 ambient 残留（不依赖开发机 shell 干净）
+        // unsafe: Rust 2024 下 set_var/remove_var 为 unsafe（同进程其它测试
+        // 不读这两个桥变量，且测后立即还原）。
+        unsafe {
+            std::env::set_var(crate::rpc::bridge::ENV_BRIDGE_ADDR, "127.0.0.1:1");
+            std::env::set_var(crate::rpc::bridge::ENV_BRIDGE_TOKEN, "stale-token");
+        }
+        let reset = || unsafe {
+            std::env::remove_var(crate::rpc::bridge::ENV_BRIDGE_ADDR);
+            std::env::remove_var(crate::rpc::bridge::ENV_BRIDGE_TOKEN);
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-ambient-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dump = dir.join("env.txt");
+        let (bin, args) = fake_pi("ambient", serde_json::json!({"mode": "emit", "dump_env": dump.clone()}));
+
+        // 未注入（空 env 对）：子进程桥环境必须为空，ambient 残留不得穿透
+        let transport = Transport::spawn_rpc_with(bin.to_str().unwrap(), &args, None, &[]).unwrap();
+        let content = wait_env_dump(&dump);
+        assert_eq!(content.trim(), "|", "未注入时子进程不得读到 ambient 桥变量: {content:?}");
+        drop(transport);
+        reset();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 注入值覆盖 ambient（fix-bridge-env-ambient-leak 1.3）：即使宿主环境
+    /// 有残留，子进程看到的也必须是本次启动注入的新值。
+    #[test]
+    fn spawn_injected_bridge_env_overrides_ambient() {
+        unsafe {
+            std::env::set_var(crate::rpc::bridge::ENV_BRIDGE_ADDR, "127.0.0.1:1");
+            std::env::set_var(crate::rpc::bridge::ENV_BRIDGE_TOKEN, "stale-token");
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-override-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dump = dir.join("env.txt");
+        let (bin, args) = fake_pi("override", serde_json::json!({"mode": "emit", "dump_env": dump.clone()}));
+        let env = vec![
+            (crate::rpc::bridge::ENV_BRIDGE_ADDR.to_string(), "127.0.0.1:4242".to_string()),
+            (crate::rpc::bridge::ENV_BRIDGE_TOKEN.to_string(), "tok-new".to_string()),
+        ];
+
+        let transport = Transport::spawn_rpc_with(bin.to_str().unwrap(), &args, None, &env).unwrap();
+        let content = wait_env_dump(&dump);
+        assert_eq!(
+            content.trim(),
+            "127.0.0.1:4242|tok-new",
+            "子进程必须只看到本次注入值，ambient 残留不得生效: {content:?}"
+        );
+        drop(transport);
+        unsafe {
+            std::env::remove_var(crate::rpc::bridge::ENV_BRIDGE_ADDR);
+            std::env::remove_var(crate::rpc::bridge::ENV_BRIDGE_TOKEN);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
